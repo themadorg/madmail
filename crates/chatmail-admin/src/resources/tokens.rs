@@ -271,21 +271,23 @@ async fn delete_token(st: &AdminState, body: &Value) -> AdminResult {
         return Err((400, "token is required".into()));
     }
 
-    let affected = match &st.pool {
-        DbPool::Sqlite(p) => sqlx::query("DELETE FROM registration_tokens WHERE token = ?")
-            .bind(&req.token)
-            .execute(p)
-            .await
-            .map_err(db_err)?
-            .rows_affected(),
-        DbPool::Postgres(p) => {
-            sqlx::query(&pg_sql("DELETE FROM registration_tokens WHERE token = ?"))
+    let affected = match st.pool.connection() {
+        chatmail_db::pool::DbConnection::Sqlite(p) => {
+            sqlx::query("DELETE FROM registration_tokens WHERE token = ?")
                 .bind(&req.token)
                 .execute(p)
                 .await
                 .map_err(db_err)?
                 .rows_affected()
         }
+        chatmail_db::pool::DbConnection::Postgres(p) => sqlx::query(sqlx::AssertSqlSafe(pg_sql(
+            "DELETE FROM registration_tokens WHERE token = ?",
+        )))
+        .bind(&req.token)
+        .execute(p)
+        .await
+        .map_err(db_err)?
+        .rows_affected(),
     };
 
     if affected == 0 {

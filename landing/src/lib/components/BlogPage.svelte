@@ -15,7 +15,8 @@
 	let { posts, selected = null } = $props();
 	// Query strings don't exist at prerender time; the static page is English and ?lang= applies after hydration.
 	const requestedLanguage = $derived(browser ? page.url.searchParams.get('lang') : null);
-	const indexLanguage = $derived(isLang(requestedLanguage) ? requestedLanguage : 'en');
+	/* /fa/blog lists the Persian editions first. */
+	const indexLanguage = $derived(isLang(requestedLanguage) ? requestedLanguage : (page.data?.lang ?? 'en'));
 	/** Chrome strings in the language of what is shown: the post, or the index edition. */
 	const chrome = $derived(selected?.language ?? indexLanguage);
 	/** @param {string} key */
@@ -64,7 +65,7 @@
 					</a>
 					<div class="language-tags" aria-label={t('blog_translations')}>
 						{#each allPosts.filter((variant) => variant.translation === post.translation) as variant}
-							<a href="/blog/{variant.slug}" lang={variant.language}>{variant.language.toUpperCase()}</a>
+							<a href="/blog/{variant.slug}" lang={variant.language} hreflang={variant.language}>{variant.language.toUpperCase()}</a>
 						{/each}
 					</div>
 					</div>

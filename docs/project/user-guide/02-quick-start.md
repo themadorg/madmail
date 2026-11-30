@@ -54,6 +54,38 @@ Before install, create an **`A`/`AAAA`** record for the hostname pointing at you
 
 If both A and AAAA exist and you omit `--ip`, install sets `$(public_ip)` (TURN / discovery) from a **public IPv4** when available. To advertise IPv6 for TURN instead, pass `--ip` with that address.
 
+### Custom paths and targeted repair
+
+For a new Unix service at custom paths, select `--system` explicitly:
+
+```bash
+sudo ./madmail install --simple --system --domain mail.example.org \
+  --acme-email admin@example.org \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail \
+  --binary-path /var/xyzzy/bin/madmail --dry-run
+```
+
+Review the plan, rerun without `--dry-run`, then `sudo systemctl enable --now madmail`.
+Use `--local` for application bootstrap without host users or systemd changes.
+Running as root alone does not select system mode for custom paths.
+
+For an **existing installation**, avoid rerunning full bootstrap just to fix its
+account or unit. Stop the service if present, then run the needed repair:
+
+```bash
+sudo ./madmail install --user-only \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail
+sudo ./madmail install --systemd-only \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail \
+  --binary-path /var/xyzzy/bin/madmail
+```
+
+Account repair fixes user/group and permissions. Unit repair replaces the unit and
+reloads systemd. Both preserve config, database, certificate and binary contents;
+start the service explicitly afterward. Use the original executable name and paths.
+
+[Complete CLI reference and all flags](../../guide/cli/install.md) · [Mode comparison](../../guide/cli/install.md#choose-the-operation) · [Repair prerequisites](../../guide/cli/install.md#repair-only-the-service-account-or-systemd-unit)
+
 ### Windows
 
 Prefer the **setup wizard** when available (`madmail-windows-amd64-setup.exe` from the GitHub **Release** assets), or use the CLI.
@@ -186,7 +218,8 @@ This command:
 - Writes a basic config
 - Sets up the systemd service
 
-After it finishes, your server is reachable on the normal mail ports and you can connect with Delta Chat using your IP address or a domain that points to it.
+After installation, run `sudo systemctl enable --now madmail`. Once the service
+is running and the firewall permits access, your server is reachable on the normal mail ports and you can connect with Delta Chat using your IP address or a domain that points to it.
 
 ## Option 2: Using the Admin Web Interface
 
@@ -270,6 +303,21 @@ state_dir/
 ### Backups
 
 The simplest reliable backup is a snapshot or copy of the entire `state_dir` (ideally while the service is stopped, or using proper tools that handle SQLite WAL files correctly). If the application database is **PostgreSQL**, back that up separately — see [PostgreSQL as the application database](./18-postgres.md). `madmail install` always writes SQLite. To copy an existing SQLite application database into Postgres, use `madmail db sqlite-to-postgres` (same guide).
+
+### Windows upgrade compatibility
+
+Different historical Windows builds embedded SQLite migrations with LF or CRLF
+line endings. Builds containing the #255 compatibility fix recognize both exact
+historical checksum sets without changing your database's migration records.
+Keep a complete stopped-service backup before an upgrade, including any SQLite
+`-wal` files and the Maildir tree.
+
+If startup still reports an unrecognized migration checksum, preserve the
+backup and use a verified compatible binary while investigating. Do not delete
+the database, run `make reset-db` on a production installation, or overwrite
+arbitrary checksums to force startup. When downgrading to a build without this
+compatibility fix, retain a matching pre-upgrade backup; that older build may
+not recognize the database's line-ending variant.
 
 ## Self-Serving Binary and Documentation
 

@@ -1,3 +1,162 @@
+# [2.45.0](https://github.com/themadorg/madmail/compare/v2.44.3-unstable...v2.45.0-unstable) (2026-11-26)
+
+### Features
+
+* **www:** add the web client to the site navigation, hidden by default ([0015cfe](https://github.com/themadorg/madmail/commit/0015cfebbf7990ed25f92c2b16f46a16000c704a))
+* **www:** automatic colour mode, with an explicit control ([209faf8](https://github.com/themadorg/madmail/commit/209faf8a9da665422633c256860b8074e3077579))
+* **www:** declare the role variables the web client markup references ([38ee0da](https://github.com/themadorg/madmail/commit/38ee0da790667c70ec3ec5e17ebf4e668a27a9a1))
+* **www:** light/dark toggle with an opt-in theme default ([d7aee45](https://github.com/themadorg/madmail/commit/d7aee450c48ebe43a77ca93e05e9e599289ba116))
+* **www:** link the documentation from the main navigation ([18c5ebd](https://github.com/themadorg/madmail/commit/18c5ebd310edea8d4fad8d5552da2468580d5cbe))
+* **www:** route pill colours through palette variables ([e4ba6a5](https://github.com/themadorg/madmail/commit/e4ba6a52d370951aae245974ba4ef2289c224747))
+* **www:** route themeable values through custom properties ([f4da034](https://github.com/themadorg/madmail/commit/f4da0348bf6e6b3e15c6a993d0a35eccb13df222))
+* **www:** tell visitors the web client is a work in progress ([f87d753](https://github.com/themadorg/madmail/commit/f87d753cc444b9212e0687f752b1b9d7ed67bf76))
+
+### Bug Fixes
+
+* **themes:** match the code header band to the code block ([6997c33](https://github.com/themadorg/madmail/commit/6997c33ad8aec43d0817fa897b1270988128a893))
+* **themes:** validate the switcher's destination and palette name ([cfe3d53](https://github.com/themadorg/madmail/commit/cfe3d53a5e938512ab1e7903fe990e81e8bfb7be))
+* **www:** add the light class so selecting light takes effect ([9f8325e](https://github.com/themadorg/madmail/commit/9f8325e93f98ad8b1bf08a29b59c73796997d87b))
+* **www:** declare the favicon on every page ([1b0bbcb](https://github.com/themadorg/madmail/commit/1b0bbcb265b38f34875be09fbe7bd07c0a5ad6fe))
+* **www:** drop the hover fill from the colour mode control ([bcbe8ef](https://github.com/themadorg/madmail/commit/bcbe8ef860cc509d710b8a752c87582e9bbe787b))
+* **www:** follow new channel messages the way chats already do ([d16ffca](https://github.com/themadorg/madmail/commit/d16ffca7cfe6d7903bfc1e787492fb43fac2337f))
+* **www:** follow the colour preference without JavaScript ([f6446ab](https://github.com/themadorg/madmail/commit/f6446abd037a84bd8cb6b1096e71ab541e987946))
+* **www:** give the warning badges a legible foreground ([7c0b4f8](https://github.com/themadorg/madmail/commit/7c0b4f89fc8252fd76410879307c52ed154ff44a)), [#8](https://github.com/themadorg/madmail/issues/8), [#9](https://github.com/themadorg/madmail/issues/9)
+* **www:** keep link contrast on hover ([468c2c7](https://github.com/themadorg/madmail/commit/468c2c72ae7e8eb700f7b323e13b1aaf6ceae33e))
+* **www:** let the mode control take the default focus ring ([f705edf](https://github.com/themadorg/madmail/commit/f705edff669cf2eceb037935bb74d2aa1b7c59c5))
+* **www:** limit the pill knobs to the chartreuse badges ([a5f5d3e](https://github.com/themadorg/madmail/commit/a5f5d3e96d32d22e4e731a553ac989d5dabc656d)), [#94](https://github.com/themadorg/madmail/issues/94)
+* **www:** make logo.svg well-formed so the favicon can render ([4fda88e](https://github.com/themadorg/madmail/commit/4fda88e5d240d09b4d0b3e85bce7f4a381e9d0a4))
+* **www:** point the legacy docs pages at the current palette variable ([b03bcdd](https://github.com/themadorg/madmail/commit/b03bcdd80d742ba919ff7e1bda7f5763b0c19560))
+* **www:** remove the white veil from status pills and code headers ([583ba3e](https://github.com/themadorg/madmail/commit/583ba3ee46a933b7f57346c7077ffafcba6b8c4e))
+* **www:** render the admin API table of contents as links ([af7fb95](https://github.com/themadorg/madmail/commit/af7fb95c8b174ca977d1c471e5065ba304df1e3d))
+* **www:** route the remaining hardcoded surfaces through hooks ([e5afdb3](https://github.com/themadorg/madmail/commit/e5afdb36c660333afbbdcd0e5dbc58ecd951e093))
+* **www:** stop chat bubbles drifting left of the right margin ([8880cd2](https://github.com/themadorg/madmail/commit/8880cd2e0ed2852c7780f24fd0826b998d186f59))
+* **www:** stop highlighting elements that are not interactive ([6bedac9](https://github.com/themadorg/madmail/commit/6bedac9311360706e40138206b312a5f9a95891d))
+* **www:** style PATCH badges in the admin API docs ([ffb6987](https://github.com/themadorg/madmail/commit/ffb6987d56bbf20b1759230b3858ad7440de24d8))
+
+# [2.44.3](https://github.com/themadorg/madmail/compare/v2.44.2-unstable...v2.44.3-unstable) (2026-11-26)
+
+### Bug Fixes
+
+* **db:** recognize historical SQLite migration line endings ([a316ff1](https://github.com/themadorg/madmail/commit/a316ff1b815387d8b4e16012a5ad7c17a03cd8de)), [#255](https://github.com/themadorg/madmail/issues/255)
+* **deps:** update url to 2.5.9 for RUSTSEC-2026-0592 ([22ab886](https://github.com/themadorg/madmail/commit/22ab88697713a36f94b0897dd084235294f96ee4))
+* **deps:** update url to 2.5.9 for RUSTSEC-2026-0592 ([de7e7e1](https://github.com/themadorg/madmail/commit/de7e7e19ea7664fbea0c4adbaef0c35f1542112a))
+* **storage:** open streamed blobs writable before flushing ([7ec03a7](https://github.com/themadorg/madmail/commit/7ec03a79afc8edb3437a798b387a5efef5488038))
+* **storage:** use Windows-safe Maildir flag filenames ([471fef1](https://github.com/themadorg/madmail/commit/471fef11609012aab3eabd20c0f74e0de856d885)), [#254](https://github.com/themadorg/madmail/issues/254)
+
+# [2.44.2](https://github.com/themadorg/madmail/compare/v2.44.1-unstable...v2.44.2-unstable) (2026-11-19)
+
+### Bug Fixes
+
+* update the release SQLite version pins ([f3e2612](https://github.com/themadorg/madmail/commit/f3e2612de772caedc76fa3cedefcf0e70fb84961))
+* upgrade sqlx to 0.9.1 for the SQLite advisory ([8851af2](https://github.com/themadorg/madmail/commit/8851af2b22ad288b452045f4efecf0f5ec59f5c6)), [#4516](https://github.com/themadorg/madmail/issues/4516), [#4517](https://github.com/themadorg/madmail/issues/4517)
+
+# [2.44.1](https://github.com/themadorg/madmail/compare/v2.44.0-unstable...v2.44.1-unstable) (2026-11-06)
+
+### Bug Fixes
+
+* **landing:** add agent discovery response headers via Cloudflare ([dafa8da](https://github.com/themadorg/madmail/commit/dafa8da64c215d79066ff2ae1bff8ef0e769cd98))
+
+# [2.44.0](https://github.com/themadorg/madmail/compare/v2.43.0-unstable...v2.44.0-unstable) (2026-11-06)
+
+### Features
+
+* **www:** filter Persian database guide by OS and install method ([7683460](https://github.com/themadorg/madmail/commit/768346042b0923b5a6c800e6543941653d23f9df))
+* **www:** switch documentation between available languages ([8690245](https://github.com/themadorg/madmail/commit/869024587d97916566b19a7b9008dfa3572e9f8a))
+
+### Bug Fixes
+
+* **www:** follow admin language for documentation ([2f58441](https://github.com/themadorg/madmail/commit/2f5844194f5473faccdb9d24c3bb566e46dbd6eb))
+* **www:** match scrollbars to the page theme ([6fead80](https://github.com/themadorg/madmail/commit/6fead80df9b5b06127e87d0ad8b1aaff3eb71309))
+* **www:** use complete HTTPS URLs in deployment commands ([9dede08](https://github.com/themadorg/madmail/commit/9dede088212686c74728ccb49b8792b8103f3b79))
+
+# [2.43.0](https://github.com/themadorg/madmail/compare/v2.42.0-unstable...v2.43.0-unstable) (2026-11-05)
+
+### Features
+
+* **website:** add Persian localization and mobile image viewer ([32cddc4](https://github.com/themadorg/madmail/commit/32cddc4d9592fd7b13fdb3e71d044cce94cf747e))
+
+### Bug Fixes
+
+* **admin:** report stored values and validate paths before writes ([8a0a6c4](https://github.com/themadorg/madmail/commit/8a0a6c427533017be5fd54609090a4124de2c2d3))
+* **admin:** validate admin paths before changing settings ([470ad77](https://github.com/themadorg/madmail/commit/470ad77999d52c863e408faeff2785a25ba89bed))
+* **config:** enforce deployment configuration precedence ([a6a5a28](https://github.com/themadorg/madmail/commit/a6a5a2873eed48b7e4fda544e7dd63bc5ee006f7))
+* **config:** lock settings only from explicit sources ([5f6a2ca](https://github.com/themadorg/madmail/commit/5f6a2ca491a7236b7f1f69e81e8cc36738c70ce4))
+* **release:** keep automatic releases within the current major ([5f73fff](https://github.com/themadorg/madmail/commit/5f73fff3af789360da97f387471459fa12142e85))
+
+### BREAKING CHANGES
+
+* explicit environment and configuration-file settings now override stored database values and reject database-backed writes and resets. Remove the controlling setting and restart to restore database management.
+
+# [2.42.0](https://github.com/themadorg/madmail/compare/v2.41.0-unstable...v2.42.0-unstable) (2026-11-05)
+
+### Features
+
+* **deploy:** add Docker Compose project and Helm chart ([4dc7623](https://github.com/themadorg/madmail/commit/4dc7623eb967385c1385cc570f23bd8a77a30156))
+
+### Bug Fixes
+
+* **deploy:** address review findings in chart and compose ([590517d](https://github.com/themadorg/madmail/commit/590517d0ee37c8d296d540fda461b5284ddbc6ca))
+* **deploy:** bump the chart to the 2.41.0 release ([6c18a41](https://github.com/themadorg/madmail/commit/6c18a4149fc05b4357aafba6a1b56510a64a70b5))
+* **deploy:** keep the defaults working with the published latest image ([2edd0dd](https://github.com/themadorg/madmail/commit/2edd0dd3781fae5898a054f585abff14b67127d4))
+* **deploy:** run the Compose service as non-root and lock down its files ([e63842b](https://github.com/themadorg/madmail/commit/e63842b1dc1f086a54f8003b101ac83db95f6140))
+* **deploy:** run the Helm chart as non-root and pin the image ([5c8ca0d](https://github.com/themadorg/madmail/commit/5c8ca0db18c017d1c0c34aa809d87b978d2bea54))
+* **landing:** link deploy/ files to GitHub from the docs ([14c35b9](https://github.com/themadorg/madmail/commit/14c35b9d2d27bf8fb203f69f5e00ea1809ece5ee))
+
+# [2.41.0](https://github.com/themadorg/madmail/compare/v2.40.0-unstable...v2.41.0-unstable) (2026-11-05)
+
+### Features
+
+* **install:** add isolated user and systemd repair modes ([b0f4fdb](https://github.com/themadorg/madmail/commit/b0f4fdb06f400cd364fbd74e6f1daf930698eaff))
+
+### Bug Fixes
+
+* **install:** accept a half-made state directory madmail created ([56e1cf6](https://github.com/themadorg/madmail/commit/56e1cf65006243227c0b1b7ecb8e1cc1ec5dd81e))
+* **install:** check and change files through descriptors as root ([2a6f228](https://github.com/themadorg/madmail/commit/2a6f2287007e648e5f24c378d7cf41edd9a295a2))
+* **install:** chown hard-linked mail files in the state walk ([a7689dc](https://github.com/themadorg/madmail/commit/a7689dc4a249777dc165d87377f61eb3594f54f6))
+* **install:** chown the state tree by file descriptor ([4e14921](https://github.com/themadorg/madmail/commit/4e1492155a921307fed6b0aa5ce663d6bcb5885a))
+* **install:** escape service-controlled paths and print safe manual steps ([e8f0ddb](https://github.com/themadorg/madmail/commit/e8f0ddbb67c4e83f95102dda3f735137b121d299))
+* **install:** fail closed on account lookups and refuse system trees ([8b0cfb0](https://github.com/themadorg/madmail/commit/8b0cfb0952e0a16daff71cf3c6d283c2d5d207d4))
+* **install:** fail closed when getent answers another question ([c512be3](https://github.com/themadorg/madmail/commit/c512be3fcf8c21c68326462de0cc34a680bdfd7d))
+* **install:** follow link hops when deciding a path is in the state tree ([13b3d4f](https://github.com/themadorg/madmail/commit/13b3d4f8f1e983d0e11a0bc4927c5f3d83ed3182))
+* **install:** give in-tree files their owner on creation, drop the walk allowlist ([18bc144](https://github.com/themadorg/madmail/commit/18bc14455a97d0e7b7a54c499b7f357b2b4b9f80))
+* **install:** handle home paths and failed account migrations ([e453db9](https://github.com/themadorg/madmail/commit/e453db950f5cfbaa50fac843d2ff95460095a6b5))
+* **install:** keep full installs safe on existing homes and links ([ed9f90c](https://github.com/themadorg/madmail/commit/ed9f90c04e48706aac7041e10c6cf6f8369cac95)), [#222](https://github.com/themadorg/madmail/issues/222)
+* **install:** leave service-tree TLS files to the descriptor walk ([b80b860](https://github.com/themadorg/madmail/commit/b80b860567139d72bcb2ce0c36b2186a7e0aa407))
+* **install:** make account and unit repair safe on live installs ([e5b0f14](https://github.com/themadorg/madmail/commit/e5b0f14bf60345fc77b5e1eb6af55948acc89ec2)), [#222](https://github.com/themadorg/madmail/issues/222)
+* **install:** never hand another account's files to the service ([f774200](https://github.com/themadorg/madmail/commit/f7742008da6ebf89edd6ba0b822b96d2e7bebf07))
+* **install:** quote account names and complete the stop steps ([c0ce482](https://github.com/themadorg/madmail/commit/c0ce482832c301fadd76d732a4c15c03bb35d29e))
+* **install:** refuse a state directory that is not madmail's own ([e90f9c3](https://github.com/themadorg/madmail/commit/e90f9c356f03276fc77ca0121c44e9b284de60cf))
+* **install:** see NSS accounts and refuse more state directories ([599d74d](https://github.com/themadorg/madmail/commit/599d74db511f825fd2c441edccd413c6fc0fd625))
+* **install:** support explicit system installs with custom paths ([b2d2960](https://github.com/themadorg/madmail/commit/b2d29601b7734d425623db4bd14fcb371f950461)), [#216](https://github.com/themadorg/madmail/issues/216)
+* **install:** treat any ancestor resolving into the state tree as in-tree ([3421197](https://github.com/themadorg/madmail/commit/342119752172746db593e6b8d751a6955e7f5011))
+* **install:** use the DKIM imports on every target ([9178ce1](https://github.com/themadorg/madmail/commit/9178ce1eec632c47e824d1794fcaefa3f3130cc3))
+* **install:** write WorkingDirectory= verbatim and guard test binary ([c6df78e](https://github.com/themadorg/madmail/commit/c6df78ec5ace4ebfcee97250bbc373b669798726)), [#220](https://github.com/themadorg/madmail/issues/220)
+* **uninstall:** apply the dedicated-directory rule to every source ([ac2524f](https://github.com/themadorg/madmail/commit/ac2524fa75a737f34835a33b75a99c91a89aae58))
+* **uninstall:** fail closed on untrusted groups and remove trees through descriptors ([848c668](https://github.com/themadorg/madmail/commit/848c6685fac5826cda8749abe76b4aa84ec8ef4b))
+* **uninstall:** find custom config dirs from the unit's --config ([d1c87e4](https://github.com/themadorg/madmail/commit/d1c87e4adb2c14bbed1c9059413174d9124cbaff)), [#220](https://github.com/themadorg/madmail/issues/220)
+* **uninstall:** keep raw JSON paths and share the trust account list ([c76fa13](https://github.com/themadorg/madmail/commit/c76fa13812413c591b6e7e619e24a9a979904f37))
+* **uninstall:** leave an untrusted path in place and go on ([298b9f8](https://github.com/themadorg/madmail/commit/298b9f86ae40c36183d865759e0c8365f1fac41c))
+* **uninstall:** let config paths inside a state directory go with it ([768b898](https://github.com/themadorg/madmail/commit/768b89870e309c8277171bf09b247aa4aca541a5))
+* **uninstall:** never remove shared directories named in a unit ([46856db](https://github.com/themadorg/madmail/commit/46856db87b13d313876f1e5ec76434f2e1708e08))
+* **uninstall:** refuse group-writable files in the root-only check ([d21e671](https://github.com/themadorg/madmail/commit/d21e671823295b7d62af8bc25139af0ba78b66fb))
+
+# [2.40.0](https://github.com/themadorg/madmail/compare/v2.39.2-unstable...v2.40.0-unstable) (2026-11-05)
+
+### Features
+
+* **federation:** add outbound transport allow/block ([f699b25](https://github.com/themadorg/madmail/commit/f699b2595ed8f6547072a6c25771d74302ee34f3)), [#57](https://github.com/themadorg/madmail/issues/57)
+* **federation:** add per-domain transport overrides ([89343d2](https://github.com/themadorg/madmail/commit/89343d23e1291e928ec5951f195bcd86d06f8050)), [#57](https://github.com/themadorg/madmail/issues/57)
+* **federation:** report outbound delivery failure to the sender ([9c0d94f](https://github.com/themadorg/madmail/commit/9c0d94fe2a116289c1a40bf7c031478af17e9bf1)), [#57](https://github.com/themadorg/madmail/issues/57)
+
+### Bug Fixes
+
+* **admin:** check the whole federation POST before saving any field ([579a9e8](https://github.com/themadorg/madmail/commit/579a9e830cc0e1d48864caf3feee2fdeab25d07a))
+* **delivery:** keep the delivery report reason in CRLF lines ([0b252de](https://github.com/themadorg/madmail/commit/0b252ded87af8dc741c694d0ae153ad6f4f7d94a))
+* **delivery:** keep the report boundary out of every part ([7582067](https://github.com/themadorg/madmail/commit/758206700dad85416ee1c7d936f2489cf8fc160c))
+* **federation:** harden sender delivery reports and test queue wiring ([e50e076](https://github.com/themadorg/madmail/commit/e50e076d20ce8a053a98cd2dcd73332bf06740ec)), [#191](https://github.com/themadorg/madmail/issues/191)
+* **federation:** lock and validate domain transport override writes ([851d485](https://github.com/themadorg/madmail/commit/851d485dd4015643f0e64ed416161645f7f18896)), [#189](https://github.com/themadorg/madmail/issues/189), [#188](https://github.com/themadorg/madmail/issues/188)
+* **federation:** tighten outbound transport policy handling ([8456ce9](https://github.com/themadorg/madmail/commit/8456ce9f1ad845772941855674fe56af5c5b7013)), [#188](https://github.com/themadorg/madmail/issues/188), [#191](https://github.com/themadorg/madmail/issues/191)
+
 # [2.39.2](https://github.com/themadorg/madmail/compare/v2.39.1-unstable...v2.39.2-unstable) (2026-11-05)
 
 ### Bug Fixes

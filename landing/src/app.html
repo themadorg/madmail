@@ -15,7 +15,7 @@
 					d.dataset.theme = light ? 'light' : 'dark';
 					if (light) d.dataset.light = '';
 				} catch (_) {}
-				var p = location.pathname;
+				var p = location.pathname.replace(/^\/fa(?=\/|$)/, '') || '/';
 				d.classList.toggle('docs-theme', /^\/(docs|releases|blog)(\/|$)/.test(p));
 			})();
 		</script>

@@ -1,4 +1,6 @@
 <script>
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { t, localize } = useSiteLanguage();
 	import { browser } from '$app/environment';
 	import { goto } from '$app/navigation';
 	import { loadSearchPages, searchPalette } from '$lib/commandSearch.js';
@@ -23,7 +25,10 @@
 
 	const results = $derived.by(() => {
 		theme.light;
-		return searchPalette(pages ?? [], query);
+		const translatedPages = (pages ?? []).map((item) => ({ ...item,
+			label: t(item.label), group: t(item.group), text: `${item.text ?? ''} ${item.label}`
+		}));
+		return searchPalette(translatedPages, query);
 	});
 
 	/** @type {HTMLInputElement | undefined} */
@@ -122,7 +127,7 @@
 	/** @param {string} href */
 	function navigate(href) {
 		close();
-		goto(href);
+		goto(localize(href));
 	}
 </script>
 
@@ -167,12 +172,12 @@
 						onclick={() => runItem(item)}
 					>
 						<span class="result-main">
-							<span class="label">{item.label}</span>
+							<span class="label">{t(item.label)}</span>
 							{#if item.hint && (query.trim() || item.kind === 'command')}
-								<span class="match">{item.hint}</span>
+								<span class="match">{t(item.hint)}</span>
 							{/if}
 						</span>
-						<span class="group">{item.group}</span>
+						<span class="group">{t(item.group)}</span>
 					</button>
 				{/each}
 			{:else}

@@ -12,8 +12,10 @@ Public CI versions the repository and publishes **unsigned testing** builds. Sta
 |---------|------|
 | `fix:`, `perf:`, `revert:` | patch |
 | `feat:` | minor |
-| Breaking change (`!` or a `BREAKING CHANGE` footer) | major |
+| Breaking change (`!` or a `BREAKING CHANGE` footer) | minor; major only with explicit `--allow-major` |
 | `docs:`, `chore:`, `ci:`, `test:`, and other types | none |
+
+Automatic releases stay within the current major version, including breaking fixes. Breaking-change warnings remain in the changelog and release notes. A deliberate major release requires an operator to pass `--allow-major` to `scripts/release.py`; CI does not pass this option. Use a dry run with that flag before preparing a major release.
 
 The numeric manifests stay `X.Y.Z`. The `-unstable` suffix is only on the Git tag, GitHub prerelease, and container tags.
 
@@ -60,7 +62,7 @@ The prerelease uploads these 16 assets:
 
 `madmail-linux-amd64-legacy` is a fully static x86_64 glibc PIE. CI runs `cargo rustc -p chatmail --release --locked --bin madmail -- -C target-feature=+crt-static` and rejects the file if it has an ELF interpreter, a shared-library `DT_NEEDED` entry, or no GNU ABI note. `scripts/build-release-static.sh` is not in this repository; the job inlines that public recipe instead of calling the script. `zig cc` is not used for this file. The workflow runs `madmail version` on the Ubuntu builder. That is not a Debian 12 boot.
 
-Every server links the SQLite amalgamation inside the locked `libsqlite3-sys` 0.30.1 crate. The workspace `sqlx` 0.8.6 feature `sqlite` enables `sqlx-sqlite/bundled`, which supplies `SQLITE_ENABLE_COLUMN_METADATA` and `SQLITE_ENABLE_UNLOCK_NOTIFY`. The builds do not download a second SQLite or link the runner's system library. The musl jobs still use `cargo-zigbuild` so that bundled C is compiled for the musl target. The arm64 glibc job sets the aarch64 gcc as the C compiler and linker for the same reason. ARMv7 and Windows ARM64 are not part of this prerelease.
+Every server links the SQLite amalgamation inside the locked `libsqlite3-sys` 0.40.0 crate. The workspace `sqlx` 0.9.1 feature `sqlite` enables `sqlx-sqlite/bundled`, which supplies `SQLITE_ENABLE_COLUMN_METADATA` and `SQLITE_ENABLE_UNLOCK_NOTIFY`. The builds do not download a second SQLite or link the runner's system library. The musl jobs still use `cargo-zigbuild` so that bundled C is compiled for the musl target. The arm64 glibc job sets the aarch64 gcc as the C compiler and linker for the same reason. ARMv7 and Windows ARM64 are not part of this prerelease.
 
 The publisher accepts exactly those eight binaries, rejects duplicate bytes, and creates the archives itself. A missing, extra, or mismatched file fails the job. Uploads do not use `--clobber`. A retry reuses matching bytes and fails if an existing asset differs. Publication runs only after the generic build, the tests, the admin-web build, and all six platform jobs succeed. A failed required job skips the prerelease, and the unstable image is still published only after that prerelease succeeds.
 

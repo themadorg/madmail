@@ -1,5 +1,7 @@
 # 10 — Web Services and Admin API (chatmail-www + chatmail-admin)
 
+Configuration precedence is **environment → explicit file setting → database → defaults**. A `CHATMAIL_*` variable, a `.conf` `settings { }` entry, or a top-level TOML setting protects its value from database-backed commands. Listener lines and other module directives are file defaults these commands override. File/environment changes require restart. See [configuration sources and migration](../guide/configuration.md).
+
 This layer is what normal users, Delta Chat desktop, and operators interact with over HTTP.
 
 ## Public Surface: `chatmail-www`
@@ -15,7 +17,7 @@ This is the "face" of a chatmail server for browsers and lightweight clients.
 - `/docs/*` — multi-language documentation (en, fa, ru, es, ...)
 - `/webimap/*` + `GET /webimap/ws` — REST + WebSocket subset of IMAP for browser / desktop clients
 - `/websmtp/send` — lightweight message submission (used by some web clients)
-- `/share` and `/inv/*` — contact sharing and invite links
+- `/share` and `/inv/*` — contact sharing and invite links. Public `/share` and slug pages follow `__CONTACT_SHARING_ENABLED__`, then the `enable_contact_sharing` value captured at process start. A CLI or Admin API change applies on the next request. Editing the file, with no saved row, needs a restart. `sharing.db` stays when the pages are off.
 - `/madmail` — download the current server binary (useful for bootstrap)
 - `/app` — Delta Chat app download links
 

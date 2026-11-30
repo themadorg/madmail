@@ -1,4 +1,6 @@
 <script>
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { t } = useSiteLanguage();
 	import { page } from '$app/state';
 	import {
 		defaultDescription,
@@ -22,16 +24,16 @@
 		if (page.data?.fullTitle) return page.data.fullTitle;
 
 		if (page.data?.metaTitle || page.data?.title) {
-			return `${page.data.metaTitle ?? page.data.title} · Madmail`;
+			return `${t(page.data.metaTitle ?? page.data.title)} · ${t("Madmail")}`;
 		}
 
 		return defaultTitle;
 	});
 
-	const description = $derived(page.data?.description || defaultDescription);
+	const description = $derived(t(page.data?.description || defaultDescription));
 	// Pages that render the same content as another URL point their canonical at it.
 	const canonicalUrl = $derived(`${siteOrigin}${page.data?.canonical ?? page.url.pathname}`);
-	const locale = $derived(ogLocales[page.data?.language ?? 'en'] ?? 'en_US');
+	const locale = $derived(ogLocales[page.data?.language ?? page.data?.lang ?? 'en'] ?? 'en_US');
 	/** Other editions of this page, as og:locale:alternate. */
 	const altLocales = $derived(
 		(page.data?.alternates ?? [])
@@ -60,10 +62,10 @@
 		<link rel="alternate" hreflang={alternate.hreflang} href={`${siteOrigin}${alternate.href}`} />
 	{/each}
 	{#if markdownHref}
-		<link rel="alternate" type="text/markdown" title="Markdown" href={markdownHref} />
+		<link rel="alternate" type="text/markdown" title={t("Markdown")} href={markdownHref} />
 	{/if}
-	<link rel="alternate" type="application/rss+xml" title="Madmail blog" href="/blog/rss.xml" />
-	<link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt" />
+	<link rel="alternate" type="application/rss+xml" title={t("Madmail blog")} href="/blog/rss.xml" />
+	<link rel="alternate" type="text/plain" title={t("llms.txt")} href="/llms.txt" />
 
 	<meta property="og:type" content={page.data?.article ? 'article' : 'website'} />
 	{#if page.data?.article}
