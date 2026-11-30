@@ -1,3 +1,9 @@
+# [2.46.0](https://github.com/themadorg/madmail/compare/v2.45.0-unstable...v2.46.0-unstable) (2026-11-30)
+
+### Features
+
+* add a global contact-sharing switch ([569b7b7](https://github.com/themadorg/madmail/commit/569b7b72a72b0a9ff73188d20c586ea7e4f06af8)), [#247](https://github.com/themadorg/madmail/issues/247)
+
 # [2.45.0](https://github.com/themadorg/madmail/compare/v2.44.3-unstable...v2.45.0-unstable) (2026-11-26)
 
 ### Features

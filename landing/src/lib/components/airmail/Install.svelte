@@ -1,6 +1,7 @@
 <script>
 	import { useI18n } from '$lib/i18n/use.svelte.js';
 	import { repo } from '$lib/nav.js';
+	import AgentInstall from '$lib/components/AgentInstall.svelte';
 
 	const i18n = useI18n();
 
@@ -106,6 +107,7 @@ sudo systemctl enable --now madmail`
 			{i18n.t('install_other')}
 			<a class="textlink" href="/releases">{i18n.t('install_all_releases')}</a>
 		</p>
+		<AgentInstall />
 	</div>
 </section>
 
