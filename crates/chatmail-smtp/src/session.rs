@@ -814,7 +814,7 @@ fn parse_auth_plain(line: &str) -> Result<(String, String)> {
     Ok((user.to_string(), pass.to_string()))
 }
 
-pub const PGP_MIME_BODY: &[u8] = b"From: sender@test\r\nTo: rcpt@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+pub const PGP_MIME_BODY: &[u8] = b"From: sender@test\r\nTo: rcpt@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
 
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
@@ -1091,7 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn smtp_still_accepts_real_pgp_mime() {
         let t = smtp_data_transcript(
-            "From: sender@test\r\nTo: rcpt@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n",
+            "From: sender@test\r\nTo: rcpt@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n",
         )
         .await;
         assert!(
@@ -1130,7 +1130,7 @@ mod tests {
                 "MAIL FROM:<sender@test>",
                 "RCPT TO:<sender@test>",
                 "DATA",
-                "DATA:From: other@test\r\nTo: sender@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n",
+                "DATA:From: other@test\r\nTo: sender@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n",
                 ".DATA_END",
             ],
         )
@@ -1620,7 +1620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (pool, _ctx, cfg, auth) = submission_auth_setup(&[("alice@test", "secret")]).await;
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
-        let body = "From: Alice Example <alice@test>\r\nTo: alice@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = "From: Alice Example <alice@test>\r\nTo: alice@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let t = smtp_dialog(
             cfg,
             pool,
@@ -1646,7 +1646,7 @@ mod tests {
     #[tokio::test]
     async fn submission_from_display_name_wrong_mailbox_rejected() {
         let (pool, ctx, cfg, auth) = submission_auth_setup(&[("alice@test", "secret")]).await;
-        let body = "From: Alice <bob@test>\r\nTo: alice@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = "From: Alice <bob@test>\r\nTo: alice@test\r\nSubject: e\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let t = smtp_dialog(
             cfg,
             pool,

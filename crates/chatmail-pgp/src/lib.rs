@@ -16,7 +16,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use chatmail_types::{ChatmailError, Result};
-use mail_parser::{Message, MessageParser, MessagePart, MimeHeaders, PartType};
+use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnforceOptions {
@@ -35,10 +35,6 @@ pub struct EnforceOptions {
 /// Rejects unencrypted mail, including messages that only mention
 /// `application/pgp-encrypted` in headers, body text, or MIME parameters.
 pub fn enforce_encryption(raw: &[u8], opts: &EnforceOptions) -> Result<()> {
-    if is_allowed_bounce_raw(raw, &opts.mail_from) {
-        return Ok(());
-    }
-
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Err(ChatmailError::EncryptionNeeded(
             "unparseable message".into(),
@@ -74,28 +70,24 @@ fn is_multipart_encrypted_root(msg: &Message<'_>) -> bool {
     msg.is_content_type("multipart", "encrypted")
 }
 
-/// Real PGP/MIME: root is `multipart/encrypted` and some part is
-/// `Content-Type: application/pgp-encrypted` (RFC 3156 control part).
+/// Real PGP/MIME (RFC 3156 section 4): the root is `multipart/encrypted` with
+/// exactly two children, the `application/pgp-encrypted` control part and then
+/// the `application/octet-stream` part carrying the encrypted data. Any other
+/// shape (a plaintext second part, a lone control part, a control part nested
+/// in an attached message) is rejected.
 fn is_valid_pgp_mime(msg: &Message<'_>) -> bool {
-    is_multipart_encrypted_root(msg) && has_pgp_encrypted_control_part(msg)
-}
-
-fn has_pgp_encrypted_control_part(msg: &Message<'_>) -> bool {
-    for part in &msg.parts {
-        if part_is_pgp_encrypted_control(part) {
-            return true;
-        }
-        if let PartType::Message(nested) = &part.body {
-            if has_pgp_encrypted_control_part(nested) {
-                return true;
-            }
-        }
+    if !is_multipart_encrypted_root(msg) {
+        return false;
     }
-    false
-}
-
-fn part_is_pgp_encrypted_control(part: &MessagePart<'_>) -> bool {
-    part.is_content_type("application", "pgp-encrypted")
+    let Some(PartType::Multipart(children)) = msg.parts.first().map(|root| &root.body) else {
+        return false;
+    };
+    let [control, data] = children.as_slice() else {
+        return false;
+    };
+    let part = |id: &u32| msg.parts.get(*id as usize);
+    part(control).is_some_and(|p| p.is_content_type("application", "pgp-encrypted"))
+        && part(data).is_some_and(|p| p.is_content_type("application", "octet-stream"))
 }
 
 /// Delta Chat Secure-Join handshake (Madmail `isSecureJoinHeader` + `streamValidateSecureJoinMIME`).
@@ -219,17 +211,19 @@ fn secure_join_body_prefix(msg: &Message<'_>) -> bool {
     false
 }
 
-fn is_allowed_bounce_raw(raw: &[u8], mail_from: &str) -> bool {
-    if !mail_from.to_ascii_lowercase().contains("mailer-daemon") {
-        return false;
-    }
-    std::str::from_utf8(raw)
-        .map(|s| s.to_ascii_lowercase().contains("multipart/report"))
-        .unwrap_or(false)
+/// Envelope sender's local part is `mailer-daemon` (not merely containing it).
+fn is_mailer_daemon(mail_from: &str) -> bool {
+    mail_from
+        .trim()
+        .trim_start_matches('<')
+        .to_ascii_lowercase()
+        .starts_with("mailer-daemon@")
 }
 
+/// Bounce: mailer-daemon sender and a parsed `multipart/report` root. A raw
+/// `multipart/report` substring in the body does not count.
 fn is_allowed_bounce(msg: &Message<'_>, mail_from: &str) -> bool {
-    if !mail_from.to_ascii_lowercase().contains("mailer-daemon") {
+    if !is_mailer_daemon(mail_from) {
         return false;
     }
     msg.is_content_type("multipart", "report")
@@ -276,7 +270,7 @@ secure-join: vc-request\r\n\
 mod tests {
     use super::*;
 
-    const PGP_MIME: &[u8] = b"From: a@b.test\r\nTo: c@d.test\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b--\r\n";
+    const PGP_MIME: &[u8] = b"From: a@b.test\r\nTo: c@d.test\r\nContent-Type: multipart/encrypted; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
 
     /// P4-UT01 / TDD §1 PGP reject plaintext
     #[test]
@@ -591,6 +585,65 @@ Content-Type: multipart/mixed; boundary=\"{MARKER}\"\r\n\r\n\
             assert_encryption_needed(
                 &plain_with("Subject: hi\r\n", body),
                 &format!("near-miss body {body:?} must remain rejected"),
+            );
+        }
+    }
+
+    fn encrypted_with(parts: &str) -> Vec<u8> {
+        format!(
+            "From: a@b.test\r\nTo: c@d.test\r\n\
+Content-Type: multipart/encrypted; protocol=\"{MARKER}\"; boundary=\"b\"\r\n\r\n{parts}--b--\r\n"
+        )
+        .into_bytes()
+    }
+
+    const CONTROL: &str = "--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n";
+
+    #[test]
+    fn test_reject_pgp_mime_with_plaintext_second_part() {
+        let raw = encrypted_with(&format!(
+            "{CONTROL}--b\r\nContent-Type: text/plain\r\n\r\ncleartext payload\r\n"
+        ));
+        assert_encryption_needed(&raw, "control part followed by plaintext");
+    }
+
+    #[test]
+    fn test_reject_pgp_mime_with_control_part_only() {
+        assert_encryption_needed(&encrypted_with(CONTROL), "lone control part");
+    }
+
+    #[test]
+    fn test_reject_pgp_mime_with_extra_part() {
+        let raw = encrypted_with(&format!(
+            "{CONTROL}--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\nsmuggled\r\n"
+        ));
+        assert_encryption_needed(&raw, "third part after the encrypted data");
+    }
+
+    #[test]
+    fn test_reject_control_part_nested_in_attached_message() {
+        let raw = format!(
+            "From: a@b.test\r\nTo: c@d.test\r\n\
+Content-Type: multipart/encrypted; boundary=\"o\"\r\n\r\n\
+--o\r\nContent-Type: text/plain\r\n\r\ncleartext\r\n\
+--o\r\nContent-Type: message/rfc822\r\n\r\n{}\r\n--o--\r\n",
+            String::from_utf8(PGP_MIME.to_vec()).unwrap()
+        );
+        assert_encryption_needed(raw.as_bytes(), "control part only inside attached message");
+    }
+
+    #[test]
+    fn test_reject_fake_bounce_with_report_in_body() {
+        let raw = b"From: x@evil.test\r\nTo: c@d.test\r\nContent-Type: text/plain\r\n\r\nmultipart/report\r\n";
+        for mail_from in ["mailer-daemon@evil.test", "not-mailer-daemon@evil.test"] {
+            let opts = EnforceOptions {
+                mail_from: mail_from.into(),
+                recipients: vec![],
+            };
+            assert!(
+                enforce_encryption(raw, &opts).is_err(),
+                "plaintext with multipart/report in body from {mail_from}"
             );
         }
     }
