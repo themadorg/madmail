@@ -403,7 +403,13 @@ async fn run_post_install_windows_steps(
             post.service_started = start;
         }
         if want_firewall {
-            firewall_cmd::apply_rules(cfg.enable_turn, cfg.enable_ss, cfg.enable_iroh)?;
+            firewall_cmd::apply_rules(
+                cfg.enable_turn,
+                cfg.enable_ss,
+                cfg.enable_iroh,
+                // Install writes no relay range override, so the server uses the default.
+                chatmail_config::turn_relay_ports::TurnRelayPortRange::default_range(),
+            )?;
             post.firewall_applied = true;
             if !global.json {
                 println!("✓ Windows Firewall rules applied");
@@ -1760,6 +1766,7 @@ mod tests {
             enable_chatmail: true,
             enable_ss: true,
             enable_iroh: true,
+            no_turn: false,
             turn_off_tls: false,
             dry_run: true,
             skip_systemd: false,
@@ -2014,6 +2021,7 @@ mod tests {
             enable_chatmail: false,
             enable_ss: false,
             enable_iroh: false,
+            no_turn: false,
             turn_off_tls: false,
             dry_run: false,
             skip_systemd: true,
@@ -2200,38 +2208,39 @@ mod tests {
             json: false,
         };
         let args = InstallArgs {
+            user_only: false,
+            systemd_only: false,
+            system: false,
+            local: false,
+            non_interactive: false,
+            simple: true,
+            domain: None,
+            hostname: None,
+            ip: Some(EXAMPLE_PUBLIC_IP.into()),
+            config_dir: None,
+            state_dir: None,
+            tls_mode: None,
+            cert_path: None,
+            key_path: None,
+            acme_email: None,
+            enable_chatmail: false,
+            enable_ss: false,
+            enable_iroh: false,
             no_turn: true,
-            ..InstallArgs {
-                non_interactive: false,
-                simple: true,
-                domain: None,
-                hostname: None,
-                ip: Some(EXAMPLE_PUBLIC_IP.into()),
-                config_dir: None,
-                state_dir: None,
-                tls_mode: None,
-                cert_path: None,
-                key_path: None,
-                acme_email: None,
-                enable_chatmail: false,
-                enable_ss: false,
-                enable_iroh: false,
-                no_turn: false,
-                turn_off_tls: false,
-                dry_run: false,
-                skip_systemd: false,
-                skip_user: false,
-                install_service: false,
-                start_service: false,
-                firewall: false,
-                binary_path: None,
-                obtain_certificate: false,
-                no_obtain_certificate: true,
-                cert_only: false,
-                http_listen: "0.0.0.0:80".into(),
-                auto_ip_cert: false,
-                lang: "en".into(),
-            }
+            turn_off_tls: false,
+            dry_run: false,
+            skip_systemd: false,
+            skip_user: false,
+            install_service: false,
+            start_service: false,
+            firewall: false,
+            binary_path: None,
+            obtain_certificate: false,
+            no_obtain_certificate: true,
+            cert_only: false,
+            http_listen: "0.0.0.0:80".into(),
+            auto_ip_cert: false,
+            lang: "en".into(),
         };
         let cfg = InstallConfig::from_args(&global, &args).unwrap();
         assert!(!cfg.enable_turn);

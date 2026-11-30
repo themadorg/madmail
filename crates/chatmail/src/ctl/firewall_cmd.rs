@@ -17,8 +17,8 @@
 
 //! `madmail firewall` — Windows Firewall inbound rules for mail/HTTP/TURN listeners.
 
-use chatmail_config::turn_relay_ports::{DEFAULT_TURN_RELAY_PORT_MAX, DEFAULT_TURN_RELAY_PORT_MIN};
-use chatmail_config::{Args, FirewallCommand, FIREWALL_RULE_PREFIX};
+use chatmail_config::turn_relay_ports::TurnRelayPortRange;
+use chatmail_config::{load_config, Args, FirewallCommand, FIREWALL_RULE_PREFIX};
 use chatmail_types::{ChatmailError, Result};
 
 use super::output::CtlOut;
@@ -57,10 +57,16 @@ pub fn ensure_http01_inbound() -> Result<()> {
 
 /// Open standard Madmail ports (and optional TURN / SS / Iroh).
 ///
-/// When `turn` is set, opens TURN **control** (UDP/TCP 3478) and the default
-/// **media relay** UDP range (49152–65535). Control alone is not enough for
-/// Delta Chat audio/video once ICE uses relayed candidates.
-pub fn apply_rules(turn: bool, ss: bool, iroh: bool) -> Result<Vec<String>> {
+/// When `turn` is set, opens TURN **control** (UDP/TCP 3478) and the **media
+/// relay** UDP range `relay` (the server's effective allocation range). Control
+/// alone is not enough for Delta Chat audio/video once ICE uses relayed
+/// candidates.
+pub fn apply_rules(
+    turn: bool,
+    ss: bool,
+    iroh: bool,
+    relay: TurnRelayPortRange,
+) -> Result<Vec<String>> {
     require_windows()?;
     let mut names = Vec::new();
     for (label, proto, port) in CORE_RULES {
@@ -78,7 +84,7 @@ pub fn apply_rules(turn: bool, ss: bool, iroh: bool) -> Result<Vec<String>> {
         names.push(name_tcp);
         // Media relay allocations (RFC 8656 dynamic range / madmail defaults).
         let name_relay = rule_name("TURN-relay");
-        let range = format!("{DEFAULT_TURN_RELAY_PORT_MIN}-{DEFAULT_TURN_RELAY_PORT_MAX}");
+        let range = format!("{}-{}", relay.min, relay.max);
         add_rule(&name_relay, "UDP", &range)?;
         names.push(name_relay);
     }
@@ -110,7 +116,14 @@ pub fn remove_rules() -> Result<usize> {
 
 fn apply(args: &Args, turn: bool, ss: bool, iroh: bool) -> Result<()> {
     let out = CtlOut::from_args(args, "firewall");
-    let names = apply_rules(turn, ss, iroh)?;
+    // Open exactly the relay range the server allocates from (config file
+    // `turn_relay_port_min`/`max`), not the compile-time default.
+    let relay = if args.config.is_file() {
+        load_config(&args.config)?.effective_turn_relay_port_range()
+    } else {
+        TurnRelayPortRange::default_range()
+    };
+    let names = apply_rules(turn, ss, iroh, relay)?;
     if out.is_json() {
         out.emit(serde_json::json!({
             "applied": true,
@@ -273,8 +286,8 @@ mod tests {
     #[test]
     fn turn_defaults_match_docs() {
         assert_eq!(DEFAULT_TURN_CONTROL_PORT, 3478);
-        assert_eq!(DEFAULT_TURN_RELAY_PORT_MIN, 49152);
-        assert_eq!(DEFAULT_TURN_RELAY_PORT_MAX, 65535);
+        let relay = TurnRelayPortRange::default_range();
+        assert_eq!((relay.min, relay.max), (49152, 65535));
     }
 
     #[tokio::test]
