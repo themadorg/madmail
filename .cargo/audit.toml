@@ -18,4 +18,10 @@ ignore = [
     # We only pass our configured ASCII d=/s= through DomainName/Selector,
     # not untrusted hostnames. Filtermail verifies with its own viadkim.
     "RUSTSEC-2024-0421",
+
+    # curve25519-dalek 4.1.3 AVX-512 scalar multiplication bug. The AVX-512
+    # backend is only compiled on a nightly rustc (build.rs sets cfg(nightly));
+    # every CI, release and Docker build uses stable, so the code never ships.
+    # Fixed in 5.1.0, but ed25519-dalek 2.x and viadkim 0.2 (latest) pin 4.x.
+    "RUSTSEC-2026-0620",
 ]
