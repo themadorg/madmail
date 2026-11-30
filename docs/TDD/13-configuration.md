@@ -5,19 +5,32 @@ madmail-v2 reads the same static configuration sources as **Madmail**:
 | Source | Parser | Notes |
 |--------|--------|-------|
 | `maddy.conf` | `chatmail-config::parse_maddy_conf_str` | Primary production format |
-| `chatmail.toml` | TOML subset | Optional simplified overlay |
+| `chatmail.toml` | TOML | Alternative file format; top-level operational settings |
 | CLI | `--state-dir`, `--config` | Overrides paths only; `log` / `debug` in config file (see [`14-cli-tools.md`](14-cli-tools.md)) |
 
 Reference: [`context/madmail/maddy.conf`](../../context/madmail/maddy.conf), [`settings_db.md`](../../context/madmail/docs/chatmail/settings_db.md).
+
+## Resolution and protection
+
+**Environment → explicit file setting → database → module directives → defaults.**
+Only explicit sources lock a setting against database-backed CLI/API writes and
+resets: `CHATMAIL_<NAME>` (and `CHATMAIL_{SMTP,IMAP,HTTP}_ADDR`, which lock that
+service's port and bind mode), a `.conf` `settings { }` entry, or a top-level TOML
+key named in the registry. Listener lines, `alpn_*`, and the other module
+directives below (including the ones `madmail install` writes) are file defaults
+that database values override, as before. File/environment
+changes require restart. The shared registry and source metadata contract are in
+[26-configuration-precedence.md](26-configuration-precedence.md); complete examples
+and supported names are in the [operator reference](../guide/configuration.md).
 
 ## Global variables (`$(name) = value`)
 
 | Variable | Used for |
 |----------|----------|
 | `$(hostname)` | SMTP EHLO, TLS, DKIM |
-| `$(primary_domain)` | Local delivery domain |
+| `$(primary_domain)` | Server domain list (spaces or commas); first domain is the canonical default |
 | `$(local_domains)` | Accepted recipient domains (space-separated) |
-| `$(public_ip)` | QR, TURN, Iroh discovery |
+| `$(public_ip)` | QR, TURN, Iroh discovery. On `madmail install` without `--ip`, filled from DNS with **public IPv4 preferred** over IPv6 when both exist (#132); operators may set `--ip` or edit the config later. |
 
 ## Top-level directives
 
@@ -42,14 +55,14 @@ Environment substitution `{env:VAR}` in values is expanded when the variable is 
 |-----------|-------------------|
 | `auto_create yes` | `auth_auto_create` |
 | `jit_domain` | `jit_domain` (defaults to `primary_domain`) |
-| `table sql_table { driver; dsn }` | `credentials_driver`, `credentials_dsn` |
+| `table sql_table { driver; dsn }` | `credentials_driver`, `credentials_dsn` — **this is the application database v2 opens** (`sqlite3` file or `postgres` DSN) |
 | `dsn credentials.db` | `credentials_dsn` (legacy / flat form, relative to `state_dir` for SQLite) |
 
 ### `storage.imapsql`
 
 | Directive | `AppConfig` field |
 |-----------|-------------------|
-| `driver` / `dsn` | `imapsql_driver`, `imapsql_dsn` — `sqlite3` (default) or `postgres` (libpq DSN; Madmail schema import supported) |
+| `driver` / `dsn` | `imapsql_driver`, `imapsql_dsn` — `sqlite3` (default) or `postgres` (libpq or `postgres://` DSN). Set the **same** DSN as `auth.pass_table` so the file is not misleading; v2 does not open a second SQL database. Operator guide: [18-postgres.md](../project/user-guide/18-postgres.md). Copy an existing SQLite file with [`madmail db sqlite-to-postgres`](../guide/cli/db-sqlite-to-postgres.md). |
 | `default_quota` | `default_quota` (e.g. `1G`) |
 | `retention` | `retention` (e.g. `24h`) — hourly maildir purge when server runs; see [`21-scheduled-maintenance.md`](21-scheduled-maintenance.md) |
 | `unused_account_retention` | `unused_account_retention` (e.g. `720h`) — delete never-logged-in accounts |
@@ -101,12 +114,15 @@ Boot prefers `CHATMAIL_*_ADDR` env vars, then config listen addresses, then dev 
 | `password_min_length` | Minimum password length (JIT create) | `8` |
 | `admin_path` | Admin JSON-RPC URL path | `/api/admin` |
 | `admin_web_path` | Embedded admin SPA mount path | `/admin` |
+| `admin_web_enabled` | Enable the embedded SPA; also supported in `settings` | `false` |
+| `message_retention_enabled` / `message_retention` | Explicit retention toggle/duration; also supported in `settings` | `false` / `30d` |
 | `admin_token` | Literal bearer token or `disabled` | — |
 | `language` | Default www UI language (`en`, `fa`, `ru`, `es`) | — |
 | `www_dir` | External www root (`html-serve` override) | embedded assets |
+| `enable_contact_sharing` | Public `/share` and contact slug pages when `__CONTACT_SHARING_ENABLED__` is unset. The process keeps this value from startup. Changing the file needs a restart. `madmail reload` does not reread it | `false` |
 | `ss_addr` / `ss_password` / `ss_cipher` / `ss_cert` / `ss_key` / `ss_allowed_ports` | Shadowsocks proxy (see [`11-proxy-services.md`](11-proxy-services.md)) | — |
 
-Runtime SS config merges file directives with DB overrides (`__SS_ENABLED__`, `__SS_PORT__`, …) via `chatmail-shadowsocks::resolve_runtime`. Admin toggle `/admin/services/shadowsocks` requires `ss_addr` + `ss_password` in config.
+Runtime SS config resolves protected (environment / `settings { }`) values, then database values (`__SS_ENABLED__`, `__SS_PORT__`, …), then these file directives via `chatmail-shadowsocks::resolve_runtime`. Admin toggle `/admin/services/shadowsocks` requires `ss_addr` + `ss_password` in config.
 
 Madmail reference: [`context/madmail/dist/config/maddy.example.conf`](../../context/madmail/dist/config/maddy.example.conf) (`username_length`, `password_length`, `min_username_length`, `max_username_length`). madmail-v2 also supports `password_min_length` (cmrelay `chatmail.ini` parity).
 
@@ -127,6 +143,7 @@ Madmail reference: [`context/madmail/dist/config/maddy.example.conf`](../../cont
 | `realm` | `turn_realm` |
 | `secret` | `turn_secret` (also sets `turn_enable`) |
 | `relay_ip` | `turn_relay_ip` |
+| `relay_port_min` / `relay_port_max` | `turn_relay_port_min` / `turn_relay_port_max` (49152–65535 by default) |
 | `debug` | `turn_debug` |
 | `test_force_relay` | `turn_test_force_relay` |
 
@@ -159,9 +176,11 @@ Admin: `GET /admin/settings` (bulk) or `GET|POST /admin/settings/{name}` (`set` 
 
 | DB key | Default when unset | Admin resource / setting | Usage |
 |--------|---------------------|--------------------------|-------|
-| `__REGISTRATION_OPEN__` | `false` | `/admin/registration` | `POST /new` open/closed; CLI `madmail registration` |
-| `__JIT_REGISTRATION_ENABLED__` | `true` | `/admin/registration/jit` | First-login account create; falls back to registration open in `AuthCache` hydrate |
-| `__REGISTRATION_TOKEN_REQUIRED__` | `false` | `/admin/settings/registration_token_required` | Require token on `/new` |
+| `__REGISTRATION_OPEN__` | `true` | `/admin/registration` | `POST /new` open/closed; CLI `madmail registration` |
+| `__JIT_REGISTRATION_ENABLED__` | `true` | `/admin/registration/jit` | First-login account create only when this and `__REGISTRATION_OPEN__` are true and no token is required. `AuthCache` loads that gate on soft reload |
+| `__REGISTRATION_TOKEN_REQUIRED__` | `false` | `/admin/settings/registration_token_required` | Require token on `/new`; also turns off first-login IMAP/SMTP account creation |
+| `__SHARED_PORT_IMAP__` | file `alpn_imap` | `/admin/settings/shared_port_imap` | IMAP on the HTTPS port; CLI `madmail shared-port` |
+| `__SHARED_PORT_SMTP__` | file `alpn_smtp` | `/admin/settings/shared_port_smtp` | Submission on the HTTPS port; CLI `madmail shared-port` |
 | `__TURN_ENABLED__` | `true` | `/admin/services/turn` | Embedded TURN + IMAP METADATA |
 | `__IROH_ENABLED__` | `true` | `/admin/services/iroh` | Embedded iroh-relay + IMAP metadata |
 | `__SS_ENABLED__` | `true` (only if SS configured in file) | `/admin/services/shadowsocks` | Raw TCP Shadowsocks relay |
@@ -173,12 +192,21 @@ Admin: `GET /admin/settings` (bulk) or `GET|POST /admin/settings/{name}` (`set` 
 | `__ADMIN_WEB_ENABLED__` | `false` | `/admin/services/admin_web` | Embedded admin SPA |
 | `__WEBIMAP_ENABLED__` | `false` | `/admin/services/webimap` | WebIMAP REST + WS |
 | `__WEBSMTP_ENABLED__` | `false` | `/admin/services/websmtp` | WebSMTP submit API |
+| `__CONTACT_SHARING_ENABLED__` | file `enable_contact_sharing` (`false`) | `/admin/services/contact_sharing` | Public `/share` and slug pages. CLI `madmail sharing status`. A saved row applies on the next HTTP request and does not need `madmail reload`. Does not delete `sharing.db` |
 | `__PUSH_ENABLED__` | `false` | settings bundle `push_enabled` | Legacy mirror of push on/off |
 | `__FEDERATION_ENABLED__` | `false` | `/admin/settings/federation` | Outbound federation master toggle |
+
+**Operator webhooks:** `__OPERATOR_WEBHOOKS__` stores private JSON settings,
+including the signing secret. Master switch defaults off; both event switches
+default on, timeout is 5 seconds, and additional retries are 2. Configure only
+through authenticated `/admin/services/webhooks`, not generic settings or static
+config. Updates activate immediately; see [25-operator-webhooks.md](25-operator-webhooks.md).
 
 **Push mode** (separate from boolean toggles): `__PUSH_MODE__` = `auto` \| `on` \| `off` (default **`off`**). Admin `/admin/services/push`, CLI `madmail push` — see [23-push-notifications.md](23-push-notifications.md).
 
 **Federation policy** (string, not bool): `__FEDERATION_POLICY__` = `ACCEPT` \| `REJECT`. Admin `/admin/settings/federation`.
+
+**Federation transports** (string, not bool): `__FEDERATION_TRANSPORT_HTTPS__`, `__FEDERATION_TRANSPORT_HTTP__`, `__FEDERATION_TRANSPORT_SMTP__` = `allow` \| `block`; unset means `allow`. Admin `/admin/settings/federation` (`transports` object, applied at once), CLI `madmail federation transport set` (applies after `madmail reload`). See [07-federation.md](07-federation.md).
 
 **Not in madmail-v2:** Madmail `__LOG_DISABLED__` / `/admin/services/log` — No-Log is static only (`log off` in `maddy.conf`; see [12-security.md](12-security.md)).
 
@@ -279,6 +307,8 @@ madmail-v2 does not run maddy’s in-process `autocert` TLS loader on first conn
 |-----------|-------|
 | `openmetrics tcp://host:port { }` | `openmetrics_listen` — Prometheus scrape endpoint (`chatmail-metrics`) |
 
+The endpoint is disabled by default, including configs generated by `madmail install`. In TOML, use the top-level `openmetrics_listen = "127.0.0.1:9749"` setting. `madmail monitor status`, `enable`, and `disable` inspect or persist this static configuration; changing it requires a server restart. Optional `username` and `password` inside the `openmetrics` block enable HTTP Basic auth; TOML uses `openmetrics_username` and `openmetrics_password`. The username defaults to `metrics`. `monitor enable --ip <IP> --port <PORT> --password <PASSWORD>` sets the listener and protection. Keep unauthenticated endpoints on loopback and use TLS termination for remote Basic-auth scraping. See the [monitor guide](../guide/cli/monitor.md).
+
 ## Implementation references
 
 | Component | Path |
@@ -294,7 +324,7 @@ madmail-v2 does not run maddy’s in-process `autocert` TLS loader on first conn
 | TOML loader | `crates/chatmail-config/src/parse.rs` |
 | Settings keys | `crates/chatmail-db/src/settings_keys.rs` |
 | Storage policy wiring | `crates/chatmail-storage/src/storage_policy.rs`, `chatmail-state/src/lib.rs` |
-| Message retention (DB) | `crates/chatmail-db/src/message_retention.rs` |
+| Message retention (resolved sources) | `crates/chatmail-db/src/message_retention.rs` |
 | CLI operators | [`../guide/cli/README.md`](../guide/cli/README.md) · TDD [14-cli-tools.md](14-cli-tools.md) |
 | Madmail settings constants | `context/madmail/internal/api/admin/resources/settings.go` |
 | ACME / install | `crates/chatmail-acme/`, `crates/chatmail-config/src/config_autocert.rs`, `chatmail/src/ctl/install/`, `ctl/certificate.rs` |
@@ -323,7 +353,120 @@ Implementation: `chatmail-config::autoconfig`, served by `chatmail-www` at `GET 
 | Behaviour | Notes |
 |-----------|--------|
 | Advertises SSL + STARTTLS IMAP/SMTP entries when both listener types are bound | Ports from runtime listeners + DB overrides |
-| **Does not** advertise IMAP-over-HTTPS ALPN on port 443 | `has_imap_alpn_https` is always false until `chatmail-fed` implements ALPN IMAP |
+| Advertises IMAP and submission on the HTTPS port when `alpn_imap` / `alpn_smtp` are set | `has_imap_alpn_https` / `has_smtp_alpn_https`, sourced from the supervisor via `ListenerPortsStore`. Entries come **after** 993/465 and STARTTLS, so clients only fall back to 443 where those are blocked |
 | TLS certificate required when plain IMAP/submission bound | Supervisor calls `listeners_need_tls_cert` — PEM loaded for STARTTLS upgrade on 143/587 |
 
-Unit tests: `autoconfig_includes_ssl_and_starttls_when_both_listeners`, `autoconfig_omits_https_alpn_even_when_http_tls_bound`, `mail_autoconfig_omits_https_alpn_entry` (www integration).
+Unit tests: `autoconfig_includes_ssl_and_starttls_when_both_listeners`,
+`autoconfig_omits_https_alpn_when_not_configured`,
+`p12_ut12_autoconfig_advertises_alpn_https_when_enabled`,
+`p12_ut13_autoconfig_alpn_protocols_are_independent`,
+`mail_autoconfig_omits_https_alpn_when_not_configured` and
+`p12_it03_mail_autoconfig_advertises_https_alpn_when_configured` (www integration).
+
+### Shared HTTPS port (`alpn_imap` / `alpn_smtp`)
+
+```
+chatmail tls://0.0.0.0:443 {
+    alpn_imap imap
+    alpn_smtp smtp
+}
+```
+
+Either directive makes the HTTPS listener also serve mail, demultiplexed by the
+ALPN token the client offered (`crates/chatmail/src/shared_listener.rs`). The
+listener takes over the existing `http_tls` slot rather than binding 443 twice.
+
+**The directives are the default, not the last word.** `__SHARED_PORT_IMAP__` /
+`__SHARED_PORT_SMTP__` override them per protocol, written by the admin panel
+(`/admin/settings/shared_port_*`) or `madmail shared-port` (alias `madmail alpn`).
+Only an explicit `shared_port_imap` / `shared_port_smtp` (`settings { }`, top-level
+TOML, or `CHATMAIL_SHARED_PORT_*`) protects the toggle. The listener reads the
+flags once per connection and picks the TLS config advertising exactly the enabled
+tokens, so a toggle applies to the next connection — no restart, no rebinding, and
+a protocol that is switched off stops being advertised rather than being
+negotiated and then dropped onto the website. Autoconfig reads the same flags, so
+clients stop being told to use 443 for a protocol that is off.
+
+The one case a toggle cannot cover is a config file with **no** `chatmail tls://…`
+block: the HTTPS port is then a plain listener with nothing to demultiplex, so the
+admin API answers `restart_required: true` and `madmail shared-port status` says
+so, instead of appearing to work.
+
+Three signals identify a connection, in this order:
+
+1. **ALPN** from the ClientHello — decisive whenever present.
+2. **SNI** from the same ClientHello, consulted *only* when no ALPN was offered.
+   `imap.` / `smtp.` prefixes by default; `sni_imap` / `sni_smtp` replace them.
+3. **First bytes** after the handshake, for a client offering neither — an early
+   `EHLO`/`HELO`, a pipelined IMAP command, or an HTTP request line. Anything
+   unrecognised, silence included, is served as HTTPS.
+
+- **The order is the security property.** SNI names a host, not a protocol, and a
+  browser sets it from the URL bar, so routing on SNI *first* would send a visitor
+  to `https://imap.example.org/` into the IMAP parser with no attacker involved.
+  Every browser sends ALPN to negotiate HTTP/2, so under this order a browser is
+  always decided at step 1.
+- **Step 3 only sees clients that speak first.** IMAP and SMTP servers must greet
+  before the client may send a command, so a conforming mail client says nothing
+  here and is identified by ALPN or hostname instead. `EHLO` cannot route a
+  connection on its own — by the time a client may send it, the server has already
+  had to choose a protocol and send `220`.
+- **Strict ALPN.** A client whose offers do not intersect ours gets a fatal
+  `no_application_protocol`. This is the ALPACA countermeasure of RFC 9325 §3.8,
+  and it is only available because Madmail terminates TLS itself; upstream
+  chatmail's nginx `ssl_preread` passthrough cannot enforce it.
+- **`h2` is not advertised**, so the HTTPS surface keeps negotiating HTTP/1.1
+  exactly as it does today.
+- **The directive value is ignored.** It was a maddy module-instance name in the
+  Go implementation (hence `alpn_smtp submission` in older configs). The wire
+  tokens are fixed by the client — `imap` and `smtp`, per `chatmail/core` — so
+  they live in `ALPN_IMAP` / `ALPN_SMTP` and a non-matching value only logs a
+  warning. There is no IANA-registered ALPN identifier for SMTP or submission;
+  `smtp` is an unregistered token shared with upstream chatmail.
+- **Only implicit TLS can ride 443.** STARTTLS on 143/587 cannot: its first bytes
+  are a plaintext server greeting, not a ClientHello. Inbound MX on 25 cannot move
+  either — MX records name a host, not a port.
+- **Not compatible with a TLS-terminating CDN** in front of 443; that needs L4
+  passthrough.
+
+#### Hostname identification (`sni_imap` / `sni_smtp`)
+
+```
+chatmail tls://0.0.0.0:443 {
+    alpn_imap imap
+    alpn_smtp smtp
+    sni_imap  mail.example.org      # optional
+    sni_smtp  send.example.org      # optional
+}
+```
+
+Unset, the conventional `imap.` / `smtp.` first labels select mail. Setting one
+**replaces** the prefix for that protocol rather than adding to it, so an operator
+choosing a neutral name does not leave `imap.` as a routable marker.
+
+The certificate must cover whichever hostname clients connect to, since the client
+validates it before any routing happens. That is the practical constraint on this
+feature: `imap.example.org` has to be in the certificate's SANs.
+
+Unlike ALPN, hostname routing works with unmodified mail clients — Thunderbird,
+Apple Mail and K-9 send no ALPN at all, so before this they could only ever reach
+HTTPS on the shared port. Point them at `imap.example.org:443` with SSL/TLS.
+
+## Browser-selected registration domains
+
+`primary_domain` may list multiple DNS names and IPv4 literals. Parsing keeps the
+first as the canonical server identity and adds every entry to local delivery.
+The omitted `jit_domain` defaults to the full list; explicit values remain an
+allowlist and support spaces or commas. `mail_domain` and `mx_domain` directives
+use the first argument when a multi-value primary-domain macro is expanded.
+Embedded uses such as `postmaster@$(primary_domain)` also use the first domain;
+standalone uses such as `jit_domain $(primary_domain)` retain the complete list.
+
+The web page and `POST /new` select a normalized HTTP Host only if it exactly
+matches a configured primary/local/mail domain. Ports are removed; names are
+case-insensitive and IPv4 mail domains are bracketed. Unknown or malformed hosts
+fall back to the canonical domain. Hosts cannot add foreign domains to the JIT
+allowlist. Without explicit domain configuration, legacy Host-based registration
+is preserved. Existing accounts still authenticate independently of JIT policy.
+
+This intentionally extends the single-primary-domain Madmail v1 configuration.

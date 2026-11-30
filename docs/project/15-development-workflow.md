@@ -7,7 +7,7 @@ This is the "I just want to make a change and see it work" guide.
 This section is the full onboarding flow for developers who are building and testing madmail-v2 from source.
 
 ### Requirements
-- Rust (stable, ≥ 1.75)
+- Rust (stable, ≥ 1.94)
 - `make`
 - (Optional but recommended) `bun` or `npm` — only needed if you plan to work on or preview the admin web UI
 
@@ -66,7 +66,8 @@ make logs
 
 # 4. Exercise your change
 #    - Use Delta Chat desktop pointed at 127.0.0.1:1143 / 1025 (or whatever your config says)
-#    - Or use the relay-ping tool
+#    - Or cargo test -p chatmail-integration (SMTP/IMAP/SecureJoin helpers under tests/)
+#    - Or themadorg/relay-ping against the live host (https://github.com/themadorg/relay-ping)
 #    - Or curl the admin API with the token from data/admin_token
 #    - Or open http://127.0.0.1:8080/admin/ (after make build-with-admin-web)
 

@@ -1,5 +1,17 @@
 <script>
-	import { getDocNeighbors } from '$lib/nav.js';
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { t, localize, localizeTree, siteLanguage } = useSiteLanguage();
+	import { docTreeNodes } from '$lib/docTreeData.js';
+	import { sameDocPage } from '$lib/docs.js';
+
+	function flattenPages(nodes) {
+		return nodes.flatMap((node) => node.type === 'dir' ? flattenPages(node.children) : node.external ? [] : [node]);
+	}
+	const pages = $derived(flattenPages(localizeTree(docTreeNodes)));
+	function getDocNeighbors(href) {
+		const index = pages.findIndex((page) => sameDocPage(page.href, localize(href)));
+		return { prev: index > 0 ? pages[index - 1] : null, next: index >= 0 ? pages[index + 1] ?? null : null };
+	}
 	import chevronLeft from '$lib/icons/chevron-left.svg?raw';
 	import chevronRight from '$lib/icons/chevron-right.svg?raw';
 
@@ -10,13 +22,13 @@
 </script>
 
 {#if prev || next}
-	<nav class="doc-footer" aria-label="Documentation navigation">
+	<nav class="doc-footer" aria-label={t("Documentation navigation")}>
 		{#if prev}
-			<a class="nav-btn prev" href={prev.href}>
-				<span class="icon" aria-hidden="true">{@html chevronLeft}</span>
+			<a class="nav-btn prev" href={localize(prev.href)} rel="prev">
+				<span class="icon" aria-hidden="true">{@html siteLanguage.code === 'fa' ? chevronRight : chevronLeft}</span>
 				<span class="label">
-					<span class="hint">Previous</span>
-					{prev.label}
+					<span class="hint">{t("Previous")}</span>
+					{t(prev.label)}
 				</span>
 			</a>
 		{:else}
@@ -24,12 +36,12 @@
 		{/if}
 
 		{#if next}
-			<a class="nav-btn next" href={next.href}>
+			<a class="nav-btn next" href={localize(next.href)} rel="next">
 				<span class="label">
-					<span class="hint">Next</span>
-					{next.label}
+					<span class="hint">{t("Next")}</span>
+					{t(next.label)}
 				</span>
-				<span class="icon" aria-hidden="true">{@html chevronRight}</span>
+				<span class="icon" aria-hidden="true">{@html siteLanguage.code === 'fa' ? chevronLeft : chevronRight}</span>
 			</a>
 		{/if}
 	</nav>
@@ -43,7 +55,7 @@
 		gap: 1rem;
 		max-width: 48rem;
 		margin: 3rem auto 0;
-		padding-top: 2rem;
+		padding: 2rem 0 3rem;
 		border-top: 1px solid var(--color-border);
 	}
 
@@ -51,7 +63,8 @@
 		display: flex;
 		align-items: center;
 		gap: 0.65rem;
-		max-width: 14rem;
+		flex: 1;
+		min-width: 0;
 		padding: 0.75rem 1rem;
 		border: 1px solid var(--color-border-input);
 		border-radius: 0.5rem;
@@ -68,8 +81,9 @@
 	}
 
 	.next {
-		margin-left: auto;
-		text-align: right;
+		justify-content: flex-end;
+		margin-inline-start: auto;
+		text-align: end;
 	}
 
 	.label {

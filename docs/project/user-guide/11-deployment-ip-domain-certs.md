@@ -52,7 +52,7 @@ Just omit the `--auto-ip-cert` flag:
 madmail install --simple --ip 203.0.113.50
 ```
 
-The installer will generate a self-signed certificate for the IP address.
+The installer will generate a self-signed **ECDSA P-256** certificate for the IP address. You can also point `--tls-mode file` at an existing RSA or EC PEM pair (including OpenSSL `BEGIN EC PRIVATE KEY`).
 
 ### After install
 
@@ -96,6 +96,8 @@ madmail install --simple --domain mail.example.org \
 ### DNS records (domain)
 
 Before install, point an **`A` or `AAAA`** record at your server and keep port **80** free for Let's Encrypt. After install, add an **`MX`** record for SMTP fallback federation.
+
+Dual-stack tip: when both A and AAAA resolve, install prefers a **public IPv4** for `$(public_ip)` (used by TURN and client discovery) so IPv4-only clients can still use voice/video. Force a specific address with `--ip` if needed.
 
 `install --domain` obtains TLS and generates DKIM signing keys on the server; it does **not** publish SPF, DKIM TXT, or DMARC in your DNS. Federation with other chatmail servers does not require those records.
 

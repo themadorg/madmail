@@ -21,10 +21,11 @@ use chatmail_types::{ChatmailError, Result};
 use chatmail_db::settings_keys;
 
 use super::{
-    accounts, admin_token, admin_web, blocklist_cmd, certificate, delete_cmd, docs, endpoint_cache,
-    federation, firewall_cmd, html, install, language, message_size, port, proxy, push,
-    registration, registration_tokens, reload, service_cmd, service_toggle, sharing, status_cmd,
-    tasks, uninstall, version, webmail_cors,
+    accounts, admin_token, admin_web, blocklist_cmd, certificate, db, delete_cmd, dkim, docs,
+    endpoint_cache, federation, firewall_cmd, html, install, iroh, language, message_size, monitor,
+    openrelay, port, proxy, push, queue_cmd, registration, registration_tokens, reload,
+    service_cmd, service_toggle, shared_port, sharing, status_cmd, tasks, uninstall, version,
+    versions_cmd, webmail_cors,
 };
 
 pub async fn dispatch(cli: &Cli) -> Result<()> {
@@ -79,9 +80,24 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             message_size::message_size(&cli.args, cmd.as_ref()).await
         }
         Some(Command::Registration(cmd)) => registration::registration(&cli.args, cmd).await,
+        Some(Command::Openrelay(cmd)) => openrelay::openrelay(&cli.args, cmd).await,
+        Some(Command::SharedPort(cmd)) => shared_port::shared_port(&cli.args, cmd).await,
+        Some(Command::WebsocketBridge(cmd)) => {
+            service_toggle::run(
+                &cli.args,
+                "websocket-bridge",
+                |config| config.websocket_bridge_enabled,
+                settings_keys::WEBSOCKET_BRIDGE_ENABLED,
+                "WebSocket mail bridge",
+                cmd,
+            )
+            .await
+        }
         Some(Command::Webimap(cmd)) => {
             service_toggle::run(
                 &cli.args,
+                "webimap",
+                |_| false,
                 settings_keys::WEBIMAP_ENABLED,
                 "WebIMAP HTTP API",
                 cmd,
@@ -91,6 +107,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Websmtp(cmd)) => {
             service_toggle::run(
                 &cli.args,
+                "websmtp",
+                |_| false,
                 settings_keys::WEBSMTP_ENABLED,
                 "WebSMTP HTTP send API",
                 cmd,
@@ -102,11 +120,37 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         }
         Some(Command::Push(cmd)) => push::push(&cli.args, cmd).await,
         Some(Command::Proxy { cmd }) => proxy::proxy(&cli.args, cmd.as_ref()).await,
+        Some(Command::Iroh { cmd }) => iroh::iroh(&cli.args, cmd.as_ref()).await,
         Some(Command::Federation(cmd)) => federation::federation(&cli.args, cmd).await,
+        Some(Command::Dkim { cmd }) => dkim::dkim(&cli.args, cmd.as_ref()).await,
         Some(Command::RegistrationTokens(cmd)) => {
             registration_tokens::registration_tokens(&cli.args, cmd).await
         }
         Some(Command::Sharing(cmd)) => sharing::sharing(&cli.args, cmd).await,
+        Some(Command::Db(cmd)) => db::db(&cli.args, cmd).await,
+        Some(Command::Monitor {
+            cmd,
+            interval,
+            count,
+            addr,
+            username,
+            password,
+        }) => match cmd {
+            Some(cmd) => {
+                monitor::configure(&cli.args, cmd, username.as_deref(), password.as_deref())
+            }
+            None => {
+                monitor::monitor(
+                    &cli.args,
+                    *interval,
+                    *count,
+                    addr.as_deref(),
+                    username.as_deref(),
+                    password.as_deref(),
+                )
+                .await
+            }
+        },
         Some(Command::Status { details }) => status_cmd::status(&cli.args, *details).await,
         Some(Command::Uninstall(flags)) => uninstall::uninstall(&cli.args, flags).await,
         Some(Command::Service(cmd)) => service_cmd::service(&cli.args, cmd).await,
@@ -117,9 +161,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             reload::reload(&cli.args, url.as_deref(), *insecure).await
         }
         Some(Command::Tasks(cmd)) => tasks::tasks(&cli.args, cmd).await,
+        Some(Command::Queue { cmd }) => queue_cmd::queue_cmd(&cli.args, cmd.as_ref()).await,
         Some(Command::Completion(shell)) => docs::print_completion(shell),
         Some(Command::GenerateMan) => docs::print_generate_man(&cli.args),
         Some(Command::GenerateFishCompletion) => docs::print_generate_fish_completion(&cli.args),
+        Some(Command::Versions(cmd)) => versions_cmd::versions(&cli.args, cmd).await,
         Some(cmd) => not_implemented(cmd),
     }
 }
@@ -130,9 +176,9 @@ fn not_implemented(cmd: &Command) -> Result<()> {
         "'madmail {name}' is not implemented in madmail-v2 yet.\n\
          See docs/TDD/14-cli-tools.md and context/madmail/docs/chatmail/commands.md.\n\
          Implemented: run, upgrade, update, version, admin-token, admin-web, install, certificate, \
-         accounts, ban-list, blocklist, create-user, delete, registration, language, \
-         html-export, html-serve, html-migrate, webimap, websmtp, webmail-cors, push, federation, registration-tokens, sharing, \
-         status, uninstall, service, firewall, endpoint-cache, port, proxy, reload, message-size, tasks, completion"
+         accounts, ban-list, blocklist, create-user, delete, registration, openrelay, language, \
+         html-export, html-serve, html-migrate, webimap, websmtp, websocket-bridge, webmail-cors, push, federation, registration-tokens, sharing, \
+         monitor, status, uninstall, service, firewall, endpoint-cache, port, proxy, iroh, dkim, db, reload, message-size, tasks, queue, versions, completion"
     )))
 }
 
@@ -141,6 +187,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Run => "run",
         Command::Upgrade { .. } => "upgrade",
         Command::Update { .. } => "update",
+        Command::Versions(_) => "versions",
         Command::AdminToken { .. } => "admin-token",
         Command::AdminWeb { .. } => "admin-web",
         Command::Version => "version",
@@ -152,6 +199,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::EndpointCache(_) => "endpoint-cache",
         Command::Exchanger => "exchanger",
         Command::Federation { .. } => "federation",
+        Command::Dkim { .. } => "dkim",
         Command::Hash => "hash",
         Command::HtmlExport { .. } => "html-export",
         Command::HtmlServe { .. } => "html-serve",
@@ -163,23 +211,29 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Certificate { cmd: _ } => "certificate",
         Command::Language { .. } => "language",
         Command::Registration { .. } => "registration",
+        Command::Openrelay { .. } => "openrelay",
+        Command::SharedPort { .. } => "shared-port",
         Command::MigratePgpConfig => "migrate-pgp-config",
+        Command::Monitor { .. } => "monitor",
         Command::Status { .. } => "status",
         Command::Port(_) => "port",
-        Command::Queue => "queue",
+        Command::Queue { .. } => "queue",
         Command::RegistrationTokens { .. } => "registration-tokens",
         Command::Reload { .. } => "reload",
         Command::Sharing { .. } => "sharing",
+        Command::Db(_) => "db",
         Command::SubmissionAccess => "submission-access",
         Command::Uninstall { .. } => "uninstall",
         Command::Service { .. } => "service",
         Command::Firewall { .. } => "firewall",
         Command::Creds => "creds",
+        Command::WebsocketBridge { .. } => "websocket-bridge",
         Command::Webimap { .. } => "webimap",
         Command::Websmtp { .. } => "websmtp",
         Command::WebmailCors { .. } => "webmail-cors",
         Command::Push { .. } => "push",
         Command::Proxy { .. } => "proxy",
+        Command::Iroh { .. } => "iroh",
         Command::MessageSize { .. } => "message-size",
         Command::Tasks { .. } => "tasks",
         Command::Completion { .. } => "completion",

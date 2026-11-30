@@ -7,6 +7,25 @@ madmail --help
 madmail <command> --help
 ```
 
+Operator-only account/quota notifications are configured in the dashboard or
+admin RPC. See [Operator webhooks](../operator-webhooks.md) and
+[`admin-web`](admin-web.md) / [`admin-token`](admin-token.md) for access.
+
+Practical configuration recipes: multi-domain addresses, selective JIT
+registration, and CLI provisioning ([English](../recipes/server-domains_en.md) /
+[فارسی](../recipes/server-domains_fa.md)).
+
+## Configuration sources
+
+Operational settings resolve as **environment > explicit config file setting >
+database > defaults**. Only a `CHATMAIL_*` variable, a `.conf` `settings { }` entry,
+or a top-level TOML setting protects a value; listener lines and other module
+directives are defaults that CLI changes override. CLI writes and resets fail with
+`configuration_locked` (exit status 1) when such a source protects the setting. Change that source and restart the service to unlock
+it. See [configuration sources and examples](../configuration.md).
+
+Raw mail over WSS: [`websocket-bridge`](websocket-bridge.md) (disabled by default).
+
 ## Global flags
 
 Every subcommand accepts:
@@ -40,6 +59,14 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 
 ### [`install`](install.md)
 
+Full CLI reference for new setup and existing-installation repair:
+
+- [System versus local mode, effects and prerequisites](install.md#choose-the-operation)
+- [Custom-path host setup](install.md#new-server-with-custom-paths)
+- [User-only and systemd-only repair](install.md#repair-only-the-service-account-or-systemd-unit)
+- [Every install option](install.md#all-install-options)
+- [Dry-run, JSON and troubleshooting](install.md#preview-and-json-output)
+
 
 ### [`uninstall`](uninstall.md)
 
@@ -60,6 +87,20 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 
 
 ### [`status`](status.md)
+
+
+### [`monitor`](monitor.md)
+
+Live connection and throughput stats; metrics are disabled by default in new installations.
+
+- [`status`](monitor-status.md) — inspect saved configuration.
+- [`enable`](monitor-enable.md) — enable the endpoint, then restart the server.
+- [`disable`](monitor-disable.md) — disable the endpoint, then restart the server.
+
+
+### [`db`](db.md)
+
+- [`sqlite-to-postgres`](db-sqlite-to-postgres.md)
 
 ## Admin & access
 
@@ -130,6 +171,14 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 
 ## Policy & delivery
 
+### [`dkim`](dkim.md)
+
+Outbound federation DKIM (selector `default`): print `d=`, key paths, and the TXT to publish; check DNS; status.
+
+- [`show`](dkim-show.md)
+- [`check`](dkim-check.md)
+- [`status`](dkim-status.md)
+
 ### [`federation`](federation.md)
 
 - [`allow`](federation-allow.md)
@@ -142,6 +191,8 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 - [`policy`](federation-policy.md)
 - [`remove`](federation-remove.md)
 - [`status`](federation-status.md)
+- [`transport`](federation-transport.md)
+- [`transport set`](federation-transport-set.md)
 - [`undismiss`](federation-undismiss.md)
 
 ### [`endpoint-cache`](endpoint-cache.md)
@@ -154,18 +205,39 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 ### [`sharing`](sharing.md)
 
 - [`create`](sharing-create.md)
+- [`disable`](sharing-disable.md)
 - [`edit`](sharing-edit.md)
+- [`enable`](sharing-enable.md)
 - [`list`](sharing-list.md)
 - [`remove`](sharing-remove.md)
 - [`reserve`](sharing-reserve.md)
+- [`status`](sharing-status.md)
 
-### [`queue`](queue.md) *(planned)*
+### [`queue`](queue.md)
+
+Outbound delivery queue (`remote_queue`): status, list, show, remove, purge.
 
 
 ### [`exchanger`](exchanger.md) *(planned)*
 
 
 ### [`submission-access`](submission-access.md) *(planned)*
+
+
+### [`openrelay`](openrelay.md)
+
+- [`status`](openrelay-status.md)
+- [`enable`](openrelay-enable.md)
+- [`disable`](openrelay-disable.md)
+
+
+### [`shared-port`](shared-port.md)
+
+IMAP / submission on the HTTPS port (443). Alias: `madmail alpn`.
+
+- `status`
+- `enable [imap|smtp|both]`
+- `disable [imap|smtp|both]`
 
 ## Services & limits
 
@@ -196,6 +268,10 @@ Port service aliases: `submission_tls` → `submission-tls`, `imap_tls` → `ima
 - [`enable`](webimap-enable.md)
 - [`status`](webimap-status.md)
 
+### [`websocket-bridge`](websocket-bridge.md)
+
+`enable`, `disable`, `status` — raw IMAP/SMTP over WSS; disabled by default.
+
 ### [`websmtp`](websmtp.md)
 
 - [`disable`](websmtp-disable.md)
@@ -224,6 +300,13 @@ Alias: [`pr`](pr.md).
 - [`password status`](proxy-password-status.md)
 - [`password set`](proxy-password-set.md)
 - [`password reset`](proxy-password-reset.md)
+
+### [`iroh`](iroh.md)
+
+- [`status`](iroh-status.md)
+- [`install`](iroh-install.md)
+- [`enable`](iroh-enable.md)
+- [`disable`](iroh-disable.md)
 
 ### [`language`](language.md)
 
@@ -277,6 +360,7 @@ Alias: [`pr`](pr.md).
 
 - [Native install guide](../install.md)
 - [Docker guide](../docker.md)
+- [Kubernetes (Helm) guide](../kubernetes.md)
 - [CLI tools (TDD)](../../TDD/14-cli-tools.md) — implementation parity, `ctl/` module map, Madmail Go references
 - [TDD index](../../TDD/README.md) — architecture and crate map
 

@@ -20,6 +20,8 @@ pub mod bool_str;
 pub mod cli;
 pub mod client_mail;
 pub mod config_autocert;
+pub mod config_iroh;
+pub mod config_monitor;
 pub mod config_www;
 pub mod credential_policy;
 pub mod data_size;
@@ -34,6 +36,7 @@ pub mod queue;
 pub mod turn_relay_ports;
 
 pub use config_autocert::update_config_autocert;
+pub use config_iroh::update_config_iroh_enable;
 pub use config_www::update_config_www_dir;
 
 use std::path::PathBuf;
@@ -41,11 +44,12 @@ use std::path::PathBuf;
 pub use autoconfig::{build_autoconfig_xml, AutoconfigParams};
 pub use bool_str::{is_falsy, is_truthy, parse_bool_str, parse_bool_str_opt};
 pub use cli::{
-    AdminWebCommand, Args, Cli, Command, CompletionShell, EndpointCacheCommand, FederationCommand,
-    FirewallCommand, LanguageCommand, PortCommand, PortServiceCommand, ProxyCommand,
-    ProxySettingCommand, PushCommand, RegistrationCommand, RegistrationTokensCommand,
+    AdminWebCommand, Args, Cli, Command, CompletionShell, DbCommand, DkimCommand,
+    EndpointCacheCommand, FederationCommand, FederationTransportCommand, FirewallCommand,
+    IrohCommand, LanguageCommand, OpenrelayCommand, PortCommand, PortServiceCommand, ProxyCommand,
+    ProxySettingCommand, PushCommand, QueueCommand, RegistrationCommand, RegistrationTokensCommand,
     ServiceCommand, ServiceToggleCommand, SharingCommand, TasksCommand, UninstallArgs,
-    DEFAULT_WINDOWS_SERVICE_NAME, FIREWALL_RULE_PREFIX,
+    VersionsCommand, DEFAULT_WINDOWS_SERVICE_NAME, FIREWALL_RULE_PREFIX,
 };
 pub use client_mail::{
     build_dclogin_link, client_connect_host, effective_http_listen, effective_http_plain_listen,
@@ -71,17 +75,23 @@ pub use maddy::{
 };
 pub use madmail_parse::{read as read_maddy_ast, ConfigAst, Node, ParseError};
 pub use parse::load_config;
+pub mod settings_policy;
 pub use paths::{
     apply_cli_defaults, detect_default_config_path, detect_default_state_dir,
     is_local_dev_state_dir,
 };
 pub use queue::QueueSettings;
+pub use settings_policy::SettingsPolicy;
 
 /// Server configuration (static `maddy.conf` / `chatmail.toml` + derived paths).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppConfig {
+    /// Explicit deployment settings; absence is distinct from false/defaults.
+    pub settings_policy: SettingsPolicy,
     pub hostname: Option<String>,
     pub primary_domain: Option<String>,
+    /// Complete normalized primary list, before selecting the canonical identity.
+    pub primary_domains: Vec<String>,
     pub local_domains: Option<String>,
     pub public_ip: Option<String>,
     pub state_dir: Option<PathBuf>,
@@ -139,6 +149,12 @@ pub struct AppConfig {
     pub www_dir: Option<PathBuf>,
     /// `enable_contact_sharing` — Delta Chat `/share` pages and slug URLs.
     pub enable_contact_sharing: bool,
+    /// Raw IMAP/SMTP over WSS. DB override takes precedence; disabled by default.
+    pub websocket_bridge_enabled: bool,
+    /// `allow_inbound_remote_rcpt` — when true, unauthenticated inbound SMTP
+    /// (port 25) accepts non-local RCPT (open-relay-class). **Default false.**
+    /// Overridable at runtime via admin `__ALLOW_INBOUND_REMOTE_RCPT__`.
+    pub allow_inbound_remote_rcpt: bool,
     /// `sharing_dsn` — SQLite path for contact links (default `{state_dir}/sharing.db`).
     pub sharing_dsn: Option<String>,
     /// `admin_path` (default `/api/admin`).
@@ -157,8 +173,23 @@ pub struct AppConfig {
     pub http_listen: Option<String>,
     pub http_tls_listen: Option<String>,
 
+    /// `chatmail { alpn_imap imap  alpn_smtp smtp }` — serve IMAP / submission on
+    /// the HTTPS TLS port, selected by the client's ALPN token. `None` disables
+    /// that protocol on the shared port; the value is the token to match.
+    pub alpn_imap: Option<String>,
+    pub alpn_smtp: Option<String>,
+
+    /// `chatmail { sni_imap mail.example.org  sni_smtp send.example.org }` —
+    /// hostnames that select mail on the shared TLS port for clients that send no
+    /// ALPN. Unset keeps the conventional `imap.` / `smtp.` prefixes; setting one
+    /// replaces the prefix for that protocol.
+    pub sni_imap: Option<String>,
+    pub sni_smtp: Option<String>,
+
     /// `openmetrics tcp://…` — Prometheus scrape bind (`/metrics`).
     pub openmetrics_listen: Option<String>,
+    pub openmetrics_username: Option<String>,
+    pub openmetrics_password: Option<String>,
 
     /// `target.queue remote_queue` — outbound retry queue (Madmail defaults).
     pub queue: QueueSettings,
@@ -226,6 +257,15 @@ impl AppConfig {
         chatmail_types::wrap_ip_domain(raw)
     }
 
+    /// All configured primary domains, independent of local-delivery and JIT overrides.
+    pub fn effective_primary_domains(&self, hostname_fallback: &str) -> Vec<String> {
+        if self.primary_domains.is_empty() {
+            vec![self.effective_registration_domain(Some(hostname_fallback))]
+        } else {
+            self.primary_domains.clone()
+        }
+    }
+
     /// All domains this server accepts locally (`$(local_domains)` + bracket/bare IP aliases).
     pub fn effective_local_domains(&self, hostname_fallback: &str) -> Vec<String> {
         let primary = self.effective_primary_domain(hostname_fallback);
@@ -255,7 +295,58 @@ impl AppConfig {
         chatmail_types::wrap_ip_domain(fallback)
     }
 
-    /// JIT / login domain restriction (`auth.pass_table` `jit_domain`).
+    /// Expand a primary-domain list while preserving a single canonical server identity.
+    pub(crate) fn normalize_primary_domains(&mut self) {
+        let domains: Vec<String> = self
+            .primary_domain
+            .as_deref()
+            .unwrap_or_default()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(chatmail_types::wrap_ip_domain)
+            .collect();
+        if domains.is_empty() {
+            return;
+        }
+        self.primary_domains = domains.clone();
+        self.primary_domain = Some(domains[0].clone());
+        if domains.len() > 1 {
+            let mut local = domains.clone();
+            if let Some(existing) = self.local_domains.as_deref() {
+                local.extend(
+                    existing
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .map(chatmail_types::wrap_ip_domain),
+                );
+            }
+            self.local_domains = Some(local.join(" "));
+            if self.jit_domain.is_none() {
+                self.jit_domain = Some(domains.join(" "));
+            }
+        }
+    }
+
+    /// Use the browser host for registration when it is a configured local domain.
+    /// Unknown hosts keep the default domain rather than creating foreign accounts.
+    pub fn web_registration_domain(&self, http_host: Option<&str>) -> String {
+        let fallback = self.effective_registration_domain(None);
+        if let Some(host) = http_host {
+            if let Ok(authority) = host.parse::<http::uri::Authority>() {
+                let domain = chatmail_types::wrap_ip_domain(authority.host()).to_ascii_lowercase();
+                let configured = self.primary_domain.is_some()
+                    || self.mail_domain.is_some()
+                    || self.local_domains.is_some();
+                let allowed = self.effective_local_domains(&fallback);
+                if !configured || allowed.iter().any(|d| d.eq_ignore_ascii_case(&domain)) {
+                    return domain;
+                }
+            }
+        }
+        fallback
+    }
+
+    /// Allowed JIT domains (`auth.pass_table` `jit_domain`), separated by spaces or commas.
     pub fn effective_jit_domain(&self, hostname_fallback: &str) -> Option<String> {
         let raw = self
             .jit_domain
@@ -349,6 +440,73 @@ pub fn default_state_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_browser_host_preserves_existing_account_domain() {
+        let cfg = crate::parse_maddy_config("$(primary_domain) = 2001:db8::1\n$(local_domains) = $(primary_domain) [2001:db8::1] 2001:db8::1\n").unwrap();
+        for host in ["[2001:db8::1]", "[2001:db8::1]:8080", "2001:db8::1"] {
+            assert_eq!(cfg.web_registration_domain(Some(host)), "2001:db8::1");
+        }
+        assert!(chatmail_types::validate_login_domain("user@[2001:db8::1]", "2001:db8::1").is_ok());
+    }
+
+    #[test]
+    fn comma_macro_is_not_a_registration_domain() {
+        let cfg = crate::parse_maddy_config(
+            "$(primary_domain) = b.com,c.com,192.0.2.1\n$(local_domains) = $(primary_domain)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.web_registration_domain(Some("b.com,c.com,192.0.2.1")),
+            "b.com"
+        );
+        let local = cfg.effective_local_domains("b.com");
+        assert!(local.iter().all(|d| !d.contains(',')));
+        assert!(local.contains(&"c.com".to_string()));
+        assert!(local.contains(&"[192.0.2.1]".to_string()));
+    }
+
+    #[test]
+    fn multiple_primary_domains_select_browser_host_and_default() {
+        let cfg = crate::parse_maddy_config("$(primary_domain) = b.com c.com 1.1.1.1\nauth.pass_table local_authdb {\n jit_domain $(primary_domain)\n}\nchatmail {\n mail_domain $(primary_domain)\n mx_domain $(primary_domain)\n}\n").unwrap();
+        assert_eq!(cfg.primary_domain.as_deref(), Some("b.com"));
+        assert_eq!(cfg.mail_domain.as_deref(), Some("b.com"));
+        assert_eq!(cfg.mx_domain.as_deref(), Some("b.com"));
+        assert_eq!(cfg.effective_registration_domain(None), "b.com");
+        for (host, expected) in [
+            ("b.com", "b.com"),
+            ("C.COM:8443", "c.com"),
+            ("1.1.1.1:8080", "[1.1.1.1]"),
+            ("unknown.com", "b.com"),
+        ] {
+            assert_eq!(cfg.web_registration_domain(Some(host)), expected);
+        }
+        let jit = cfg.effective_jit_domain("b.com").unwrap();
+        for domain in ["b.com", "c.com", "[1.1.1.1]"] {
+            assert!(
+                chatmail_types::validate_login_domain(&format!("newuser1@{domain}"), &jit).is_ok()
+            );
+        }
+        assert!(chatmail_types::validate_login_domain("newuser1@unknown.com", &jit).is_err());
+    }
+
+    #[test]
+    fn web_registration_accepts_local_domains_and_preserves_jit_override() {
+        let cfg = crate::parse_maddy_config(
+            "$(primary_domain) = b.com\n$(local_domains) = b.com c.com [1.1.1.1]\nauth.pass_table local_authdb {\n jit_domain b.com\n}\n"
+        ).unwrap();
+        assert_eq!(cfg.web_registration_domain(Some("c.com")), "c.com");
+        assert_eq!(cfg.web_registration_domain(Some("1.1.1.1")), "[1.1.1.1]");
+        assert_eq!(cfg.effective_jit_domain("b.com").as_deref(), Some("b.com"));
+        assert_eq!(cfg.web_registration_domain(Some("foreign.com")), "b.com");
+        assert_eq!(cfg.web_registration_domain(Some("bad host")), "b.com");
+        let mut conflicting = cfg.clone();
+        conflicting.mail_domain = Some("foreign.com".into());
+        assert_eq!(
+            conflicting.web_registration_domain(Some("foreign.com")),
+            "b.com"
+        );
+    }
 
     #[test]
     fn p1_resolve_state_dir_prefers_config() {

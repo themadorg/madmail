@@ -39,10 +39,12 @@ pub struct EndpointOverrideRow {
     pub updated_at: Option<String>,
 }
 
-const SELECT_ALL: &str = "SELECT lookup_key, target_host, comment, created_at, updated_at
+const SELECT_ALL: &str =
+    "SELECT lookup_key, target_host, comment, CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
          FROM dns_overrides ORDER BY created_at DESC";
 
-const SELECT_ONE: &str = "SELECT lookup_key, target_host, comment, created_at, updated_at
+const SELECT_ONE: &str =
+    "SELECT lookup_key, target_host, comment, CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
          FROM dns_overrides WHERE lookup_key = ?";
 
 fn map_row(
@@ -103,19 +105,21 @@ pub async fn set_endpoint_override(
 }
 
 pub async fn remove_endpoint_override(pool: &DbPool, lookup_key: &str) -> Result<bool> {
-    let affected = match pool {
-        DbPool::Sqlite(p) => sqlx::query("DELETE FROM dns_overrides WHERE lookup_key = ?")
-            .bind(lookup_key)
-            .execute(p)
-            .await?
-            .rows_affected(),
-        DbPool::Postgres(p) => {
-            sqlx::query(&pg_sql("DELETE FROM dns_overrides WHERE lookup_key = ?"))
+    let affected = match pool.connection() {
+        crate::pool::DbConnection::Sqlite(p) => {
+            sqlx::query("DELETE FROM dns_overrides WHERE lookup_key = ?")
                 .bind(lookup_key)
                 .execute(p)
                 .await?
                 .rows_affected()
         }
+        crate::pool::DbConnection::Postgres(p) => sqlx::query(sqlx::AssertSqlSafe(pg_sql(
+            "DELETE FROM dns_overrides WHERE lookup_key = ?",
+        )))
+        .bind(lookup_key)
+        .execute(p)
+        .await?
+        .rows_affected(),
     };
     Ok(affected > 0)
 }

@@ -33,7 +33,7 @@ pub struct AuthContext {
     pub pool: DbPool,
     pub state: Arc<AppState>,
     pub primary_domain: String,
-    /// `auth.pass_table` `jit_domain` — restrict JIT/login to this domain (often `[ip]`).
+    /// `auth.pass_table` `jit_domain` — allowed domains for new accounts (spaces or commas).
     pub jit_domain: Option<String>,
     /// `chatmail` credential length limits from `maddy.conf`.
     pub credential_policy: CredentialPolicy,
@@ -109,12 +109,6 @@ async fn verify_cached(
 pub async fn authenticate(ctx: &AuthContext, username: &str, password: &str) -> Result<()> {
     let user = normalize_username(username)?;
 
-    if let Some(ref jit) = ctx.jit_domain {
-        if !jit.is_empty() {
-            validate_login_domain(&user, jit).map_err(ChatmailError::config)?;
-        }
-    }
-
     if ctx.state.auth.is_blocked(&user) {
         return Err(ChatmailError::UserBlocked(user));
     }
@@ -133,7 +127,10 @@ pub async fn authenticate(ctx: &AuthContext, username: &str, password: &str) -> 
         return Err(ChatmailError::UserBlocked(user));
     }
 
-    if let Some(hash) = ctx.state.auth.get_hash(&user) {
+    // DB fallback: accounts created out-of-process (`madmail accounts create`) are not in
+    // the cache until the next hydrate. Without this they would hit the JIT path below and
+    // get their stored hash overwritten (or be rejected by the JIT policy) (#156).
+    if let Some(hash) = ctx.state.auth.get_hash_or_db(&ctx.pool, &user).await? {
         if verify_cached(ctx, &user, password, hash).await? {
             return finish_successful_login(ctx, &user).await;
         }
@@ -142,6 +139,18 @@ pub async fn authenticate(ctx: &AuthContext, username: &str, password: &str) -> 
 
     if !ctx.state.auth.jit_registration_enabled() {
         return Err(ChatmailError::AuthFailed);
+    }
+
+    if chatmail_db::is_reserved_address(&user) {
+        return Err(ChatmailError::AuthFailed);
+    }
+
+    // Only JIT creation is restricted to `jit_domain`; existing accounts on other
+    // `local_domains` (e.g. a previous server IP) keep logging in (Madmail pass_table).
+    if let Some(ref jit) = ctx.jit_domain {
+        if !jit.is_empty() {
+            validate_login_domain(&user, jit).map_err(ChatmailError::config)?;
+        }
     }
 
     validate_localpart_and_password(&ctx.credential_policy, &user, password)?;
@@ -155,7 +164,13 @@ pub async fn authenticate(ctx: &AuthContext, username: &str, password: &str) -> 
     ctx.state.mailbox_store.init_user_dir(&user).await?;
     registration_tokens::ensure_new_account_quota(&ctx.pool, &user).await?;
 
-    finish_successful_login(ctx, &user).await
+    finish_successful_login(ctx, &user).await?;
+    ctx.state.webhooks.registered(
+        &user,
+        chatmail_state::webhooks::RegistrationSource::Jit,
+        false,
+    );
+    Ok(())
 }
 
 async fn finish_successful_login(ctx: &AuthContext, user: &str) -> Result<()> {
@@ -185,7 +200,10 @@ mod tests {
     use chatmail_db::{init_memory_db, set_setting, settings_keys};
     use chatmail_state::AppState;
 
-    async fn ctx_with_jit(jit: bool) -> (AuthContext, tempfile::TempDir) {
+    async fn ctx_with_flags(
+        jit: bool,
+        registration_open: bool,
+    ) -> (AuthContext, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let pool = init_memory_db().await.unwrap();
         set_setting(
@@ -198,7 +216,7 @@ mod tests {
         set_setting(
             &pool,
             settings_keys::REGISTRATION_OPEN,
-            if jit { "true" } else { "false" },
+            if registration_open { "true" } else { "false" },
         )
         .await
         .unwrap();
@@ -212,6 +230,10 @@ mod tests {
             credential_policy: CredentialPolicy::default(),
         };
         (ctx, dir)
+    }
+
+    async fn ctx_with_jit(jit: bool) -> (AuthContext, tempfile::TempDir) {
+        ctx_with_flags(jit, jit).await
     }
 
     /// P3-UT03
@@ -252,6 +274,115 @@ mod tests {
         ));
     }
 
+    /// #235: `registration close` stops IMAP/SMTP sign-up while the JIT row stays true.
+    /// SMTP AUTH uses this same `authenticate` path.
+    #[tokio::test]
+    async fn closed_registration_rejects_unknown_login_while_jit_setting_on() {
+        let (ctx, _dir) = ctx_with_flags(true, false).await;
+        assert!(!ctx.state.auth.jit_registration_enabled());
+        assert!(matches!(
+            authenticate(&ctx, "newuser1@example.org", "longpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+        assert!(!passwords::user_exists(&ctx.pool, "newuser1@example.org")
+            .await
+            .unwrap());
+    }
+
+    /// #235: opening registration must not turn password-only sign-up back on.
+    #[tokio::test]
+    async fn open_registration_does_not_create_account_when_jit_disabled() {
+        let (ctx, _dir) = ctx_with_flags(false, true).await;
+        assert!(!ctx.state.auth.jit_registration_enabled());
+        assert!(matches!(
+            authenticate(&ctx, "newuser1@example.org", "longpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+        assert!(!passwords::user_exists(&ctx.pool, "newuser1@example.org")
+            .await
+            .unwrap());
+    }
+
+    /// Invite-only server: IMAP/SMTP cannot present a token, so an unknown login
+    /// must not create an account even with registration open and JIT on.
+    #[tokio::test]
+    async fn token_required_rejects_unknown_login() {
+        let (ctx, _dir) = ctx_with_flags(true, true).await;
+        set_setting(
+            &ctx.pool,
+            settings_keys::REGISTRATION_TOKEN_REQUIRED,
+            "true",
+        )
+        .await
+        .unwrap();
+        ctx.state.auth.hydrate(&ctx.pool).await.unwrap();
+        assert!(!ctx.state.auth.jit_registration_enabled());
+        assert!(matches!(
+            authenticate(&ctx, "newuser1@example.org", "longpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+        assert!(!passwords::user_exists(&ctx.pool, "newuser1@example.org")
+            .await
+            .unwrap());
+    }
+
+    /// #235: `accounts create` still logs in after registration is closed.
+    #[tokio::test]
+    async fn cli_account_logs_in_while_registration_closed() {
+        let (ctx, _dir) = ctx_with_flags(true, false).await;
+        let hash = hash_password("longpassword1").unwrap();
+        passwords::create_user(&ctx.pool, "cliuser1@example.org", &hash)
+            .await
+            .unwrap();
+        authenticate(&ctx, "cliuser1@example.org", "longpassword1")
+            .await
+            .unwrap();
+        assert!(matches!(
+            authenticate(&ctx, "someone1@example.org", "longpassword1").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+    }
+
+    /// #156: account created out-of-process (CLI) logs in without restart, keeps its hash,
+    /// and is not subject to the JIT username policy.
+    #[tokio::test]
+    async fn uncached_db_account_authenticates_without_jit() {
+        let (ctx, _dir) = ctx_with_jit(false).await;
+        let hash = hash_password("longpassword1").unwrap();
+        passwords::create_user(&ctx.pool, "ab@example.org", &hash)
+            .await
+            .unwrap();
+        assert!(ctx.state.auth.get_hash("ab@example.org").is_none());
+
+        authenticate(&ctx, "ab@example.org", "longpassword1")
+            .await
+            .unwrap();
+        assert_eq!(
+            passwords::get_user_hash(&ctx.pool, "ab@example.org")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(hash.as_str())
+        );
+        assert!(matches!(
+            authenticate(&ctx, "ab@example.org", "wrongpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+    }
+
+    /// #156: JIT never creates reserved addresses (delivery to them is always dropped).
+    #[tokio::test]
+    async fn jit_rejects_reserved_localpart() {
+        let (ctx, _dir) = ctx_with_jit(true).await;
+        assert!(matches!(
+            authenticate(&ctx, "postmaster@example.org", "longpassword1").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+        assert!(!passwords::user_exists(&ctx.pool, "postmaster@example.org")
+            .await
+            .unwrap());
+    }
+
     /// P3-UT05: JIT create enforces min username/password from credential policy.
     #[tokio::test]
     async fn p3_ut05_jit_rejects_short_localpart() {
@@ -288,6 +419,59 @@ mod tests {
             .unwrap();
         ctx.state.auth.insert("legacy@example.org", &hash);
         authenticate(&ctx, "legacy@example.org", "x").await.unwrap();
+    }
+
+    /// Accounts on a secondary `local_domains` entry (e.g. an old server IP)
+    /// must still log in after `primary_domain` / `jit_domain` moved.
+    #[tokio::test]
+    async fn existing_user_on_other_local_domain_can_login() {
+        let (ctx, _dir) = ctx_with_jit(true).await;
+        let hash = crate::hash_password("longpassword1").unwrap();
+        passwords::create_user(&ctx.pool, "olduser1@[1.2.3.4]", &hash)
+            .await
+            .unwrap();
+        ctx.state.auth.insert("olduser1@[1.2.3.4]", &hash);
+        authenticate(&ctx, "olduser1@[1.2.3.4]", "longpassword1")
+            .await
+            .unwrap();
+        authenticate(&ctx, "olduser1@1.2.3.4", "longpassword1")
+            .await
+            .unwrap();
+        assert!(matches!(
+            authenticate(&ctx, "olduser1@[1.2.3.4]", "wrongpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+    }
+
+    /// Same as above for a DNS name: `primary_domain` moved from `old-domain.com`.
+    #[tokio::test]
+    async fn existing_user_on_other_dns_domain_can_login() {
+        let (ctx, _dir) = ctx_with_jit(true).await;
+        let hash = crate::hash_password("longpassword1").unwrap();
+        passwords::create_user(&ctx.pool, "olduser2@old-domain.com", &hash)
+            .await
+            .unwrap();
+        ctx.state.auth.insert("olduser2@old-domain.com", &hash);
+        authenticate(&ctx, "olduser2@old-domain.com", "longpassword1")
+            .await
+            .unwrap();
+        authenticate(&ctx, "OLDUSER2@OLD-DOMAIN.COM", "longpassword1")
+            .await
+            .unwrap();
+        assert!(matches!(
+            authenticate(&ctx, "olduser2@old-domain.com", "wrongpassword").await,
+            Err(ChatmailError::AuthFailed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn jit_rejects_new_user_outside_jit_domain() {
+        let (ctx, _dir) = ctx_with_jit(true).await;
+        let err = authenticate(&ctx, "newuser1@[1.2.3.4]", "longpassword1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatmailError::Config(msg) if msg.contains("invalid login domain")));
+        assert!(!ctx.state.auth.user_exists("newuser1@[1.2.3.4]"));
     }
 
     #[tokio::test]

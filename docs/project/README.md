@@ -31,7 +31,7 @@ Its goal is to help you (a developer, reviewer, operator, or curious human) buil
 | 13 | [13-build-test-deploy.md](./13-build-test-deploy.md) | Makefile targets, embedding admin-web, static release builds, remote push/sign, E2E testing |
 | 14 | [14-understanding-context-and-references.md](./14-understanding-context-and-references.md) | `context/` (madmail Go, stalwart, iroh, webrtc, deltachat-core), external/, why they exist |
 | 15 | [15-development-workflow.md](./15-development-workflow.md) | Local dev loop, `make restart`, debugging, adding features, CLI parity |
-| 16 | [16-troubleshooting-and-testing.md](./16-troubleshooting-and-testing.md) | Common issues, logs, DB inspection, integration tests, Delta Chat E2E, relay-ping |
+| 16 | [16-troubleshooting-and-testing.md](./16-troubleshooting-and-testing.md) | Common issues, logs, DB inspection, integration tests, Delta Chat E2E, [relay-ping](https://github.com/themadorg/relay-ping) |
 | 17 | [17-extend-and-contribute.md](./17-extend-and-contribute.md) | Where to change things, testing checklist, docs conventions |
 
 ## Two Complementary Documentation Tracks
@@ -65,7 +65,7 @@ This `docs/project/` area now contains both the deep code-understanding series a
 - **PGP-only by design** for Delta Chat users (enforced in SMTP DATA, APPEND, /mxdeliv).
 - **Just-In-Time (JIT) registration** — accounts created on first login or `/new`.
 - **Hybrid federation** — preferred HTTP POST /mxdeliv, fallback to SMTP.
-- **Hot in-memory state** (`AppState`) + write-through to SQLite + Maildir.
+- **Hot in-memory state** (`AppState`) + write-through to SQLite or PostgreSQL + Maildir. Postgres how-to: [user-guide/18-postgres.md](./user-guide/18-postgres.md). SQLite copy: `madmail db sqlite-to-postgres`.
 - **Dynamic config** via DB `settings` table (most things reloadable without restart).
 - **Self-contained deploys** — admin web SPA can be compiled into the binary.
 - **Privacy / No-Log** and strong defaults.

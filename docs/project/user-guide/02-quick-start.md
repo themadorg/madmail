@@ -52,6 +52,40 @@ sudo systemctl start madmail
 
 Before install, create an **`A`/`AAAA`** record for the hostname pointing at your server. After install, add **`MX`** and (optionally) SPF/DKIM/DMARC — see [DNS and Mail Authentication](./12-dns-mail-auth.md).
 
+If both A and AAAA exist and you omit `--ip`, install sets `$(public_ip)` (TURN / discovery) from a **public IPv4** when available. To advertise IPv6 for TURN instead, pass `--ip` with that address.
+
+### Custom paths and targeted repair
+
+For a new Unix service at custom paths, select `--system` explicitly:
+
+```bash
+sudo ./madmail install --simple --system --domain mail.example.org \
+  --acme-email admin@example.org \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail \
+  --binary-path /var/xyzzy/bin/madmail --dry-run
+```
+
+Review the plan, rerun without `--dry-run`, then `sudo systemctl enable --now madmail`.
+Use `--local` for application bootstrap without host users or systemd changes.
+Running as root alone does not select system mode for custom paths.
+
+For an **existing installation**, avoid rerunning full bootstrap just to fix its
+account or unit. Stop the service if present, then run the needed repair:
+
+```bash
+sudo ./madmail install --user-only \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail
+sudo ./madmail install --systemd-only \
+  --config-dir /var/xyzzy/etc/madmail --state-dir /var/xyzzy/lib/madmail \
+  --binary-path /var/xyzzy/bin/madmail
+```
+
+Account repair fixes user/group and permissions. Unit repair replaces the unit and
+reloads systemd. Both preserve config, database, certificate and binary contents;
+start the service explicitly afterward. Use the original executable name and paths.
+
+[Complete CLI reference and all flags](../../guide/cli/install.md) · [Mode comparison](../../guide/cli/install.md#choose-the-operation) · [Repair prerequisites](../../guide/cli/install.md#repair-only-the-service-account-or-systemd-unit)
+
 ### Windows
 
 Prefer the **setup wizard** when available (`madmail-windows-amd64-setup.exe` from the GitHub **Release** assets), or use the CLI.
@@ -112,9 +146,17 @@ To obtain a ready-to-use binary without compiling:
 1. Go to the releases page:  
    **https://github.com/themadorg/madmail/releases**
 
-2. Download the latest release for your architecture (usually `madmail-linux-amd64` or similar).
+2. Download the latest release for your architecture. Releases ship several Linux variants and a Windows installer:
 
-   Example with `wget`:
+   | Asset | Use when |
+   |-------|----------|
+   | `madmail-linux-amd64` / `.tar.gz` | Debian 13, Ubuntu 24.04, Ubuntu 26.04, and AlmaLinux 10 |
+   | `madmail-linux-amd64-legacy` / `.tar.gz` | Debian 12, Ubuntu 22.04, and Rocky Linux 9 (`GLIBC_2.38` not found) |
+   | `madmail-linux-amd64-musl` / `.tar.gz` | musl alternative |
+   | arm64 equivalents (`…-arm64…`, `…-legacy…`, `…-musl…`) | Same matrix for arm64 |
+   | `madmail-windows-amd64-setup.exe` | Windows 10 and 11 (x64). Iroh is not available on Windows. The stable installer has no admin web panel for now; prerelease `Madmail TESTING` installers differ ([details](../../guide/install.md#supported-operating-systems)) |
+
+   Example with `wget` (default amd64):
 
    ```bash
    wget https://github.com/themadorg/madmail/releases/download/vX.Y.Z/madmail-linux-amd64
@@ -122,14 +164,17 @@ To obtain a ready-to-use binary without compiling:
    sudo mv madmail-linux-amd64 /usr/local/bin/madmail
    ```
 
-   The binaries in the official releases are the same ones produced by this project.
+   The binaries in the official releases are the same ones produced by this project. Pick the variant that runs on your host and **keep using that same variant** for later updates.
 
 ## Secure Upgrades with `madmail upgrade`
 
 Once you have `madmail` installed, future updates can be done securely with the built-in upgrade command:
 
 ```bash
-sudo madmail upgrade <path-or-url>
+# Use the same variant you installed (default / legacy / musl)
+sudo madmail upgrade https://github.com/themadorg/madmail/releases/latest/download/madmail-linux-amd64.tar.gz
+# older glibc hosts:
+# sudo madmail upgrade https://github.com/themadorg/madmail/releases/latest/download/madmail-linux-amd64-legacy.tar.gz
 ```
 
 ### How it works
@@ -139,10 +184,12 @@ sudo madmail upgrade <path-or-url>
   2. If the URL is a `.tar.gz` / `.tgz` release archive, extracts the binary first.
   3. **Verifies the digital signature** (Ed25519) that is appended to the release binary.
   4. If the signature is invalid or missing, the upgrade is **aborted** — the binary is never installed. This protects against compromised or tampered releases.
-  5. Stops the `madmail.service` (and iroh-relay if present).
-  6. Atomically replaces the running binary.
-  7. May prompt to convert custom `www_dir` Go templates to Minijinja and fix legacy `/qr?data=` QR (`html-migrate`).
-  8. Restarts the service(s).
+  5. **Host preflight:** runs the new binary (`version`) before touching the live install. Wrong-variant / glibc mismatches abort safely (service stays up).
+  6. Copies the current binary to `madmail.prev` next to the install path.
+  7. Stops the `madmail.service` (and iroh-relay if present).
+  8. Atomically replaces the running binary; on post-install smoke failure, restores `*.prev` and restarts.
+  9. May prompt to convert custom `www_dir` Go templates to Minijinja and fix legacy `/qr?data=` QR (`html-migrate`).
+  10. Restarts the service(s).
 
 This is the supported way to update a production server with signature verification.
 
@@ -154,7 +201,7 @@ This path installs a full production setup (systemd service, user, directories, 
 
 See the dedicated short guide:
 
-**[Install on a Public IP with Let’s Encrypt](../install-simple-ip-acme.md)**
+**[Install on a Public IP with Let’s Encrypt](../../install-simple-ip-acme.md)**
 
 It boils down to (run as root):
 
@@ -171,7 +218,8 @@ This command:
 - Writes a basic config
 - Sets up the systemd service
 
-After it finishes, your server is reachable on the normal mail ports and you can connect with Delta Chat using your IP address or a domain that points to it.
+After installation, run `sudo systemctl enable --now madmail`. Once the service
+is running and the firewall permits access, your server is reachable on the normal mail ports and you can connect with Delta Chat using your IP address or a domain that points to it.
 
 ## Option 2: Using the Admin Web Interface
 
@@ -220,8 +268,8 @@ You can override this with `--state-dir` on the command line or the `state_dir` 
 ```
 state_dir/
 ├── admin_token                  # 64-character admin API token (file permissions 0600)
-├── chatmail.db                  # Main SQLite database (settings, accounts, quotas, federation stats, blocklist, etc.)
-├── credentials.db               # Legacy authentication database (used by some older paths)
+├── chatmail.db                  # Main SQLite database when using the default driver (settings, accounts, quotas, …)
+├── credentials.db               # Legacy / install default SQLite file (`auth.pass_table` `dsn`)
 ├── mail/                        # All user mailboxes in Maildir format
 │   ├── alice@example.com/
 │   │   └── Maildir/
@@ -254,7 +302,22 @@ state_dir/
 
 ### Backups
 
-The simplest reliable backup is a snapshot or copy of the entire `state_dir` (ideally while the service is stopped, or using proper tools that handle SQLite WAL files correctly).
+The simplest reliable backup is a snapshot or copy of the entire `state_dir` (ideally while the service is stopped, or using proper tools that handle SQLite WAL files correctly). If the application database is **PostgreSQL**, back that up separately — see [PostgreSQL as the application database](./18-postgres.md). `madmail install` always writes SQLite. To copy an existing SQLite application database into Postgres, use `madmail db sqlite-to-postgres` (same guide).
+
+### Windows upgrade compatibility
+
+Different historical Windows builds embedded SQLite migrations with LF or CRLF
+line endings. Builds containing the #255 compatibility fix recognize both exact
+historical checksum sets without changing your database's migration records.
+Keep a complete stopped-service backup before an upgrade, including any SQLite
+`-wal` files and the Maildir tree.
+
+If startup still reports an unrecognized migration checksum, preserve the
+backup and use a verified compatible binary while investigating. Do not delete
+the database, run `make reset-db` on a production installation, or overwrite
+arbitrary checksums to force startup. When downgrading to a build without this
+compatibility fix, retain a matching pre-upgrade backup; that older build may
+not recognize the database's line-ending variant.
 
 ## Self-Serving Binary and Documentation
 
@@ -361,3 +424,53 @@ It also links to the exact `madmail install` commands for each case.
 - See how to manage the server day-to-day: [Admin & CLI](./07-admin-and-cli.md)
 
 You now have a working chatmail server. Most people are surprised by how little ongoing work it requires.
+
+## Multiple addresses on one server
+
+After installation, set the server addresses in `/etc/madmail/madmail.conf`:
+
+```conf
+$(primary_domain) = b.com c.com 1.1.1.1
+$(local_domains) = $(primary_domain)
+```
+
+Keep `jit_domain $(primary_domain)` in `auth.pass_table`, or omit `jit_domain`
+to use the complete primary-domain list. Restart the service after editing.
+Point both DNS names to the server and provide TLS certificates covering the
+addresses used. Opening each address generates accounts with that email domain;
+IPv4 accounts use brackets, for example `user@[1.1.1.1]`. Each full email address
+has its own mailbox. The first domain is the default for an unlisted browser
+host and remains the canonical server identity.
+
+### Stop JIT registration on selected domains
+
+Keep every address in the server domain list so existing accounts still receive
+mail, and narrow `jit_domain` to the domains that may create new accounts:
+
+```conf
+$(primary_domain) = b.com c.com 1.1.1.1
+auth.pass_table local_authdb {
+    auto_create yes
+    jit_domain c.com
+    table sql_table {
+        driver sqlite3
+        dsn credentials.db
+        table_name passwords
+    }
+}
+```
+
+After restarting the service, new JIT accounts may use `@c.com` only. Existing
+accounts at `@b.com` and `@[1.1.1.1]` still log in with their existing passwords.
+Multiple allowed JIT domains can be separated by spaces or commas. Do not remove
+a retired domain from the server's local domain list while its accounts still
+need to receive mail.
+
+`jit_domain` controls first-login creation through IMAP/SMTP. Public `/new`
+registration has its own registration/token policy; narrowing `jit_domain`
+does not disable that endpoint. Explicit CLI creation is an admin operation
+and remains available on retired JIT domains.
+
+For a complete domain-management recipe, including selective JIT retirement and
+CLI provisioning, see [English](../../guide/recipes/server-domains_en.md) /
+[فارسی](../../guide/recipes/server-domains_fa.md).

@@ -1,33 +1,43 @@
 <script>
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { t } = useSiteLanguage();
+	import LanguageSwitcher from './LanguageSwitcher.svelte';
+	import { releases } from '$lib/releases.js';
 	import Button from '$lib/components/Button.svelte';
 	import MadGlitchText from '$lib/components/MadGlitchText.svelte';
 	import MadmailLogo from '$lib/components/MadmailLogo.svelte';
 	import NavLinks from '$lib/components/NavLinks.svelte';
 	import { heroNav, repo } from '$lib/nav.js';
 
+	const latest = releases[0] ?? null;
+
 	let { onDeltachat = () => {} } = $props();
 </script>
 
 <section class="hero">
+	<div class="hero-language"><LanguageSwitcher id="home-language" /></div>
 	<MadmailLogo class="hero-logo" interactive transitionName="madmail-logo" />
 	<h1><MadGlitchText text="madmail v2" /></h1>
 	<p class="subtitle">
-		Bringing the madness to mail delivery.
+		{t("Bringing the madness to mail delivery.")}
 		<button type="button" class="hashtag" onclick={onDeltachat}>#deltachat</button>
 	</p>
 	<p class="tagline">
-		Rust chatmail relay for
-		<button type="button" class="link" onclick={onDeltachat}>Delta Chat</button>, encrypted,
-		federated, one binary.
+		{t("Rust chatmail relay for")}
+		<button type="button" class="link" onclick={onDeltachat}>{t("Delta Chat")}</button>{t(", encrypted, federated, one binary.")}
 	</p>
 	<NavLinks links={heroNav} class="nav" ariaLabel="Site navigation" />
 	<div class="actions">
-		<Button href="{repo}/releases" variant="primary">Download</Button>
-		<Button href="/docs/quick-setup">Quick Start</Button>
+		<Button href="{repo}/releases" variant="primary">{t("Download")}</Button>
+		<Button href="/docs/quick-setup">{t("Quick Start")}</Button>
 	</div>
+	{#if latest}
+		<a class="latest-release" href="/releases">{latest.tag_name}</a>
+	{/if}
 </section>
 
 <style>
+	.hero-language { position: absolute; top: 1rem; right: 1.5rem; }
 	.hero {
 		display: flex;
 		flex-direction: column;
@@ -111,6 +121,18 @@
 	}
 
 	:global(.nav a:hover) {
+		color: var(--color-text);
+		text-decoration: underline;
+	}
+
+	.latest-release {
+		margin-top: 1.25rem;
+		font-size: 0.9rem;
+		color: var(--color-text-subtle);
+		text-decoration: none;
+	}
+
+	.latest-release:hover {
 		color: var(--color-text);
 		text-decoration: underline;
 	}

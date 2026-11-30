@@ -17,6 +17,7 @@
 
 mod accounts;
 mod blocklist;
+mod dkim;
 mod dns;
 mod exchangers;
 mod federation;
@@ -31,6 +32,7 @@ mod settings;
 mod status_storage;
 mod toggles;
 mod tokens;
+mod webhooks;
 mod webmail_dev;
 
 use serde_json::Value;
@@ -40,6 +42,22 @@ use crate::AdminState;
 pub type AdminResult = Result<(u16, Option<Value>), (u16, String)>;
 
 pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Value) -> AdminResult {
+    if !matches!(method, "GET" | "HEAD") {
+        use chatmail_db::settings_keys as k;
+        let keys: &[&str] = match resource {
+            "/admin/message-size" => &[k::APPENDLIMIT, k::MAX_MESSAGE_SIZE],
+            "/admin/services/webmail_dev" => &[
+                k::WEBIMAP_ENABLED,
+                k::WEBSMTP_ENABLED,
+                k::WEBMAIL_CORS_ORIGINS,
+            ],
+            "/admin/services/push" => &[k::PUSH_MODE, k::PUSH_ENABLED],
+            _ => &[],
+        };
+        st.pool
+            .check_settings_writable(keys)
+            .map_err(status_storage::db_err)?;
+    }
     match resource {
         "/admin/status" => status_storage::status(st, method).await,
         "/admin/overview" => status_storage::overview(st, method).await,
@@ -55,6 +73,7 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
             toggles::service_bool(st, method, body, chatmail_db::settings_keys::IROH_ENABLED).await
         }
         "/admin/services/push" => push::service(st, method, body).await,
+        "/admin/services/webhooks" => webhooks::service(st, method, body).await,
         "/admin/services/admin_web" => {
             toggles::service_bool(
                 st,
@@ -82,6 +101,8 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
             )
             .await
         }
+        "/admin/services/websocket_bridge" => toggles::websocket_bridge(st, method, body).await,
+        "/admin/services/contact_sharing" => toggles::contact_sharing(st, method, body).await,
         "/admin/services/webimap" => {
             toggles::service_bool(
                 st,
@@ -116,6 +137,9 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
         "/admin/quota" => quota::quota(st, method, body).await,
         "/admin/message-size" => message_size::message_size(st, method, body).await,
         "/admin/federation-size" => federation_size::federation_size(st, method, body).await,
+        "/admin/dkim" => dkim::dkim(st, method).await,
+        "/admin/dkim/check" => dkim::dkim_check(st, method).await,
+        "/admin/dkim/status" => dkim::dkim_status(st, method).await,
         "/admin/dns" => dns::dns(st, method, body).await,
         "/admin/exchangers" => exchangers::exchangers(st, method, body).await,
         "/admin/registration-token" => tokens::registration_token(st, method, body).await,

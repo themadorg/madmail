@@ -8,13 +8,17 @@ It is written in the same spirit as the original Madmail "chatmail" documentatio
 
 - New to chatmail? Start with **[What is Chatmail?](./01-what-is-chatmail.md)**
 - Want to run your own server right now? See **[Quick Start: Local Dev & Public Server](./02-quick-start.md)**
-- Just want the shortest path to a working public server? Follow **[Install on a Public IP with Let's Encrypt](./../install-simple-ip-acme.md)** (short & practical)
+- Just want the shortest path to a working public server? Follow **[Install on a Public IP with Let's Encrypt](../../install-simple-ip-acme.md)** (short & practical)
+
+- Need custom installation paths or an account/unit repair? See the **[complete installer CLI reference](../../guide/cli/install.md)** and **[Quick Setup examples](02-quick-start.md#custom-paths-and-targeted-repair)**.
+- For all operator commands, use the **[full CLI index](../../guide/cli/README.md)**.
 
 ## Main Guides
 
 | Topic | Document | For |
 |-------|----------|-----|
 | What this server is and why it exists | [01-what-is-chatmail.md](./01-what-is-chatmail.md) | Everyone |
+| Configuration sources, protected settings, and migration | [Configuration guide](../../guide/configuration.md) | Operators |
 | Getting a server running (local or public) | [02-quick-start.md](./02-quick-start.md) | Operators |
 | Accounts, registration (JIT), invites, blocking | [03-accounts-and-registration.md](./03-accounts-and-registration.md) | Operators & power users |
 | Privacy model: PGP-only + No-Log explained | [04-privacy-and-security.md](./04-privacy-and-security.md) | Everyone |
@@ -28,6 +32,7 @@ It is written in the same spirit as the original Madmail "chatmail" documentatio
 | DNS, SPF, DKIM, DMARC, federation reachability | [12-dns-mail-auth.md](./12-dns-mail-auth.md) | Operators (very common question) |
 | Advanced / stealth deployment options | [12-advanced-deployment.md](./12-advanced-deployment.md) | Experienced operators |
 | Customizing the HTML pages and web UI | [17-customizing-html-pages.md](./17-customizing-html-pages.md) | Operators who want to brand or modify the public site |
+| PostgreSQL instead of SQLite | [18-postgres.md](./18-postgres.md) | Operators (new empty database only — not a SQLite conversion) |
 | Endpoint Rewrite (push-push / domain redirection) | [15-endpoint-rewrite.md](./15-endpoint-rewrite.md) | Advanced operators |
 | Exchangers (push-pull, pull-pull intermediaries) | [16-exchangers.md](./16-exchangers.md) | Advanced operators |
 

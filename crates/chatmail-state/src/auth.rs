@@ -6,10 +6,8 @@
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use chatmail_db::{
-    blocklist, get_bool_setting, is_federation_rcpt_blocked, passwords, settings_keys, DbPool,
-};
-use chatmail_types::Result;
+use chatmail_db::{blocklist, is_federation_rcpt_blocked, passwords, DbPool};
+use chatmail_types::{domain_forms, Result};
 use dashmap::DashMap;
 
 /// How long a successful password verification is trusted before bcrypt re-runs.
@@ -111,16 +109,73 @@ impl AuthCache {
         self.blocked.remove(username);
     }
 
+    /// Password-only IMAP/SMTP account creation is allowed.
+    ///
+    /// Value of [`chatmail_db::SignupSettings::password_signup_allowed`] at the
+    /// last hydrate: registration open, JIT enabled and no invite token
+    /// required. Closing registration stops first-login creation even while the
+    /// JIT row stays true. Opening registration does not override a disabled JIT
+    /// row (#235).
     pub fn jit_registration_enabled(&self) -> bool {
         *self.jit_enabled.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether inbound mail may be delivered locally (reserved rcpt + account exists).
+    ///
+    /// For IP-literal domains, looks up both the bracketed form (`user@[1.2.3.4]`)
+    /// and the bare form (`user@1.2.3.4`) so either registration spelling works.
+    /// Prefer canonical delivery under the key that actually exists in the cache
+    /// (callers that need a storage key should normalize IP domains first,
+    /// e.g. via `chatmail_auth::normalize_username`).
     pub fn local_recipient_allowed(&self, rcpt: &str) -> bool {
         if is_federation_rcpt_blocked(rcpt) {
             return false;
         }
-        self.user_exists(rcpt)
+        if self.user_exists(rcpt) {
+            return true;
+        }
+        if let Some((local, domain)) = rcpt.rsplit_once('@') {
+            let local = local.to_ascii_lowercase();
+            for form in domain_forms(domain) {
+                let alias = format!("{local}@{form}");
+                if self.user_exists(&alias) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Stored hash for `username`, falling back to the DB on a cache miss. Accounts written
+    /// by another process (`madmail accounts create/import`) are not in the cache until the
+    /// next hydrate; a hit here is written through so later lookups stay O(1) (#156).
+    pub async fn get_hash_or_db(&self, pool: &DbPool, username: &str) -> Result<Option<String>> {
+        if let Some(hash) = self.get_hash(username) {
+            return Ok(Some(hash));
+        }
+        let hash = passwords::get_user_hash(pool, username).await?;
+        if let Some(ref h) = hash {
+            self.entries.insert(username.to_string(), h.clone());
+        }
+        Ok(hash)
+    }
+
+    /// [`Self::local_recipient_allowed`] with a DB fallback for accounts the cache has not
+    /// seen yet (created out-of-process). Reserved and blocked addresses stay rejected.
+    pub async fn local_recipient_allowed_or_db(&self, pool: &DbPool, rcpt: &str) -> bool {
+        if self.local_recipient_allowed(rcpt) {
+            return true;
+        }
+        if is_federation_rcpt_blocked(rcpt) || self.is_blocked(rcpt) {
+            return false;
+        }
+        match self.get_hash_or_db(pool, rcpt).await {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                tracing::warn!(%rcpt, error = %e, "recipient DB lookup failed");
+                false
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -146,9 +201,11 @@ impl AuthCache {
             self.blocked.insert(user, ());
         }
 
-        let jit = get_bool_setting(pool, settings_keys::JIT_REGISTRATION_ENABLED, true).await?
-            || get_bool_setting(pool, settings_keys::REGISTRATION_OPEN, true).await?;
-        *self.jit_enabled.write().unwrap_or_else(|e| e.into_inner()) = jit;
+        // Registration open, JIT on and no required token (#235). Missing rows
+        // take the install defaults, so an unseeded cache still allows first login.
+        let signup = chatmail_db::SignupSettings::load(pool).await?;
+        *self.jit_enabled.write().unwrap_or_else(|e| e.into_inner()) =
+            signup.password_signup_allowed();
 
         self.login_settled.clear();
         for user in chatmail_db::list_login_settled_usernames(pool).await? {
@@ -168,7 +225,7 @@ impl Default for AuthCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chatmail_db::{init_memory_db, passwords};
+    use chatmail_db::{init_memory_db, passwords, settings_keys};
 
     #[tokio::test]
     async fn hydrate_loads_all_users() {
@@ -206,6 +263,47 @@ mod tests {
         assert!(!cache.jit_registration_enabled());
     }
 
+    /// #235: either switch alone must keep password-only sign-up off.
+    #[tokio::test]
+    async fn hydrate_requires_both_registration_and_jit() {
+        let pool = init_memory_db().await.unwrap();
+        let cache = AuthCache::new();
+
+        chatmail_db::set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "true")
+            .await
+            .unwrap();
+        chatmail_db::set_setting(&pool, settings_keys::REGISTRATION_OPEN, "false")
+            .await
+            .unwrap();
+        cache.hydrate(&pool).await.unwrap();
+        assert!(!cache.jit_registration_enabled());
+
+        chatmail_db::set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "false")
+            .await
+            .unwrap();
+        chatmail_db::set_setting(&pool, settings_keys::REGISTRATION_OPEN, "true")
+            .await
+            .unwrap();
+        cache.hydrate(&pool).await.unwrap();
+        assert!(!cache.jit_registration_enabled());
+
+        chatmail_db::set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "true")
+            .await
+            .unwrap();
+        chatmail_db::set_setting(&pool, settings_keys::REGISTRATION_OPEN, "true")
+            .await
+            .unwrap();
+        cache.hydrate(&pool).await.unwrap();
+        assert!(cache.jit_registration_enabled());
+
+        // Invite-only: IMAP/SMTP cannot present a token, so first login stays off.
+        chatmail_db::set_setting(&pool, settings_keys::REGISTRATION_TOKEN_REQUIRED, "true")
+            .await
+            .unwrap();
+        cache.hydrate(&pool).await.unwrap();
+        assert!(!cache.jit_registration_enabled());
+    }
+
     #[test]
     fn local_recipient_blocks_reserved_and_unknown() {
         let cache = AuthCache::new();
@@ -213,6 +311,65 @@ mod tests {
         assert!(!cache.local_recipient_allowed("admin@test"));
         assert!(!cache.local_recipient_allowed("ghost@test"));
         assert!(cache.local_recipient_allowed("u@test"));
+    }
+
+    #[test]
+    fn local_recipient_matches_bare_and_bracketed_ipv6() {
+        for stored in ["u@2001:db8::1", "u@[2001:db8::1]"] {
+            let cache = AuthCache::new();
+            cache.insert(stored, "h");
+            assert!(cache.local_recipient_allowed("u@2001:db8::1"));
+            assert!(cache.local_recipient_allowed("u@[2001:db8::1]"));
+        }
+    }
+
+    #[test]
+    fn local_recipient_matches_bare_and_bracketed_ipv4() {
+        let cache = AuthCache::new();
+        cache.insert("u@[1.2.3.4]", "h");
+        assert!(cache.local_recipient_allowed("u@[1.2.3.4]"));
+        assert!(cache.local_recipient_allowed("u@1.2.3.4"));
+        assert!(cache.local_recipient_allowed("U@1.2.3.4"));
+
+        let bare = AuthCache::new();
+        bare.insert("v@1.2.3.4", "h");
+        assert!(bare.local_recipient_allowed("v@1.2.3.4"));
+        assert!(bare.local_recipient_allowed("v@[1.2.3.4]"));
+    }
+
+    /// #156: account written to the DB by another process (CLI) is not in the cache yet.
+    #[tokio::test]
+    async fn local_recipient_falls_back_to_db_for_uncached_account() {
+        let pool = init_memory_db().await.unwrap();
+        let cache = AuthCache::new();
+        cache.hydrate(&pool).await.unwrap();
+        passwords::create_user(&pool, "custom@test", "bcrypt:x")
+            .await
+            .unwrap();
+        passwords::create_user(&pool, "admin@test", "bcrypt:x")
+            .await
+            .unwrap();
+
+        assert!(!cache.local_recipient_allowed("custom@test"));
+        assert!(
+            cache
+                .local_recipient_allowed_or_db(&pool, "custom@test")
+                .await
+        );
+        assert!(
+            cache.user_exists("custom@test"),
+            "DB hit is written through"
+        );
+        assert!(
+            !cache
+                .local_recipient_allowed_or_db(&pool, "admin@test")
+                .await
+        );
+        assert!(
+            !cache
+                .local_recipient_allowed_or_db(&pool, "ghost@test")
+                .await
+        );
     }
 
     #[test]

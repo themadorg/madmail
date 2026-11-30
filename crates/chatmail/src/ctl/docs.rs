@@ -271,6 +271,24 @@ mod tests {
     }
 
     #[test]
+    fn bash_completion_includes_queue_subcommand() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("queue"),
+            "bash completion should include top-level queue"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_openrelay_subcommand() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("openrelay"),
+            "bash completion should list openrelay"
+        );
+    }
+
+    #[test]
     fn bash_completion_includes_proxy_subcommand() {
         let script = bash_completion("madmail").unwrap();
         assert!(
@@ -280,6 +298,60 @@ mod tests {
         assert!(
             script.contains("pr"),
             "bash completion should list proxy alias pr"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_iroh_subcommand() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("iroh"),
+            "bash completion should list iroh subcommand"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_db_subcommand() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("db"),
+            "bash completion should list db subcommand"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_federation_transport() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("transport"),
+            "bash completion should list federation transport"
+        );
+        assert!(
+            script.contains("--domain"),
+            "bash completion should offer federation transport --domain"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_sharing_toggle() {
+        let script = bash_completion("madmail").unwrap();
+        let marker = script
+            .find("__sharing)")
+            .or_else(|| script.find("sharing)"))
+            .expect("bash completion should list sharing");
+        let arm = script[marker..].split(";;").next().unwrap_or("");
+        assert!(
+            arm.contains("status") && arm.contains("enable") && arm.contains("disable"),
+            "bash completion should offer sharing status, enable, and disable: {arm}"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_dkim_subcommand() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("dkim"),
+            "bash completion should list dkim subcommand"
         );
     }
 

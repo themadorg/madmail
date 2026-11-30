@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Rust stable (≥ 1.75)
+- Rust stable (≥ 1.94)
 - `sqlite3` CLI (optional, for inspecting DB)
 
 ## Build
@@ -19,6 +19,8 @@ make run-debug
 # or: cargo run -p chatmail -- --state-dir ./data --config ./data/chatmail.toml
 # (set `debug true` / `log stderr` in that file to enable tracing)
 ```
+
+`make run` copies `chatmail.toml.example` → `./data/chatmail.toml` when that file is missing. That config uses mail domain **`mail.localdomain`** (so DKIM can sign) and binds **unprivileged** loopback ports (SMTP **2525**, IMAP **1143**, submission **1025**, HTTP **8080**). With no config, madmail defaults to production SMTP **:25**, which fails without root (`Permission denied`). For real `:25`/`:143` as a non-root user: `make dev-bind-cap`.
 
 Background instance (restart after code changes):
 
@@ -107,17 +109,24 @@ make test-integration
 make test-imap
 ```
 
-IMAP/SMTP/Secure Join against local chatmail (requires `make run-bg` and two `dclogin:` URIs in `.env`):
+Integration / Secure Join against a local process:
 
 ```bash
-cp .env.example .env
-# edit DCLOGIN1 / DCLOGIN2
-make test-dclogin
+make run-bg
+cargo test -p chatmail-integration --test securejoin_e2e
+# or other tests under tests/ (see make test-e2e)
 ```
 
+Optional live-host probe (separate project, not part of this tree):
+
 ```bash
-cargo test -p chatmail-integration boot_test
+git clone https://github.com/themadorg/relay-ping.git
+cd relay-ping && make build
+# with madmail listening (e.g. make run-bg in the madmail repo):
+./bin/relay-ping -test connectivity -domain http://127.0.0.1:8080/ -log-file - -v
 ```
+
+See [themadorg/relay-ping](https://github.com/themadorg/relay-ping) for SecureJoin, throughput, and latency-matrix modes.
 
 ## Docs
 

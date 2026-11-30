@@ -31,7 +31,6 @@ use chatmail_imap::run_imap_listener;
 use chatmail_smtp::run_smtp_listener;
 use chatmail_state::{AppState, ReloadRequest, ReloadScope};
 use chatmail_tasks::MaintenanceHandle;
-use chatmail_tls::load_server_config;
 use chatmail_types::Result;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -43,6 +42,10 @@ use tracing::{error, info};
 
 use crate::logging::boot_error;
 use crate::servers::{build_http_extra, extend_dev_local_aliases};
+use crate::shared_listener::{
+    load_mail_tls_configs, run_shared_listener, MailTlsConfigs, SharedMail, SharedTlsConfigs,
+    SniPolicy, ALPN_IMAP, ALPN_SMTP,
+};
 
 use chatmail_imap::ImapSessionConfig;
 use chatmail_iroh::IrohRelayHandle;
@@ -90,6 +93,7 @@ struct SupervisorInner {
     primary_domain: String,
     local_domains: Vec<String>,
     http_extra: Mutex<Option<Router>>,
+    bridge_shutdown: CancellationToken,
     bootstrap_admin_token: String,
     listeners: Mutex<Option<ActiveListeners>>,
     reload_tx: mpsc::Sender<ReloadRequest>,
@@ -107,6 +111,7 @@ pub struct ServerSupervisor {
 
 impl Drop for ServerSupervisor {
     fn drop(&mut self) {
+        self.inner.bridge_shutdown.cancel();
         if let Ok(mut guard) = self.inner.maintenance.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.shutdown();
@@ -125,6 +130,9 @@ impl ServerSupervisor {
     ) -> Result<(Self, mpsc::Sender<ReloadRequest>)> {
         let (reload_tx, mut reload_rx) = mpsc::channel(1);
 
+        // `file_config.hostname` already carries a protected `smtp_hostname`
+        // (settings block / environment). A database `__SMTP_HOSTNAME__` row stays
+        // informational, as before, so it cannot change the mail identity.
         let hostname = file_config
             .hostname
             .clone()
@@ -139,6 +147,21 @@ impl ServerSupervisor {
             state: Arc::clone(&app),
             primary_domain: primary_domain.clone(),
             local_domains: local_domains.clone(),
+            dkim: match chatmail_delivery::dkim::DkimSigner::load_or_create(
+                state_dir,
+                chatmail_delivery::dkim::DKIM_SELECTOR,
+                &file_config.effective_primary_domains(&hostname).join(" "),
+            ) {
+                Ok(signer) => {
+                    info!(domains = %file_config.effective_primary_domains(&hostname).join(" "),
+                        selector = %signer.selector, "DKIM signer ready for federation outbound");
+                    Some(Arc::new(signer))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "DKIM signer unavailable");
+                    None
+                }
+            },
         };
         let queue = start_outbound_queue(delivery, state_dir, &file_config.queue).await?;
         if file_config.debug {
@@ -211,6 +234,7 @@ impl ServerSupervisor {
             primary_domain,
             local_domains,
             http_extra: Mutex::new(None),
+            bridge_shutdown: CancellationToken::new(),
             bootstrap_admin_token: admin_token.to_string(),
             listeners: Mutex::new(None),
             reload_tx: reload_tx.clone(),
@@ -298,7 +322,7 @@ impl SupervisorInner {
         })
     }
 
-    fn load_tls_config(&self, addrs: &ResolvedAddrs) -> Result<Option<Arc<ServerConfig>>> {
+    fn load_tls_config(&self, addrs: &ResolvedAddrs) -> Result<Option<MailTlsConfigs>> {
         let runtime = RuntimeListeners {
             imap_plain_addr: addrs.imap_plain.clone(),
             imap_tls_addr: addrs.imap_tls.clone(),
@@ -307,18 +331,70 @@ impl SupervisorInner {
             smtp_addr: Some(addrs.smtp.clone()),
             http_plain_addr: addrs.http_plain.clone(),
             http_tls_addr: addrs.http_tls.clone(),
+            alpn_imap_on_https: self.file_config.alpn_imap.is_some(),
+            alpn_smtp_on_https: self.file_config.alpn_smtp.is_some(),
         };
         if !listeners_need_tls_cert(&runtime) {
             return Ok(None);
         }
         let (cert, key) =
             crate::tls_boot::ensure_tls_pem_files(&self.file_config, &self.state_dir)?;
-        Ok(Some(load_server_config(&cert, &key)?))
+        Ok(Some(load_mail_tls_configs(&cert, &key)?))
+    }
+
+    /// ALPN-advertising TLS configs for the HTTPS port, when it also carries mail.
+    ///
+    /// Separate `ServerConfig`s on purpose: the token list depends on which
+    /// protocols are enabled *right now*, and an admin toggle can change that
+    /// without a restart, so the listener picks one per connection.
+    ///
+    /// The demux is spawned whenever the config file carries the directives, even
+    /// if both protocols are currently switched off — that is what lets an operator
+    /// switch them back on live. A server whose config has no `chatmail` block at
+    /// all keeps a plain HTTPS listener, and the admin API says a restart is needed.
+    fn load_shared_tls_config(
+        &self,
+        addrs: &ResolvedAddrs,
+    ) -> Result<Option<Arc<SharedTlsConfigs>>> {
+        let configured =
+            self.file_config.alpn_imap.is_some() || self.file_config.alpn_smtp.is_some();
+        if (!configured && !self.app.shared_port.any()) || addrs.http_tls.is_none() {
+            return Ok(None);
+        }
+        // Configs written by older installers carry `alpn_smtp submission`, which was
+        // a maddy module-instance name rather than an ALPN token. The directive only
+        // enables the protocol; the token clients actually offer is fixed.
+        for (directive, configured, wire_token) in [
+            (
+                "alpn_imap",
+                self.file_config.alpn_imap.as_deref(),
+                ALPN_IMAP,
+            ),
+            (
+                "alpn_smtp",
+                self.file_config.alpn_smtp.as_deref(),
+                ALPN_SMTP,
+            ),
+        ] {
+            if let Some(value) = configured.filter(|v| *v != wire_token) {
+                tracing::warn!(
+                    directive,
+                    value,
+                    wire_token,
+                    "shared-port ALPN: directive value is a legacy module name and is \
+                     ignored; clients negotiate the wire token"
+                );
+            }
+        }
+        let (cert, key) =
+            crate::tls_boot::ensure_tls_pem_files(&self.file_config, &self.state_dir)?;
+        Ok(Some(Arc::new(SharedTlsConfigs::load(&cert, &key)?)))
     }
 
     async fn start_listeners(&self) -> Result<()> {
         let addrs = self.resolve_addrs().await?;
         let tls_config = self.load_tls_config(&addrs)?;
+        let shared_tls = self.load_shared_tls_config(&addrs)?;
         let imap_cfg = self.imap_cfg.lock().await.clone();
 
         self.app.listener_ports.set_runtime(
@@ -382,7 +458,7 @@ impl SupervisorInner {
             addrs.smtp.clone(),
             smtp_cancel.clone(),
             None,
-            tls_config.clone(),
+            tls_config.as_ref().map(|t| t.no_alpn.clone()),
             Arc::clone(&self.app),
             self.pool.clone(),
             self.smtp_cfg.clone(),
@@ -394,7 +470,7 @@ impl SupervisorInner {
                 addr,
                 cancel.clone(),
                 None,
-                tls_config.clone(),
+                tls_config.as_ref().map(|t| t.no_alpn.clone()),
                 Arc::clone(&self.app),
                 self.pool.clone(),
                 self.submission_cfg.clone(),
@@ -405,8 +481,10 @@ impl SupervisorInner {
         let submission_tls_slot = addrs.submission_tls.map(|addr| {
             let cancel = CancellationToken::new();
             let tls = tls_config
-                .clone()
-                .expect("tls config when submission tls listen set");
+                .as_ref()
+                .expect("tls config when submission tls listen set")
+                .submission_tls
+                .clone();
             let join = spawn_smtp(
                 addr,
                 cancel.clone(),
@@ -425,7 +503,7 @@ impl SupervisorInner {
                 addr,
                 cancel.clone(),
                 None,
-                tls_config.clone(),
+                tls_config.as_ref().map(|t| t.no_alpn.clone()),
                 Arc::clone(&self.app),
                 self.pool.clone(),
                 imap_cfg.clone(),
@@ -436,8 +514,10 @@ impl SupervisorInner {
         let imap_tls_slot = addrs.imap_tls.map(|addr| {
             let cancel = CancellationToken::new();
             let tls = tls_config
-                .clone()
-                .expect("tls config when imap tls listen set");
+                .as_ref()
+                .expect("tls config when imap tls listen set")
+                .imap_tls
+                .clone();
             let join = spawn_imap(
                 addr,
                 cancel.clone(),
@@ -454,7 +534,9 @@ impl SupervisorInner {
         let (http_plain_slot, http_tls_slot) = self.spawn_http_listener_slots(
             addrs.http_plain.clone(),
             addrs.http_tls.clone(),
-            tls_config.as_ref(),
+            tls_config.as_ref().map(|t| &t.no_alpn),
+            shared_tls.as_ref(),
+            imap_cfg.clone(),
             http_extra,
         );
 
@@ -483,8 +565,19 @@ impl SupervisorInner {
         let cancel = CancellationToken::new();
         let addr_owned = addr.to_string();
         let cancel_metrics = cancel.clone();
+        let username = self
+            .file_config
+            .openmetrics_username
+            .clone()
+            .unwrap_or_else(|| "metrics".into());
+        let password = self.file_config.openmetrics_password.clone();
         let metrics_task = async move {
-            let _ = chatmail_metrics::run_openmetrics_listener(&addr_owned, cancel_metrics).await;
+            let _ = chatmail_metrics::run_openmetrics_listener_with_auth(
+                &addr_owned,
+                password.as_deref().map(|p| (username.as_str(), p)),
+                cancel_metrics,
+            )
+            .await;
         };
         let cancel_queue = cancel.clone();
         let queue_task = async move {
@@ -563,11 +656,14 @@ impl SupervisorInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_http_listener_slots(
         &self,
         http_plain: Option<String>,
         http_tls: Option<String>,
         tls_config: Option<&Arc<ServerConfig>>,
+        shared_tls: Option<&Arc<SharedTlsConfigs>>,
+        imap_cfg: ImapSessionConfig,
         http_extra: Option<Router>,
     ) -> (Option<ListenerSlot>, Option<ListenerSlot>) {
         let http_plain_slot = http_plain.map(|addr| {
@@ -587,19 +683,49 @@ impl SupervisorInner {
 
         let http_tls_slot = http_tls.map(|addr| {
             let cancel = CancellationToken::new();
-            let tls = tls_config
-                .cloned()
-                .expect("tls config when http tls listen set");
-            let join = spawn_http(
-                addr,
-                cancel.clone(),
-                Some(tls),
-                self.pool.clone(),
-                Arc::clone(&self.app),
-                self.primary_domain.clone(),
-                self.local_domains.clone(),
-                http_extra.clone(),
-            );
+            // With ALPN configured this port carries IMAP and submission too, so the
+            // demux takes the slot rather than running as a fourth listener on 443 —
+            // preflight would otherwise bind the same address twice and fail boot.
+            self.app.shared_port.set_demux_active(shared_tls.is_some());
+            let join = match shared_tls.cloned() {
+                Some(tls) => spawn_shared(
+                    addr,
+                    cancel.clone(),
+                    tls,
+                    chatmail_fed::build_router(
+                        self.pool.clone(),
+                        Arc::clone(&self.app),
+                        self.primary_domain.clone(),
+                        self.local_domains.clone(),
+                        http_extra.clone(),
+                    ),
+                    SharedMail {
+                        ctx: Arc::clone(&self.app),
+                        pool: self.pool.clone(),
+                        imap: imap_cfg.clone(),
+                        submission: self.submission_cfg.clone(),
+                        flags: Arc::clone(&self.app.shared_port),
+                        sni: SniPolicy {
+                            imap: self.file_config.sni_imap.clone(),
+                            smtp: self.file_config.sni_smtp.clone(),
+                        },
+                    },
+                ),
+                None => spawn_http(
+                    addr,
+                    cancel.clone(),
+                    Some(
+                        tls_config
+                            .cloned()
+                            .expect("tls config when http tls listen set"),
+                    ),
+                    self.pool.clone(),
+                    Arc::clone(&self.app),
+                    self.primary_domain.clone(),
+                    self.local_domains.clone(),
+                    http_extra.clone(),
+                ),
+            };
             ListenerSlot { cancel, join }
         });
 
@@ -609,6 +735,8 @@ impl SupervisorInner {
     async fn restart_http_listeners(&self) -> Result<()> {
         let addrs = self.resolve_addrs().await?;
         let tls_config = self.load_tls_config(&addrs)?;
+        let shared_tls = self.load_shared_tls_config(&addrs)?;
+        let imap_cfg = self.imap_cfg.lock().await.clone();
         let http_extra = self.http_extra.lock().await.clone();
 
         let mut guard = self.listeners.lock().await;
@@ -629,7 +757,9 @@ impl SupervisorInner {
         let (http_plain_slot, http_tls_slot) = self.spawn_http_listener_slots(
             addrs.http_plain.clone(),
             addrs.http_tls.clone(),
-            tls_config.as_ref(),
+            tls_config.as_ref().map(|t| &t.no_alpn),
+            shared_tls.as_ref(),
+            imap_cfg,
             http_extra,
         );
         active.http_plain = http_plain_slot;
@@ -648,7 +778,15 @@ impl SupervisorInner {
             Some(self.reload_tx.clone()),
         )
         .await?;
-        *self.http_extra.lock().await = http_extra;
+        let sessions = chatmail_www::bridge::BridgeSessions {
+            imap: self.imap_cfg.lock().await.clone(),
+            submission: self.submission_cfg.clone(),
+        };
+        *self.http_extra.lock().await = http_extra.map(|r| {
+            r.layer(axum::Extension(sessions)).layer(axum::Extension(
+                chatmail_www::bridge::BridgeShutdown(self.bridge_shutdown.clone()),
+            ))
+        });
         Ok(())
     }
 
@@ -772,6 +910,18 @@ fn spawn_imap(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _ = run_imap_listener(&addr, cancel, tls, starttls, app, pool, cfg).await;
+    })
+}
+
+fn spawn_shared(
+    addr: String,
+    cancel: CancellationToken,
+    tls: Arc<SharedTlsConfigs>,
+    router: Router,
+    mail: SharedMail,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = run_shared_listener(&addr, cancel, tls, router, mail).await;
     })
 }
 

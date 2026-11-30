@@ -28,7 +28,8 @@ use crate::install_cli::{CertificateCommand, InstallArgs};
     about = "Chatmail mail server (Madmail-compatible CLI)",
     long_about = "Composable Chatmail server. Use `run` to start SMTP/IMAP/HTTP.\n\
                   Operator tools mirror `madmail` / `maddy` (accounts, federation, admin-token, …).\n\
-                  See context/madmail/docs/chatmail/commands.md for full reference."
+                  Operator webhooks: Admin dashboard > Services, or /admin/services/webhooks via admin RPC.\n\
+                  See docs/guide/cli/ and docs/guide/operator-webhooks.md for operator reference."
 )]
 #[command(subcommand_required = false)]
 pub struct Cli {
@@ -44,8 +45,11 @@ pub enum Command {
     /// Start the mail server (default).
     Run,
     /// Replace this executable from a signed local file or URL.
+    ///
+    /// Pass `latest` to download the current GitHub Releases asset for this host
+    /// (full signature, size, and preflight checks — same as an explicit URL).
     Upgrade {
-        /// Path to signed binary, or `http://` / `https://` URL to a raw binary or `.tar.gz` / `.tgz` archive.
+        /// Path to signed binary, `http(s)://` URL, or the keyword `latest` (GitHub Releases).
         #[arg(value_name = "PATH_OR_URL")]
         path_or_url: String,
         /// Allow HTTPS downloads with self-signed or otherwise untrusted TLS certificates.
@@ -57,8 +61,11 @@ pub enum Command {
         accept_unsafe_https: bool,
     },
     /// Replace this executable from a signed local file or URL (alias for `upgrade`).
+    ///
+    /// `madmail update latest` fetches the latest GitHub release for this OS/arch with
+    /// mandatory Ed25519 verification (TLS relax does not skip signatures).
     Update {
-        /// Path to signed binary, or `http://` / `https://` URL to a raw binary or `.tar.gz` / `.tgz` archive.
+        /// Path to signed binary, `http(s)://` URL, or the keyword `latest` (GitHub Releases).
         #[arg(value_name = "PATH_OR_URL")]
         path_or_url: String,
         /// Allow HTTPS downloads with self-signed or otherwise untrusted TLS certificates.
@@ -69,6 +76,9 @@ pub enum Command {
         #[arg(long = "accept-unsafe-https")]
         accept_unsafe_https: bool,
     },
+    /// Manage versioned installs under the platform install root (`/opt/madmail` or `%ProgramFiles%\\Madmail`).
+    #[command(subcommand)]
+    Versions(VersionsCommand),
     /// Display the admin API credentials.
     #[command(name = "admin-token")]
     AdminToken {
@@ -79,7 +89,11 @@ pub enum Command {
         #[arg(long)]
         no_qr: bool,
     },
-    /// Serve the embedded admin-web SPA.
+    /// Configure the embedded admin web dashboard.
+    ///
+    /// Account/quota webhooks are configured in Services > Operator webhooks,
+    /// or through authenticated admin RPC at /admin/services/webhooks.
+    /// Use admin-token for API credentials; see docs/guide/operator-webhooks.md.
     #[command(name = "admin-web")]
     AdminWeb {
         #[command(subcommand)]
@@ -122,6 +136,12 @@ pub enum Command {
     /// Federation policy and rules management.
     #[command(subcommand)]
     Federation(FederationCommand),
+    /// Print, check, or summarize outbound DKIM (selector, `d=`, TXT, DNS).
+    #[command(subcommand_required = false)]
+    Dkim {
+        #[command(subcommand)]
+        cmd: Option<DkimCommand>,
+    },
     /// Generate password hashes for pass_table.
     Hash,
     /// Export default HTML files to a directory.
@@ -168,9 +188,50 @@ pub enum Command {
     /// Open / close public account registration (`__REGISTRATION_OPEN__`).
     #[command(subcommand)]
     Registration(RegistrationCommand),
+    /// Allow or deny non-local RCPT on unauthenticated inbound SMTP (open-relay-class).
+    ///
+    /// Default is denied (`allow_inbound_remote_rcpt` / `__ALLOW_INBOUND_REMOTE_RCPT__`).
+    /// Authenticated submission is unaffected.
+    #[command(name = "openrelay", subcommand)]
+    Openrelay(OpenrelayCommand),
+    /// Serve IMAP / submission on the HTTPS port, or stop doing so.
+    ///
+    /// Overrides the `alpn_imap` / `alpn_smtp` directives
+    /// (`__SHARED_PORT_IMAP__` / `__SHARED_PORT_SMTP__`).
+    ///
+    /// Aliased as `alpn`, the name of the directives operators configure, even
+    /// though the switch also governs the SNI and first-bytes routes.
+    #[command(name = "shared-port", alias = "alpn", subcommand)]
+    SharedPort(SharedPortCommand),
     /// Migrate submission PGP policy in config.
     #[command(name = "migrate-pgp-config")]
     MigratePgpConfig,
+    /// Live server metrics (connections and message throughput).
+    ///
+    /// Metrics are disabled by default in new installations. Use `madmail monitor
+    /// enable` and restart the server, or add an `openmetrics` listener to the config.
+    /// With no subcommand, polls `/metrics` for live stats. `status` reports saved
+    /// configuration; `enable` and `disable` update the file selected by --config.
+    Monitor {
+        /// Inspect or change the metrics endpoint configuration.
+        #[command(subcommand)]
+        cmd: Option<MonitorCommand>,
+        /// Seconds between samples.
+        #[arg(long, short = 'n', default_value_t = 2)]
+        interval: u64,
+        /// Stop after this many samples (default: run until interrupted).
+        #[arg(long, short = 'c')]
+        count: Option<u64>,
+        /// Override the scrape address (default: `openmetrics` from the config).
+        #[arg(long, value_name = "HOST:PORT")]
+        addr: Option<String>,
+        /// HTTP Basic username (default: config, or metrics).
+        #[arg(long)]
+        username: Option<String>,
+        /// HTTP Basic password (default: config). Can be supplied via environment.
+        #[arg(long, env = "MADMAIL_MONITOR_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
+    },
     /// Show server status (connections, users, uptime).
     Status {
         /// Per-port breakdown.
@@ -186,8 +247,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: Option<MessageSizeCommand>,
     },
-    /// Delivery queue management.
-    Queue,
+    /// Outbound delivery queue (`remote_queue` on disk).
+    #[command(subcommand_required = false)]
+    Queue {
+        #[command(subcommand)]
+        cmd: Option<QueueCommand>,
+    },
     /// Scheduled maintenance jobs (retention, unused accounts, purge).
     #[command(subcommand)]
     Tasks(TasksCommand),
@@ -210,6 +275,9 @@ pub enum Command {
     /// DeltaChat contact sharing management.
     #[command(subcommand)]
     Sharing(SharingCommand),
+    /// Application database tools (SQLite → Postgres copy).
+    #[command(subcommand)]
+    Db(DbCommand),
     /// Manage SMTP submission access scope.
     #[command(name = "submission-access")]
     SubmissionAccess,
@@ -233,6 +301,9 @@ pub enum Command {
     /// Enable, disable, or inspect WebSMTP HTTP send API.
     #[command(subcommand)]
     Websmtp(ServiceToggleCommand),
+    /// Raw IMAP/SMTP over secure WebSocket (disabled by default).
+    #[command(subcommand)]
+    WebsocketBridge(ServiceToggleCommand),
     /// Browser CORS origins for WebIMAP, WebSMTP, and `/new` (`__WEBMAIL_CORS_ORIGINS__`).
     #[command(
         name = "webmail-cors",
@@ -252,6 +323,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: Option<ProxyCommand>,
     },
+    /// Manage Iroh relay + IMAP discovery (status, install, enable, disable).
+    #[command(subcommand_required = false)]
+    Iroh {
+        #[command(subcommand)]
+        cmd: Option<IrohCommand>,
+    },
     /// Print shell tab-completion scripts (`bash`, `zsh`, `fish`).
     #[command(subcommand)]
     Completion(CompletionShell),
@@ -263,6 +340,46 @@ pub enum Command {
     GenerateFishCompletion,
 }
 
+/// `madmail versions` — list / switch / prune versioned binaries.
+#[derive(Debug, Subcommand, Clone)]
+pub enum VersionsCommand {
+    /// List installed versions (add `--remote` for GitHub Releases metadata).
+    List {
+        /// Also show remote GitHub releases and compare to local installs (no binary download).
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Print the active version id and path.
+    Current,
+    /// Activate an installed version (Ed25519 signature + host preflight required).
+    Use {
+        /// Version directory id (e.g. `2.20.0`).
+        version: String,
+    },
+    /// Delete oldest non-active versions beyond `--keep` (default 5).
+    Prune {
+        /// Number of non-active versions to retain.
+        #[arg(long)]
+        keep: Option<usize>,
+        /// Confirm deletion.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Remove one non-active version directory.
+    Remove {
+        /// Version directory id.
+        version: String,
+        /// Confirm deletion.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Print filesystem path for a version (default: active).
+    Path {
+        /// Optional version id.
+        version: Option<String>,
+    },
+}
+
 /// `madmail completion` — shell tab completion (clap_complete).
 #[derive(Debug, Subcommand, Clone)]
 pub enum CompletionShell {
@@ -272,6 +389,54 @@ pub enum CompletionShell {
     Zsh,
     /// Fish completion script for `/usr/share/fish/vendor_completions.d/<binary>.fish`.
     Fish,
+}
+
+/// `madmail db` — application database tools.
+#[derive(Debug, Subcommand, Clone)]
+pub enum DbCommand {
+    /// Copy SQLite application tables into an empty (or `--force`) Postgres database.
+    #[command(name = "sqlite-to-postgres")]
+    SqliteToPostgres {
+        /// Postgres DSN (`postgres://…` or libpq `host=… dbname=…`).
+        #[arg(long)]
+        dsn: String,
+        /// SQLite file (default: application DB from config / state-dir).
+        #[arg(long)]
+        sqlite: Option<PathBuf>,
+        /// Count SQLite rows only; do not connect to Postgres.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace existing Postgres application rows.
+        #[arg(long)]
+        force: bool,
+        /// Skip confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+/// `madmail dkim` — outbound federation DKIM (selector `default`).
+#[derive(Debug, Subcommand, Clone)]
+pub enum DkimCommand {
+    /// Print selector, `d=`, key paths, and the TXT to publish (default).
+    Show,
+    /// Look up `default._domainkey` in DNS and compare it to the local TXT.
+    Check,
+    /// Summarize local key presence and whether DNS matches (no key is created).
+    Status,
+}
+
+/// `madmail iroh` — Iroh relay + IMAP METADATA discovery (`__IROH_*__`).
+#[derive(Debug, Subcommand, Clone)]
+pub enum IrohCommand {
+    /// Show Iroh configuration, admin toggle, and listen status (default).
+    Status,
+    /// Enable Iroh in config (install-time `--enable-iroh` without reinstall) and turn admin toggle on.
+    Install,
+    /// Enable runtime Iroh (`__IROH_ENABLED__`; requires config `iroh_relay_url` / `iroh_enable`).
+    Enable,
+    /// Disable runtime Iroh (`__IROH_ENABLED__` = false).
+    Disable,
 }
 
 /// `madmail proxy` — Shadowsocks (`__SS_*__`).
@@ -355,6 +520,42 @@ pub enum WebmailCorsCommand {
     Disable,
 }
 
+/// Configure the opt-in metrics endpoint.
+#[derive(Debug, Clone, Subcommand)]
+pub enum MonitorCommand {
+    /// Show the saved metrics endpoint configuration.
+    ///
+    /// Reports enabled/disabled and the listen address from --config. Does not
+    /// check whether the running server has applied the saved configuration.
+    Status,
+    /// Enable the metrics endpoint (restart required).
+    ///
+    /// Adds a loopback listener at 127.0.0.1:9749 to --config when absent.
+    /// Preserves an existing listener. Restart the server to apply the change.
+    Enable {
+        /// Listen IP (default: existing config, or 127.0.0.1).
+        #[arg(long)]
+        ip: Option<std::net::IpAddr>,
+        /// Listen port (default: existing config, or 9749).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        /// HTTP Basic username (default: existing config, or metrics).
+        #[arg(long)]
+        username: Option<String>,
+        /// Protect /metrics with this HTTP Basic password.
+        #[arg(long, conflicts_with = "clear_password")]
+        password: Option<String>,
+        /// Remove HTTP password protection.
+        #[arg(long)]
+        clear_password: bool,
+    },
+    /// Disable the metrics endpoint (restart required).
+    ///
+    /// Updates --config to disable the listener. Restart the server to stop
+    /// serving metrics; `madmail reload` does not reread this static setting.
+    Disable,
+}
+
 /// `chatmail webimap` / `websmtp` — `__WEBIMAP_ENABLED__` / `__WEBSMTP_ENABLED__`.
 #[derive(Debug, Subcommand, Clone)]
 pub enum ServiceToggleCommand {
@@ -394,6 +595,36 @@ pub enum LanguageCommand {
     Reset,
 }
 
+/// `madmail queue` — outbound federation/SMTP retry queue on disk.
+#[derive(Debug, Subcommand, Clone)]
+pub enum QueueCommand {
+    /// Show queue path, depth, and config summary (default when no subcommand).
+    Status,
+    /// List pending queue entries (meta only).
+    List,
+    /// Show one entry by id (meta; optional body size).
+    Show {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Remove one queue entry by id.
+    #[command(alias = "delete")]
+    Remove {
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
+    /// Remove all outbound queue entries.
+    #[command(alias = "clear")]
+    Purge {
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
+}
+
 /// `chatmail tasks` — maintenance jobs (Madmail `imapsql` cleanup + queue purge).
 #[derive(Debug, Subcommand, Clone)]
 pub enum TasksCommand {
@@ -407,7 +638,7 @@ pub enum TasksCommand {
         #[arg(long)]
         retention: Option<String>,
     },
-    /// Run all jobs enabled by `storage.imapsql` retention settings in config.
+    /// Run all jobs enabled by the resolved maintenance settings.
     RunAll,
 }
 
@@ -535,6 +766,38 @@ pub enum FederationCommand {
     /// Remove all silent-dismiss domains.
     #[command(name = "dismiss-flush")]
     DismissFlush,
+    /// Allow or block outbound HTTPS, plain HTTP, and SMTP.
+    ///
+    /// With no subcommand, shows the current mode. Unset transports stay allowed.
+    /// `set --domain` overrides one destination; a missing override inherits.
+    #[command(name = "transport", subcommand_required = false)]
+    Transport {
+        #[command(subcommand)]
+        cmd: Option<FederationTransportCommand>,
+    },
+}
+
+/// `madmail federation transport` — outbound HTTPS / HTTP / SMTP.
+#[derive(Debug, Subcommand, Clone)]
+pub enum FederationTransportCommand {
+    /// Show whether each outbound transport is allowed.
+    Status {
+        /// Destination domain. Omit to show the global modes.
+        #[arg(value_name = "DOMAIN")]
+        domain: Option<String>,
+    },
+    /// Allow or block one outbound transport.
+    Set {
+        /// `https`, `http`, or `smtp`.
+        #[arg(value_name = "https|http|smtp")]
+        transport: String,
+        /// `allow` or `block`. With `--domain`, `inherit` clears that override.
+        #[arg(value_name = "allow|block|inherit")]
+        mode: String,
+        /// Destination domain. Without this flag the mode is global.
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+    },
 }
 
 /// `chatmail registration-tokens` — invite tokens for `/new`.
@@ -600,6 +863,16 @@ pub enum SharingCommand {
         #[arg(value_name = "NEW_NAME")]
         name: Option<String>,
     },
+    /// Show whether public contact sharing is enabled.
+    ///
+    /// A saved setting overrides `enable_contact_sharing` and applies on the
+    /// next HTTP request. With no saved setting, the running server keeps the
+    /// file value from startup. Editing the file needs a restart.
+    Status,
+    /// Enable public contact sharing. Saved links stay in `sharing.db`.
+    Enable,
+    /// Disable public contact sharing without deleting saved links.
+    Disable,
 }
 
 /// `chatmail uninstall` flags (Madmail `ctl/uninstall.go`).
@@ -696,6 +969,37 @@ pub enum RegistrationCommand {
     Close,
     /// Show open/closed.
     Status,
+}
+
+/// `madmail openrelay` — `__ALLOW_INBOUND_REMOTE_RCPT__` / `allow_inbound_remote_rcpt`.
+#[derive(Debug, Subcommand, Clone)]
+pub enum OpenrelayCommand {
+    /// Show whether inbound remote RCPT (open relay) is allowed.
+    Status,
+    /// Allow non-local RCPT on unauthenticated inbound SMTP (lab/special only).
+    Enable,
+    /// Deny non-local RCPT on unauthenticated inbound SMTP (default-safe).
+    Disable,
+}
+
+/// `madmail shared-port` — mail on the HTTPS port
+/// (`__SHARED_PORT_IMAP__` / `__SHARED_PORT_SMTP__` over `alpn_imap` / `alpn_smtp`).
+#[derive(Debug, Subcommand, Clone)]
+pub enum SharedPortCommand {
+    /// Show which protocols the HTTPS port serves, and where that came from.
+    Status,
+    /// Serve a protocol on the HTTPS port.
+    Enable {
+        /// `imap`, `smtp`, or `both` (default).
+        #[arg(value_name = "PROTOCOL", default_value = "both")]
+        protocol: String,
+    },
+    /// Stop serving a protocol on the HTTPS port.
+    Disable {
+        /// `imap`, `smtp`, or `both` (default).
+        #[arg(value_name = "PROTOCOL", default_value = "both")]
+        protocol: String,
+    },
 }
 
 /// `chatmail accounts` / `madmail accounts` (direct DB).
@@ -918,6 +1222,28 @@ mod tests {
     }
 
     #[test]
+    fn db_sqlite_to_postgres_parses() {
+        let cli = Cli::try_parse_from([
+            "madmail",
+            "db",
+            "sqlite-to-postgres",
+            "--dsn",
+            "postgres://madmail@127.0.0.1/madmail",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Db(DbCommand::SqliteToPostgres {
+                dry_run: true,
+                force: false,
+                yes: false,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn html_migrate_accepts_yes_flag() {
         let cli = Cli::try_parse_from(["madmail", "html-migrate"]).unwrap();
         assert!(matches!(
@@ -1112,5 +1438,177 @@ mod tests {
             "state_dir should be unset for default install, got {:?}",
             args.state_dir
         );
+    }
+
+    #[test]
+    fn parse_shared_port_status_enable_disable() {
+        let cli = Cli::try_parse_from(["madmail", "shared-port", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::SharedPort(SharedPortCommand::Status))
+        ));
+
+        // No protocol given means both, so `enable` alone is not a silent no-op.
+        let cli = Cli::try_parse_from(["madmail", "shared-port", "enable"]).unwrap();
+        match cli.command {
+            Some(Command::SharedPort(SharedPortCommand::Enable { protocol })) => {
+                assert_eq!(protocol, "both");
+            }
+            other => panic!("expected shared-port enable, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["madmail", "shared-port", "disable", "imap"]).unwrap();
+        match cli.command {
+            Some(Command::SharedPort(SharedPortCommand::Disable { protocol })) => {
+                assert_eq!(protocol, "imap");
+            }
+            other => panic!("expected shared-port disable imap, got {other:?}"),
+        }
+
+        // `alpn` is the name operators know from the config directives.
+        for argv in [
+            ["madmail", "alpn", "status"],
+            ["madmail", "alpn", "enable"],
+            ["madmail", "alpn", "disable"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert!(
+                matches!(cli.command, Some(Command::SharedPort(_))),
+                "{argv:?} should reach shared-port"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_openrelay_status_enable_disable() {
+        let cli = Cli::try_parse_from(["madmail", "openrelay", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Openrelay(OpenrelayCommand::Status))
+        ));
+        let cli = Cli::try_parse_from(["madmail", "openrelay", "enable"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Openrelay(OpenrelayCommand::Enable))
+        ));
+        let cli = Cli::try_parse_from(["madmail", "openrelay", "disable"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Openrelay(OpenrelayCommand::Disable))
+        ));
+    }
+
+    #[test]
+    fn parses_update_latest_and_versions_list() {
+        let cli = Cli::try_parse_from(["madmail", "update", "latest"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                path_or_url,
+                accept_unsafe_https: false
+            }) if path_or_url == "latest"
+        ));
+        let cli = Cli::try_parse_from(["madmail", "versions", "list", "--remote"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::List { remote: true }))
+        ));
+        let cli = Cli::try_parse_from(["madmail", "versions", "use", "2.20.0"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Use { version })) if version == "2.20.0"
+        ));
+    }
+
+    #[test]
+    fn parses_upgrade_latest_and_versions_subcommands() {
+        let cli = Cli::try_parse_from(["madmail", "upgrade", "latest"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Upgrade {
+                path_or_url,
+                ..
+            }) if path_or_url == "latest"
+        ));
+
+        let cli = Cli::try_parse_from(["madmail", "versions", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::List { remote: false }))
+        ));
+
+        let cli = Cli::try_parse_from(["madmail", "versions", "current"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Current))
+        ));
+
+        let cli = Cli::try_parse_from(["madmail", "versions", "path"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Path { version: None }))
+        ));
+
+        let cli = Cli::try_parse_from(["madmail", "versions", "path", "2.1.0"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Path { version: Some(v) })) if v == "2.1.0"
+        ));
+
+        let cli =
+            Cli::try_parse_from(["madmail", "versions", "prune", "--keep", "3", "-y"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Prune {
+                keep: Some(3),
+                yes: true
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["madmail", "versions", "remove", "1.0.0", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Versions(VersionsCommand::Remove {
+                version,
+                yes: true
+            })) if version == "1.0.0"
+        ));
+    }
+
+    #[test]
+    fn versions_use_requires_version_arg() {
+        let err = Cli::try_parse_from(["madmail", "versions", "use"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("required") || msg.contains("VERSION") || msg.contains("version"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn dkim_defaults_to_show() {
+        let cli = Cli::try_parse_from(["madmail", "dkim"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Dkim { cmd: None })));
+        let cli = Cli::try_parse_from(["madmail", "dkim", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Dkim {
+                cmd: Some(DkimCommand::Show)
+            })
+        ));
+        let cli = Cli::try_parse_from(["madmail", "dkim", "check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Dkim {
+                cmd: Some(DkimCommand::Check)
+            })
+        ));
+        let cli = Cli::try_parse_from(["madmail", "dkim", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Dkim {
+                cmd: Some(DkimCommand::Status)
+            })
+        ));
     }
 }

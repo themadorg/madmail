@@ -17,6 +17,28 @@ crates/chatmail-admin-web/embed/
 # Tests and local tooling (keep Cargo.toml — workspace member required for cargo build)
 tests/**
 !tests/Cargo.toml
+!tests/Dockerfile
+!tests/*.rs
+!tests/support/
+!tests/support/**
+!tests/deltachat.Dockerfile
+!tests/pyproject.toml
+!tests/uv.lock
+!tests/deltachat-test/
+!tests/deltachat-test/**
+!tests/bin/
+!tests/bin/ssh
+!tests/docker-control/
+!tests/docker-control/**
+!tests/cmlxc/
+!tests/cmlxc/src/
+!tests/cmlxc/src/relay_minitest/
+!tests/cmlxc/src/relay_minitest/**
+**/__pycache__/
+**/.venv/
+landing/node_modules/
+landing/.svelte-kit/
+landing/build/
 context/
 scripts/
 tmp/
@@ -27,3 +49,6 @@ tmp/
 .vscode/
 .DS_Store
 *.swp
+
+# Deployment manifests (not needed to build the image)
+deploy/

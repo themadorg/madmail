@@ -15,12 +15,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+pub mod dkim;
+mod dsn;
 mod federation_http;
 mod federation_smtp;
 pub mod queue;
 pub mod router;
 pub mod transport;
 
-pub use queue::{OutboundQueue, QueueConfig, QueueStore};
+pub use queue::{OutboundQueue, QueueConfig, QueueMeta, QueueStore};
 pub use router::{outbound_queue, start_outbound_queue, DeliveryContext, OutboundJob};
 pub use transport::DeliveryOutcome;

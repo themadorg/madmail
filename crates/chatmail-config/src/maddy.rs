@@ -32,7 +32,15 @@ pub fn parse_maddy_conf_str(content: &str) -> AppConfig {
 /// Parse `maddy.conf` and return an error if the file is syntactically invalid.
 pub fn parse_maddy_config(content: &str) -> Result<AppConfig, madmail_parse::ParseError> {
     let ast = madmail_parse::read(content)?;
-    Ok(apply_config(&ast.nodes, &ast.macros))
+    let mut cfg = apply_config(&ast.nodes, &ast.macros);
+    collect_settings(&ast.nodes, "", &mut cfg.settings_policy)?;
+    cfg.validate_deployment()
+        .map_err(|e| madmail_parse::ParseError {
+            message: e.to_string(),
+            line: 1,
+        })?;
+    cfg.apply_policy_fields();
+    Ok(cfg)
 }
 
 fn apply_config(nodes: &[Node], macros: &HashMap<String, Vec<String>>) -> AppConfig {
@@ -42,6 +50,7 @@ fn apply_config(nodes: &[Node], macros: &HashMap<String, Vec<String>>) -> AppCon
     if cfg.tls_mode.is_none() {
         cfg.tls_mode = detect_tls_mode(nodes);
     }
+    cfg.normalize_primary_domains();
     if cfg.jit_domain.is_none() {
         cfg.jit_domain = cfg.primary_domain.clone();
     }
@@ -61,7 +70,7 @@ fn apply_macros(macros: &HashMap<String, Vec<String>>, cfg: &mut AppConfig) {
     if let Some(v) = macro_first(macros, "hostname") {
         cfg.hostname = Some(v);
     }
-    if let Some(v) = macro_first(macros, "primary_domain") {
+    if let Some(v) = macro_join(macros, "primary_domain") {
         cfg.primary_domain = Some(v);
     }
     if let Some(v) = macro_join(macros, "local_domains") {
@@ -159,6 +168,15 @@ fn apply_endpoint_block(node: &Node, cfg: &mut AppConfig) {
             }
         }
         "openmetrics" => {
+            if let Some(children) = &node.children {
+                for child in children {
+                    match child.name.as_str() {
+                        "username" => cfg.openmetrics_username = child.args.first().cloned(),
+                        "password" => cfg.openmetrics_password = child.args.first().cloned(),
+                        _ => {}
+                    }
+                }
+            }
             for addr in endpoint_addrs(&node.args) {
                 if cfg.openmetrics_listen.is_none() {
                     cfg.openmetrics_listen = Some(addr);
@@ -195,6 +213,9 @@ fn apply_directive(name: &str, args: &[String], block_path: &[&str], cfg: &mut A
             "runtime_dir" if has_value => cfg.runtime_dir = Some(value.clone().into()),
             "debug" => cfg.debug = parse_bool(arg0),
             "log" if has_value => cfg.log_target = Some(value.clone()),
+            "allow_inbound_remote_rcpt" => {
+                cfg.allow_inbound_remote_rcpt = parse_bool(arg0);
+            }
             "max_federation_size" if has_value => {
                 cfg.max_federation_size = Some(value.clone());
             }
@@ -338,12 +359,14 @@ fn apply_directive(name: &str, args: &[String], block_path: &[&str], cfg: &mut A
     if in_block(block_path, "chatmail") {
         match name {
             "mail_domain" if has_value => {
-                cfg.mail_domain = Some(value.clone());
+                cfg.mail_domain = Some(arg0.split(',').next().unwrap_or(arg0).to_string());
                 if cfg.primary_domain.is_none() {
                     cfg.primary_domain = Some(value.clone());
                 }
             }
-            "mx_domain" if has_value => cfg.mx_domain = Some(value.clone()),
+            "mx_domain" if has_value => {
+                cfg.mx_domain = Some(arg0.split(',').next().unwrap_or(arg0).to_string())
+            }
             "public_ip" if has_value => cfg.public_ip = Some(value.clone()),
             "admin_path" if has_value => cfg.admin_path = Some(value.clone()),
             "admin_web_path" if has_value => cfg.admin_web_path = Some(value.clone()),
@@ -352,6 +375,7 @@ fn apply_directive(name: &str, args: &[String], block_path: &[&str], cfg: &mut A
             "www_dir" if has_value => {
                 cfg.www_dir = Some(PathBuf::from(strip_quotes(&value)));
             }
+            "websocket_bridge_enabled" => cfg.websocket_bridge_enabled = parse_bool(arg0),
             "enable_contact_sharing" => cfg.enable_contact_sharing = parse_bool(arg0),
             "sharing_dsn" if has_value => {
                 cfg.sharing_dsn = Some(strip_quotes(&value));
@@ -381,6 +405,10 @@ fn apply_directive(name: &str, args: &[String], block_path: &[&str], cfg: &mut A
                     cfg.password_min_length = Some(n);
                 }
             }
+            "alpn_imap" if has_value => cfg.alpn_imap = Some(strip_quotes(&value)),
+            "sni_imap" if has_value => cfg.sni_imap = Some(strip_quotes(&value)),
+            "sni_smtp" if has_value => cfg.sni_smtp = Some(strip_quotes(&value)),
+            "alpn_smtp" if has_value => cfg.alpn_smtp = Some(strip_quotes(&value)),
             "ss_addr" if has_value => cfg.ss_addr = Some(strip_quotes(&value)),
             "ss_password" if has_value => cfg.ss_password = Some(strip_quotes(&value)),
             "ss_cipher" if has_value => cfg.ss_cipher = Some(strip_quotes(&value)),
@@ -493,6 +521,34 @@ pub fn resolve_state_path(state_dir: &std::path::Path, path: &str) -> PathBuf {
     } else {
         state_dir.join(p)
     }
+}
+
+/// Collect the explicit `settings { name value }` block without collapsing absent
+/// booleans into false.
+///
+/// Only this block protects settings. Legacy module directives (listener lines,
+/// `alpn_*`, `turn_*`, `ss_*`, `retention`, `appendlimit`, ...) are parsed by
+/// `apply_config` as file defaults that database-backed settings may override.
+fn collect_settings(
+    nodes: &[Node],
+    block: &str,
+    policy: &mut crate::SettingsPolicy,
+) -> Result<(), madmail_parse::ParseError> {
+    for node in nodes {
+        if let Some(children) = &node.children {
+            collect_settings(children, &node.name, policy)?;
+            continue;
+        }
+        if block == "settings" {
+            policy
+                .insert(&node.name, &node.args.join(" "), "file")
+                .map_err(|e| madmail_parse::ParseError {
+                    message: e.to_string(),
+                    line: node.line,
+                })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -627,6 +683,16 @@ chatmail tcp://0.0.0.0:80 {
         assert_eq!(p.generated_password_length(), 20);
         assert_eq!(p.min_username_length, 6);
         assert_eq!(p.password_min_length, 9);
+    }
+
+    #[test]
+    fn parse_allow_inbound_remote_rcpt_default_off() {
+        let cfg = parse_maddy_config("hostname mail.example.org\n").unwrap();
+        assert!(!cfg.allow_inbound_remote_rcpt);
+        let cfg = parse_maddy_config("allow_inbound_remote_rcpt true\n").unwrap();
+        assert!(cfg.allow_inbound_remote_rcpt);
+        let cfg = parse_maddy_config("allow_inbound_remote_rcpt false\n").unwrap();
+        assert!(!cfg.allow_inbound_remote_rcpt);
     }
 
     #[test]
@@ -798,5 +864,49 @@ turn {
         .unwrap();
         assert_eq!(cfg.mail_fsync.as_deref(), Some("optimized"));
         assert_eq!(cfg.blob_dedup.as_deref(), Some("on"));
+    }
+
+    /// P12-UT01: `alpn_imap` / `alpn_smtp` in the chatmail block parse into AppConfig.
+    ///
+    /// The installer has emitted these directives since day one but the parser
+    /// dropped them, so port-443 ALPN demux was dead config.
+    #[test]
+    fn p12_ut01_parses_alpn_directives() {
+        let cfg = parse_maddy_config(
+            "chatmail tls://0.0.0.0:443 {\n    alpn_imap imap\n    alpn_smtp smtp\n}\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.alpn_imap.as_deref(), Some("imap"));
+        assert_eq!(cfg.alpn_smtp.as_deref(), Some("smtp"));
+    }
+
+    /// P12-UT02: absent `alpn_*` directives leave the demux off.
+    #[test]
+    fn p12_ut02_alpn_absent_by_default() {
+        let cfg = parse_maddy_config("chatmail tls://0.0.0.0:443 {\n    debug false\n}\n").unwrap();
+        assert!(cfg.alpn_imap.is_none());
+        assert!(cfg.alpn_smtp.is_none());
+    }
+
+    /// P12-UT24: `sni_imap` / `sni_smtp` override the hostname that routes mail on
+    /// the shared TLS port.
+    #[test]
+    fn p12_ut24_parses_sni_overrides() {
+        let cfg = parse_maddy_config(
+            "chatmail tls://0.0.0.0:443 {\n    alpn_imap imap\n    sni_imap mail.example.org\n    sni_smtp send.example.org\n}\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.sni_imap.as_deref(), Some("mail.example.org"));
+        assert_eq!(cfg.sni_smtp.as_deref(), Some("send.example.org"));
+    }
+
+    /// P12-UT25: without them the conventional `imap.` / `smtp.` prefixes apply, so
+    /// the parsed value stays empty.
+    #[test]
+    fn p12_ut25_sni_overrides_absent_by_default() {
+        let cfg =
+            parse_maddy_config("chatmail tls://0.0.0.0:443 {\n    alpn_imap imap\n}\n").unwrap();
+        assert!(cfg.sni_imap.is_none());
+        assert!(cfg.sni_smtp.is_none());
     }
 }

@@ -6,6 +6,17 @@
 
 Enable/disable core madmail features and edit server-wide configuration (hostnames, TURN/Iroh, admin paths, Delta Chat login security, frontpage language).
 
+## Deployment protection
+
+Settings follow **environment > explicit config file setting > database > defaults**.
+Only `CHATMAIL_*` variables, `.conf` `settings { }` entries and top-level TOML
+settings protect a value; listener lines and module directives are defaults.
+`configuration_sources` identifies protected settings and their controlling source.
+Protected controls are read-only; change their environment/file source and restart
+Madmail. CLI/API writes and resets return `configuration_locked`. Removing a
+protection exposes the previously stored database value. See the
+[configuration guide](../guide/configuration.md).
+
 ## Data loaded
 
 | When | Loader | API |
@@ -29,6 +40,7 @@ Each row calls `store.toggleService(resource, current)` → `POST` with `enable`
 | Admin web UI | `/admin/services/admin_web` | `enabled` | `disable` |
 | Auto-purge seen | `/admin/services/auto_purge_seen` | `enabled` | `disable` |
 | WebIMAP | `/admin/services/webimap` | `enabled` | `disable` |
+| WebSocket mail bridge | `/admin/services/websocket_bridge` | `enabled` | `disable` |
 | WebSMTP | `/admin/services/websmtp` | `enabled` | `disable` |
 
 **API body for toggles:** `{ "action": "enable" | "disable" | "open" | "close" | "auto" }`
@@ -67,3 +79,6 @@ Special UX: `admin_path` and `ss_password` have dice buttons for random values.
 - Enable TURN/Iroh for Delta Chat calls and large attachments
 - Point `smtp_hostname` at the real public name clients should use
 - Change `admin_path` / `admin_web_path` to obscure operator endpoints (expect reload)
+The WebSocket mail bridge is disabled by default. Its toggle applies to new connections immediately. See [operator/client instructions](../guide/cli/websocket-bridge.md); browser origins must be explicitly allowlisted.
+
+Contact sharing uses the same GET/POST shape. A saved value overrides `enable_contact_sharing` in the config file and applies on the next request. `reload_required` is false. `file_change_requires_restart` is true only while no saved row exists: editing the file then needs a process restart, and `madmail reload` does not reread it. Disabling does not delete `sharing.db`. The embedded admin web does not show this switch yet; call `/admin/services/contact_sharing` or `madmail sharing`. See [the operator command](../guide/cli/sharing.md).

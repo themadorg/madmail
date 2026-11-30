@@ -1,5 +1,7 @@
 # `admin-web`
 
+Configuration precedence is **environment → explicit file setting → database → defaults**. A `CHATMAIL_*` variable, a `.conf` `settings { }` entry, or a top-level TOML setting protects its value from database-backed commands. Listener lines and other module directives are file defaults these commands override. File/environment changes require restart. See [configuration sources and migration](../configuration.md).
+
 Control the embedded admin web dashboard (`__ADMIN_WEB_*__` settings).
 
 
@@ -45,6 +47,17 @@ madmail reload
 
 to apply listener and HTTP route changes without a full process restart.
 
+
+## Operator webhooks
+
+Configure account registration and quota metadata notifications in the dashboard's
+**Services → Operator webhooks** form or through authenticated admin RPC at
+`/admin/services/webhooks`. `admin-web` controls dashboard availability;
+`admin-token` supplies API credentials. Webhook settings activate immediately.
+There is no dedicated webhook CLI command.
+
+See [Operator webhooks](../operator-webhooks.md) for request envelopes, test
+requests, payloads, signing, counters and delivery limits.
 
 ## Security
 

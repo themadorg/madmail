@@ -34,9 +34,9 @@ The static build is the one you usually `scp` to production servers.
 - `make test-unit`, `make test`
 - `make test-e2e` — integration tests (builds first)
 - `make test-turn`, `make test-imap`, `make test-maintenance`
-- `make test-docker-turn-e2e` — build Docker image, run `relay-ping` connectivity + TURN UDP allocate probe (requires Docker, Go for relay-ping; see `scripts/docker-turn-e2e.sh`)
+- `make test-core-turn` — core TURN E2E helper (when present)
 - `make test-deltachat` — full Delta Chat core E2E via incus + cmlxc (heavy; closest to real client behaviour)
-- `make test-dclogin` — relay-ping against two real accounts (requires DCLOGIN1/2 in .env)
+- Optional external probe: **[relay-ping](https://github.com/themadorg/relay-ping)** — separate Go tool for SMTP/IMAP connectivity, SecureJoin init, throughput, and multi-server latency matrices. Not vendored in this repo; clone and build there, then point it at your madmail host (see that project’s README).
 
 ### Deploy
 
@@ -46,10 +46,6 @@ The static build is the one you usually `scp` to production servers.
 - `make log1` / `make log2` — `scripts/deploy.sh --log HOST`
 
 Remote deploys assume you have `REMOTE1` / `REMOTE2` (and optionally keys) in `.env` or `context/madmail/.env`.
-
-### Other
-
-- `relay-ping-*` targets — build the separate relay-ping tool
 
 ## Embedding the Admin Web (the magic step)
 
@@ -64,6 +60,12 @@ Because the admin SPA is a separate SvelteKit project:
 
 If you forget step 3, the binary will still run but `/admin` will show a placeholder telling you to build the UI.
 
+## Public release automation
+
+Pushes to `main` run `scripts/release.py`. Release-worthy Conventional Commits bump `.version`, `Cargo.toml`, and `Cargo.lock`, then tag `vX.Y.Z-unstable`. CI then publishes an unsigned GitHub prerelease with six server builds, their archives, a Windows tray, and an unsigned testing installer, plus the `X.Y.Z-unstable` / `unstable` container tags. That publish waits until those builds and the tests pass. A pull request runs the same six recipes and stages the same files without a tag or a release upload. `docs`, `chore`, `ci`, and `test` commits do not bump the version. The `madmail-linux-amd64-legacy` prerelease file is built with the public static-pie recipe below. `scripts/build-release-static.sh` is not in this repository; CI passes `-C target-feature=+crt-static` to `cargo rustc` directly and rejects a dynamic binary.
+
+Stable binaries are built, signed and published using owner-maintained tooling kept outside this repository. Stable container tags are published only after that tooling publishes a stable GitHub Release. Details: [release automation](../TDD/release-automation.md).
+
 ## Release Static Binary
 
 `scripts/build-release-static.sh`:
@@ -73,16 +75,16 @@ If you forget step 3, the binary will still run but `/admin` will show a placeho
 - Verifies with `ldd` that the binary is fully static
 - Result can be copied to a plain Debian 12 box (or similar) and will run without matching glibc
 
-This is the artifact that gets signed and `scp`'d in production deploys.
+That script is not in this repository. Unsigned prereleases publish a binary built with the same public `cargo rustc -- -C target-feature=+crt-static` recipe and checked for a static ELF. They do not run the absent script, and the workflow does not boot that binary on Debian 12.
 
 ## Testing Pyramid
 
 1. **Unit** — inside each crate (`cargo test -p chatmail-foo`)
 2. **Integration** — `tests/` workspace member (boots real servers, speaks SMTP/IMAP, exercises ctl)
 3. **E2E with Delta Chat** — `make test-deltachat` (real Delta Chat desktop + core clients against the Rust server in Incus VMs)
-4. **Docker TURN E2E** — `make test-docker-turn-e2e` (local image + relay-ping + configurable relay UDP ports through published mappings)
-5. **Throughput (T1)** — special benchmark comparing madmail (Go) vs madmailv2 (Rust) under load
-6. **Manual / relay-ping** — `make test-dclogin` against two real accounts on test servers
+4. **TURN** — `make test-turn` / crate tests; optional live Docker probe: `tests/docker_turn_e2e.rs` (`#[ignore]`, set env vars)
+5. **relay-ping** (optional, separate repo) — [themadorg/relay-ping](https://github.com/themadorg/relay-ping) against a live host
+6. **Throughput (T1)** — special benchmark comparing madmail (Go) vs madmailv2 (Rust) under load
 
 The E2E suite is the main integration check for "does this still work like a chatmail server should?"
 

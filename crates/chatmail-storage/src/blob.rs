@@ -151,6 +151,28 @@ pub(crate) async fn link_into_inbox(
             tokio::fs::copy(canonical, &dest).await?;
             store.fsync().commit_directory(&new_dir).await?;
             store.invalidate_mailbox_listing(user, "INBOX");
+            // Match the hard_link success path: eager uidlist registration so IMAP does not
+            // depend solely on the next readdir to discover the copy (#115 visibility).
+            let internal_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let size = tokio::fs::metadata(&dest)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = store
+                .uidlist()
+                .pre_register(
+                    user,
+                    "INBOX",
+                    &store.maildir_for_mailbox(user, "INBOX"),
+                    msg_id,
+                    size,
+                    internal_secs,
+                    store.policy().fsync_mode,
+                )
+                .await;
             Ok(dest)
         }
         Err(e) => Err(ChatmailError::from(e)),
@@ -318,6 +340,22 @@ async fn commit_mailbox_blob(
     tokio::fs::rename(&tmp_path, &new_path).await?;
     store.fsync().commit_directory(&paths.new).await?;
     store.invalidate_mailbox_listing(user, mailbox);
+    let internal_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = store
+        .uidlist()
+        .pre_register(
+            user,
+            mailbox,
+            &paths,
+            msg_id,
+            body.len() as u64,
+            internal_secs,
+            store.policy().fsync_mode,
+        )
+        .await;
     Ok(new_path)
 }
 
@@ -358,19 +396,21 @@ async fn finalize_from_tmp(
                 tokio::fs::rename(&tmp.path, &dest).await?;
             }
 
-            // Under Never (the benchmark path), submit the final "make visible"
-            // work to the per-mailbox batcher. This is the key "Dovecot LMTP" trick:
-            // instead of 15 independent tasks all doing uidlist + dir metadata at once,
-            // we funnel them so the work happens in fewer, batched steps.
+            // Under Never (the benchmark path), submit uidlist/dir work to the per-mailbox
+            // batcher so concurrent APPENDs do not all hammer metadata at once. The file is
+            // already in `new/` — we must still invalidate the listing cache immediately so
+            // IMAP cannot keep serving a same-second-mtime stale listing (#115).
+            let internal_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             if store.policy().fsync_mode == FsyncMode::Never {
+                store.invalidate_mailbox_listing(user, mailbox);
                 let pending = PendingDelivery {
                     msg_id: msg_id.to_string(),
                     final_path: dest.clone(),
                     size: tmp.size,
-                    internal_secs: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
+                    internal_secs,
                 };
                 never_batcher()
                     .submit_for_never(user, mailbox, pending)
@@ -379,10 +419,6 @@ async fn finalize_from_tmp(
                 store.fsync().commit_directory(&paths.new).await?;
                 store.invalidate_mailbox_listing(user, mailbox);
 
-                let internal_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
                 let _ = store
                     .uidlist()
                     .pre_register(
@@ -406,8 +442,13 @@ async fn finalize_from_tmp(
     }
 
     // Non-CAS path (unchanged + eager uidlist)
-    let mut file = tokio::fs::File::open(&tmp.path).await?;
+    // Windows FlushFileBuffers requires a writable handle, even when only syncing.
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp.path)
+        .await?;
     store.fsync().sync_file_data(&mut file).await?;
+    drop(file);
     let new_path = paths.new.join(msg_id);
 
     // Under Never direct-to-final streaming the file may already be at new_path.
@@ -709,7 +750,14 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_deref(), Some(&body[..]));
 
-        let missing = read_blob_known(&store, "u@test", "INBOX", "msg-1:2,S")
+        let flagged = crate::maildir_message::maildir_filename(
+            "msg-1",
+            &crate::MaildirFlags {
+                seen: true,
+                deleted: false,
+            },
+        );
+        let missing = read_blob_known(&store, "u@test", "INBOX", &flagged)
             .await
             .unwrap();
         assert!(missing.is_none());
@@ -936,29 +984,44 @@ mod tests {
     /// P11-UT22: streaming finalize without CAS uses maildir rename (no blob store).
     #[tokio::test]
     async fn p11_ut22_streaming_without_cas_rename_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let policy = StoragePolicy {
-            cas_enabled: false,
-            stream_threshold: 1024,
-            ..StoragePolicy::default()
-        };
-        let store = MailboxStore::with_policy(tmp.path(), policy);
-        let body: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        for fsync_mode in [FsyncMode::Always, FsyncMode::Optimized] {
+            let tmp = tempfile::tempdir().unwrap();
+            let policy = StoragePolicy {
+                cas_enabled: false,
+                stream_threshold: 1024,
+                fsync_mode,
+            };
+            let store = MailboxStore::with_policy(tmp.path(), policy);
+            let body: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
 
-        let mut cursor = std::io::Cursor::new(body.clone());
-        let (path, read_back) = write_blob_mailbox_stream(
-            &store,
-            "u@test",
-            "INBOX",
-            "stream-no-cas",
-            &mut cursor,
-            body.len() as u64,
-        )
-        .await
-        .unwrap();
+            let mut cursor = std::io::Cursor::new(body.clone());
+            let (path, read_back) = write_blob_mailbox_stream(
+                &store,
+                "u@test",
+                "INBOX",
+                "stream-no-cas",
+                &mut cursor,
+                body.len() as u64,
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(read_back, body);
-        assert!(path.ends_with("new/stream-no-cas"));
-        assert!(!tmp.path().join("blobs").exists());
+            assert_eq!(read_back, body);
+            assert!(path.ends_with("new/stream-no-cas"));
+            assert!(!tmp.path().join("blobs").exists());
+            assert!(!store
+                .maildir_for_user("u@test")
+                .tmp
+                .join("stream-no-cas")
+                .exists());
+            drop(store);
+            let reopened = MailboxStore::new(tmp.path());
+            assert_eq!(
+                read_blob(&reopened, "u@test", "INBOX", "stream-no-cas")
+                    .await
+                    .unwrap(),
+                body
+            );
+        }
     }
 }

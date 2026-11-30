@@ -1,6 +1,6 @@
 # Docker deployment guide
 
-Madmail publishes official container images to **GitHub Container Registry (GHCR)**. Images are built automatically on every push to `main` and tagged with `latest` and the release version (for example `2.3.1`).
+Madmail publishes container images to **GitHub Container Registry (GHCR)**. Stable and unstable builds use different tags. `latest` is the newest published stable release. `unstable` is the newest testing build and is not for production.
 
 ## Table of contents
 
@@ -29,6 +29,7 @@ Madmail publishes official container images to **GitHub Container Registry (GHCR
   - [TLS quick reference](#tls-quick-reference)
 - [Ports](#ports)
 - [TURN (calls)](#turn-calls)
+- [Iroh (WebXDC realtime)](#iroh-webxdc-realtime)
 - [Volumes and layout](#volumes-and-layout)
 - [Environment variables](#environment-variables-bundled-config-only)
 - [Custom configuration](#custom-configuration)
@@ -51,10 +52,14 @@ To pin a specific release:
 docker pull ghcr.io/themadorg/madmail:2.3.1
 ```
 
-| Tag | Description |
-|-----|-------------|
-| `latest` | Most recent release from `main` |
-| `X.Y.Z` | Exact semver from [releases](https://github.com/themadorg/madmail/releases) |
+| Tag | Channel | Description |
+|-----|---------|-------------|
+| `latest` | Stable | Newest published stable release. Never an unstable build. |
+| `X.Y.Z` | Stable | Immutable stable image for that version. |
+| `unstable` | Testing | Newest successful unstable build. Not for production. |
+| `X.Y.Z-unstable` | Testing | Immutable unsigned test image. Not for production. |
+
+Ordinary pushes to `main` do not move `latest` or replace an existing version tag. See [release automation](../TDD/release-automation.md).
 
 GHCR packages are public; no login is required to pull.
 
@@ -182,10 +187,12 @@ docker run -d \
   -p 3478:3478/udp \
   -p 49152-65535:49152-65535/udp \
   -v /var/lib/madmail:/var/lib/madmail \
-  -v /etc/madmail:/etc/madmail:ro \
+  -v /etc/madmail:/etc/madmail \
   -v /run/madmail:/run/madmail \
   ghcr.io/themadorg/madmail:latest
 ```
+
+`/etc/madmail` is mounted **writable** here: with `tls_mode autocert` the server renews the Let's Encrypt certificate in-process and rewrites `/etc/madmail/certs/*.pem`. A read-only mount is fine only for `self_signed` or `file` TLS.
 
 ### 4. Verify
 
@@ -220,11 +227,11 @@ services:
       - "49152-65535:49152-65535/udp"
     volumes:
       - /var/lib/madmail:/var/lib/madmail
-      - /etc/madmail:/etc/madmail:ro
+      - /etc/madmail:/etc/madmail
       - /run/madmail:/run/madmail
 ```
 
-Run `madmail install …` once on the host (or in a one-off container) before `docker compose up -d`.
+Run `madmail install …` once on the host (or in a one-off container) before `docker compose up -d`. Iroh stays off unless you passed `--enable-iroh`; then map TCP **3340** as in [Iroh (WebXDC realtime)](#iroh-webxdc-realtime).
 
 ## Domain and hostname
 
@@ -272,7 +279,7 @@ Before going live, confirm:
 | Type | Name | Example |
 |------|------|---------|
 | `TXT` (SPF) | `@` | `v=spf1 mx a -all` |
-| `TXT` (DKIM) | `default._domainkey` | public key for selector `default` (keys generated under `/var/lib/madmail/`) |
+| `TXT` (DKIM) | `default._domainkey` | public key for selector `default` (`madmail dkim show`; verify with `madmail dkim check`) |
 | `TXT` (DMARC) | `_dmarc` | `v=DMARC1; p=none; rua=mailto:admin@example.org` |
 
 `madmail install --domain` obtains TLS and creates DKIM signing keys; it does not publish these TXT records. Full operator guide (native and Docker): [DNS and Mail Authentication](../project/user-guide/12-dns-mail-auth.md).
@@ -509,14 +516,16 @@ Set `tls_mode file` in the config and ensure `tls file` points at those paths (t
 | `993` | IMAPS |
 | `80` / `443` | HTTP / HTTPS — Delta Chat registration page, chatmail API, Admin API |
 | `3478` / **udp** | TURN/STUN control (Delta Chat voice/video calls) |
+| `3478` / **tcp** | TURN over TCP (the same `turn` listener; optional) |
 | `49152–65535` / **udp** | TURN relay media (default range; configurable in admin/config) |
+| `3340` / **tcp** | Iroh relay (WebXDC) — optional; off unless `install --enable-iroh` or `madmail iroh install` |
 
 The **admin web dashboard** is optional and disabled until `admin-web enable`. When enabled it is mounted at `/admin` (or a custom path). The **Admin API** is always available at `/api/admin` when `admin_token` is not set to `disabled`.
 
-Production configs often also expose `80` / `443` (HTTPS registration) and `8388` (Shadowsocks). Map whatever your config file listens on, for example:
+Production configs often also expose `80` / `443` (HTTPS registration), `8388` (Shadowsocks), and `3340` (Iroh). Map whatever your config file listens on, for example:
 
 ```bash
--p 80:80 -p 443:443 -p 8388:8388 -p 3478:3478/udp -p 49152-65535:49152-65535/udp
+-p 80:80 -p 443:443 -p 8388:8388 -p 3340:3340 -p 3478:3478/udp -p 49152-65535:49152-65535/udp
 ```
 
 ## TURN (calls)
@@ -566,7 +575,7 @@ services:
       - NET_BIND_SERVICE
     volumes:
       - /var/lib/madmail:/var/lib/madmail
-      - /etc/madmail:/etc/madmail:ro
+      - /etc/madmail:/etc/madmail
       - /run/madmail:/run/madmail
 ```
 
@@ -574,13 +583,84 @@ Enable TURN in the admin UI or ensure `turn_enable yes` and `__TURN_ENABLED__` a
 
 ### Verify TURN after building the image
 
-From the repo root (requires Docker and Go for `context/relay-ping`):
+1. Start a container with TURN enabled and the usual UDP ports published (see above and [Delta Chat calls (TDD)](../TDD/20-deltachat-calls.md)).
+2. From a client or with the admin UI, confirm TURN metadata is present (IMAP `GETMETADATA` /shared/vendor/deltachat/turn).
+3. Optional live allocate probe (not run by default): `tests/docker_turn_e2e.rs` — set `DOCKER_TURN_*` env vars and run with `cargo test -p chatmail-integration --test docker_turn_e2e -- --ignored`.
+4. Optional SMTP/IMAP connectivity from outside this tree: [themadorg/relay-ping](https://github.com/themadorg/relay-ping) (`-test connectivity -domain …`).
+
+## Iroh (WebXDC realtime)
+
+The image already ships `/bin/iroh-relay`. Madmail supervises it for Delta Chat WebXDC and blob transfer. **`madmail install` leaves Iroh off** unless you pass `--enable-iroh`. There is no Compose environment variable for this — same config and admin toggle as a native install (`iroh_relay_url` plus `__IROH_ENABLED__`).
+
+CLI reference: [`madmail iroh`](cli/iroh.md). Protocol detail: [Iroh relay (TDD)](../TDD/11-proxy-services.md#iroh-relay-webxdc-realtime).
+
+### Enable at bootstrap
+
+Add `--enable-iroh` to the one-off `install` container (same flags as [Quick start](#quick-start-domain-name)):
 
 ```bash
-make test-docker-turn-e2e
+docker run --rm \
+  --cap-add NET_BIND_SERVICE \
+  -p 80:80 \
+  -v /var/lib/madmail:/var/lib/madmail \
+  -v /etc/madmail:/etc/madmail \
+  ghcr.io/themadorg/madmail:latest \
+  install --simple --domain example.org \
+    --hostname example.org \
+    --ip 203.0.113.50 \
+    --enable-iroh \
+    --skip-systemd --skip-user
 ```
 
-This builds a local image, runs `install --simple --ip 127.0.0.1`, maps UDP `3478` and a narrow relay range (`55000–55010` by default), runs `relay-ping` connectivity, and checks that a TURN allocation lands in that relay range. See `scripts/docker-turn-e2e.sh` for env overrides (`DOCKER_TURN_BUILD=0`, `DOCKER_TURN_SKIP_ALLOCATE=1`, `DOCKER_TURN_RELAY_MIN` / `MAX`).
+That writes `iroh_relay_url http://$(public_ip):3340` into the IMAP block and turns the admin toggle on.
+
+### Enable on an existing container
+
+Long-running Compose often mounts `/etc/madmail` **read-only**, so `docker exec … iroh install` cannot rewrite the config. Use a one-off container with a writable config mount (same pattern as bootstrap), then **restart** the running server so it re-reads `madmail.conf`:
+
+```bash
+docker run --rm \
+  -v /var/lib/madmail:/var/lib/madmail \
+  -v /etc/madmail:/etc/madmail \
+  ghcr.io/themadorg/madmail:latest \
+  iroh install
+
+docker restart madmail
+```
+
+`madmail reload` applies admin/DB toggles against the config already in memory. It does **not** pick up a newly written `iroh_relay_url`. After `iroh install`, restart (or recreate) the container.
+
+If the config already has `iroh_relay_url`, `docker exec madmail madmail iroh enable` plus `madmail reload` is enough (that only flips `__IROH_ENABLED__`). On self-signed IP relays, `reload` needs `--insecure` because it calls the HTTPS admin API. Admin **Services → Iroh** is the same toggle.
+
+### Publish TCP 3340
+
+Clients use the URL advertised in IMAP METADATA (`/shared/vendor/deltachat/irohrelay`), typically `http://<public-ip>:3340`. Map **TCP** 3340 (not UDP):
+
+```bash
+-p 3340:3340
+```
+
+Compose (bridged network), in addition to the mail/TURN ports:
+
+```yaml
+services:
+  madmail:
+    image: ghcr.io/themadorg/madmail:latest
+    ports:
+      - "3340:3340"
+```
+
+`network_mode: host` already exposes 3340; still open the host and cloud firewall:
+
+```bash
+ufw allow 3340/tcp comment 'madmail Iroh relay'
+```
+
+Confirm from inside the container:
+
+```bash
+docker exec madmail madmail iroh status
+```
 
 ## Volumes and layout
 
@@ -615,7 +695,7 @@ After `madmail install`, hostname and domain are written into `/etc/madmail/madm
 
 ## Custom configuration
 
-To use your own config (domain, autocert, Postgres, Shadowsocks, etc.), place `madmail.conf` under `/etc/madmail` on the host and bind-mount the three paths. The default image entrypoint already points at `/etc/madmail/madmail.conf` and `/var/lib/madmail`:
+To use your own config (domain, autocert, Postgres, Shadowsocks, etc.), place `madmail.conf` under `/etc/madmail` on the host and bind-mount the three paths. Keep `/etc/madmail` writable when the config uses `tls_mode autocert` (renewal rewrites the PEMs); `:ro` below suits `tls file` / `self_signed` only. The default image entrypoint already points at `/etc/madmail/madmail.conf` and `/var/lib/madmail`. Postgres is a **driver/DSN in that file**, not a Compose environment variable; use it for an empty database, not to convert SQLite — [PostgreSQL operator guide](../project/user-guide/18-postgres.md).
 
 ```bash
 cp assets/madmail.conf.docker /etc/madmail/madmail.conf
@@ -623,7 +703,7 @@ cp assets/madmail.conf.docker /etc/madmail/madmail.conf
 docker run -d --name madmail --restart unless-stopped \
   --cap-add NET_BIND_SERVICE \
   -p 25:25 -p 80:80 -p 443:443 -p 143:143 -p 465:465 -p 587:587 -p 993:993 -p 8388:8388 \
-  -p 3478:3478/udp -p 49152-65535:49152-65535/udp \
+  -p 3340:3340 -p 3478:3478/udp -p 49152-65535:49152-65535/udp \
   -v /var/lib/madmail:/var/lib/madmail \
   -v /etc/madmail:/etc/madmail:ro \
   -v /run/madmail:/run/madmail \
@@ -660,6 +740,47 @@ Use `--user 999:988` only if host paths are owned by the `madmail` system user f
 
 ## Docker Compose example
 
+The repository ships a ready-to-use Compose project in [`deploy/docker/`](../../deploy/docker/). Its one-shot `bootstrap` service runs `madmail install` on the first `up` (only when `/etc/madmail/madmail.conf` does not exist yet), and `madmail` starts after it succeeds. `bootstrap` uses host networking so it can answer the Let's Encrypt HTTP-01 challenge on port 80 without clashing with `madmail` on later `up` runs. It runs `madmail install --simple --local`, which writes only `madmail.conf`, the TLS files and the state (the image already has the binary, and there is no service account or systemd unit). Images older than 2.41.0 have no `--local`; with them `bootstrap` runs `install --simple --skip-systemd --skip-user` instead:
+
+```bash
+cd deploy/docker
+cp .env.example .env
+# edit .env: MADMAIL_PUBLIC_IP (required), MADMAIL_DOMAIN, MADMAIL_TLS_MODE, …
+docker compose up -d
+docker compose logs -f bootstrap madmail
+docker compose exec madmail madmail admin-token
+```
+
+| `.env` variable | Install flag | Notes |
+|-----------------|--------------|-------|
+| `MADMAIL_IMAGE` | — | Image for both services (default `ghcr.io/themadorg/madmail:latest`); pin `X.Y.Z` in production. |
+| `MADMAIL_PUBLIC_IP` | `--ip` | **Required.** Public IP clients reach (TURN, Iroh, setup hints). Empty in `.env.example`; Compose refuses to start until you set it. |
+| `MADMAIL_DOMAIN` / `MADMAIL_HOSTNAME` | `--domain` / `--hostname` | Empty domain = IP relay. Hostname defaults to the domain. |
+| `MADMAIL_TLS_MODE` | `--tls-mode` | Empty = install default (`autocert` for a domain, `self_signed` for an IP). For `file`, put `fullchain.pem` / `privkey.pem` in `${MADMAIL_CONFIG_DIR}/certs` first. |
+| `MADMAIL_ACME_EMAIL` | `--acme-email` | Defaults to `admin@<domain>`. |
+| `MADMAIL_LANG` | `--lang` | Registration page language: `en`, `fa`, `ru`, `es` (default `en`). |
+| `MADMAIL_ENABLE_IROH` | `--enable-iroh` | `true` turns on the WebXDC relay; `compose.yaml` already publishes TCP 3340. |
+| `MADMAIL_INSTALL_EXTRA_ARGS` | — | Appended to `madmail install`. |
+| `MADMAIL_STATE_DIR` / `MADMAIL_CONFIG_DIR` | — | Host paths (default `/var/lib/madmail`, `/etc/madmail`). |
+| `MADMAIL_UID` / `MADMAIL_GID` | — | Non-root user and group `madmail` runs as (default `999` / `999`, every run). Ignored by the host-network override. |
+| `MADMAIL_BIND_IP` | — | Host address the ports are published on (default `0.0.0.0`, bridged mode only). |
+| `MADMAIL_TURN_RELAY_MIN` / `MADMAIL_TURN_RELAY_MAX` | — | TURN media UDP range (default `50000-50099`, bridged mode only). Published by Compose and written into `madmail.conf` at first install. |
+| `MADMAIL_CONTAINER_NAME` | — | Name of the `madmail` container (default `madmail`). |
+
+`madmail` runs as `MADMAIL_UID:MADMAIL_GID` with every capability dropped, `no-new-privileges` and a read-only root filesystem; Docker lets containers on a bridge network bind ports below 1024 without privileges. On every run `bootstrap` gives `MADMAIL_STATE_DIR` and `MADMAIL_CONFIG_DIR` to that user and group and makes them `0700` (and `madmail.conf`, which holds the TURN and Shadowsocks secrets, `0600`), so other users on the host cannot read them. To reuse directories from a native install, set the two variables to the uid and gid of its `madmail` account. Compose publishes TCP 25, 80, 143, 443, 465, 587, 993, 3340, 3478 and 8388, UDP 3478 and the TURN relay range.
+
+The install variables only matter for the first run. Afterwards change settings with the CLI (`docker compose exec madmail madmail …`), the admin API, or by editing `madmail.conf` (as root on the host), then `docker compose restart madmail`.
+
+For production calls use host networking, which needs no port mappings and keeps real client IPs:
+
+```bash
+docker compose -f compose.yaml -f compose.host-network.yaml up -d
+```
+
+On the host network only root can bind ports below 1024, so the override runs `madmail` as root, still with every capability dropped except `NET_BIND_SERVICE`, and `bootstrap` gives the directories to root. It also keeps Madmail's default TURN relay range (49152–65535).
+
+The minimal hand-written equivalent (after a one-off `madmail install`, see [Quick start (domain name)](#quick-start-domain-name)):
+
 ```yaml
 services:
   madmail:
@@ -684,7 +805,7 @@ services:
       - /run/madmail:/run/madmail
 ```
 
-Run `madmail install …` once before `docker compose up -d` (same as [Quick start (domain name)](#quick-start-domain-name)). For TURN-only details see [TURN (calls)](#turn-calls).
+For TURN-only details see [TURN (calls)](#turn-calls). Iroh is off unless you passed `--enable-iroh` (or ran `iroh install` later); then also map TCP **3340** — see [Iroh (WebXDC realtime)](#iroh-webxdc-realtime). For Kubernetes see the [Helm chart guide](kubernetes.md).
 
 ## Offline install (save / load)
 
@@ -712,9 +833,60 @@ docker run ... ghcr.io/themadorg/madmail:latest
 | Shell | `docker exec -it madmail sh` |
 | Admin token | `docker exec madmail madmail admin-token` |
 | Admin web on/off | `docker exec madmail madmail admin-web enable` then `docker restart madmail` |
+| Iroh status | `docker exec madmail madmail iroh status` |
+| Enable Iroh (existing box) | one-off `iroh install` with a writable `/etc/madmail`, then `docker restart madmail` — [Iroh](#iroh-webxdc-realtime) |
 | Upgrade image | `docker pull ghcr.io/themadorg/madmail:latest && docker stop madmail && docker rm madmail` then `docker run` again with the same volumes |
 
 ## Build from source
+
+### Automated local Docker tests
+
+From the repository root, run:
+
+```bash
+make test-docker
+```
+
+Requires Bash, Make, and access to the Docker daemon. Rust/Cargo, Bun, and curl run inside Docker; they are not required on the host. The command builds the repository image and test runners, runs `cargo test --workspace --locked --offline` and the landing site's test suite in containers, then installs a fresh self-signed IP relay and checks HTTPS, the embedded dashboard, admin authentication, SMTP TLS/STARTTLS delivery, IMAP retrieval, plaintext rejection, restart persistence, and the live TURN allocation test. Smoke-test clients also run inside Docker.
+
+Test containers and volumes are isolated from `make docker-up` and removed on success or failure. Images and compiled test binaries are cached, and logs are saved under `target/docker-tests/run-*` (`workspace.log`, `landing.log`, and `turn.log`). TCP and TURN control ports are assigned automatically and bound to loopback. Container clients share the relay's network namespace. TURN relay ports default to UDP **55000–55010**; override a conflicting range with:
+
+```bash
+make test-docker MADMAIL_DOCKER_TEST_RELAY_MIN=55100 MADMAIL_DOCKER_TEST_RELAY_MAX=55110
+```
+
+`MADMAIL_DOCKER_TEST_IMAGE` overrides the image tag (default `madmail-local:test-docker`); the image is always rebuilt using Docker's cache. These smoke checks use a synthetic PGP/MIME fixture and verify TURN allocation, not real Delta Chat decryption, browser interactions, public federation, or media packet round-trips.
+
+The workspace's deliberately ignored tests remain ignored, except the live Docker TURN test, which runs separately. The remote-host TURN test needs an external server, and the known realm-authentication test is explicitly disabled in the repository.
+
+### Extensive Delta Chat and cmlxc tests in Docker
+
+```bash
+make test-deltachat-docker  # cmlxc relay_minitest + extensive Delta Chat scenarios
+make test-mini-docker       # just the 11 cmlxc relay_minitest checks
+make test-full-docker       # test-docker followed by test-deltachat-docker
+```
+
+Requires a local Linux Docker daemon, Bash, Make, GNU `timeout`, and the initialized `tests/cmlxc` submodule. Python, pytest, and the Delta Chat RPC client/server run in Docker. No Incus, LXC, SSH server, or systemd is required.
+
+The harness builds two fresh self-signed IP relays on a private Docker network. The existing cmlxc mini-tests exercise local and cross-relay encrypted messaging, Secure Join, HTTP/SMTP fallback under firewall blocks, header privacy, plaintext rejection, and login validation. The extensive suite uses real Delta Chat accounts to test messages, groups, files, federation, No-Log behavior, JIT registration, IDLE/concurrency, purge, Iroh/WebXDC, admin APIs, login validation, `/mxdeliv` security, and a SHA-256-verified large-file roundtrip.
+
+The default Delta Chat selection is **1–9, 11–17, 19, 22–23**. Test 10 requires the official private release-signing key; test 18 asserts the older Go binary's camouflage/version-path contract; tests 20–21 create their own LXC exchanger environments. Those four tests are excluded and explicitly rejected by the Docker harness, rather than reported as passed. Incus targets remain available unchanged.
+
+Select scenarios or increase the roundtrip file size:
+
+```bash
+make test-deltachat-docker DC_TEST_ARGS='--test-3 --test-4 --test-5 --test-6 --test-23 --color'
+make test-deltachat-docker DC_TEST_ARGS='--no-mini --test-23 --color' BIGFILE_E2E_MB=20
+```
+
+The mini-tests run first unless `--no-mini` is supplied. Each client invocation has a 30-minute timeout, configurable with `MADMAIL_DOCKER_DC_TIMEOUT` (seconds). Logs, RPC client traces, and received-file artifacts remain under `target/docker-deltachat-tests/run-*`; test containers, anonymous state/config volumes, and the private network are removed on success, failure, or interruption. Images are cached.
+
+Only the controller/client container mounts the local Docker socket. Control operations are restricted to the two relay IPs created for that run. Relay containers receive `NET_ADMIN` for their isolated firewall tests and publish no host ports. SSH-style scenario calls use Docker exec/restart and actual Docker log snapshots; no fabricated service or log results are supplied. The cmlxc privacy check falls back from unsupported IMAP `UID SEARCH ALL` to equivalent UID enumeration via `FETCH`; its message-header assertions are preserved. Queue-log matching recognizes Rust's `outbound delivery failed, requeued` event as well as the older Go/Postfix wording.
+
+The auxiliary IDLE/concurrency servers use the Rust CLI and self-signed TLS in Docker. Their clients enumerate messages with `FETCH` when `SEARCH ALL` is unsupported, preserving the immediate-retrieval checks. Server output goes to a temporary file so debug logs cannot block delivery by filling an unread pipe.
+
+### Build the image
 
 To build the image locally instead of pulling from GHCR:
 
@@ -728,9 +900,13 @@ The Dockerfile uses three stages: admin-web (Bun), Rust compile (Alpine), and Al
 
 ## Related docs
 
+- [Kubernetes (Helm chart)](kubernetes.md)
 - [Delta Chat calls — TURN ports, firewall, Docker](../TDD/20-deltachat-calls.md)
+- [Iroh relay — IMAP METADATA, port 3340](../TDD/11-proxy-services.md#iroh-relay-webxdc-realtime)
+- [`madmail iroh` CLI](cli/iroh.md)
 - [Deployment scenarios (IP, domain, certs)](../project/user-guide/11-deployment-ip-domain-certs.md)
 - [TLS certificates (TDD)](../TDD/19-certificates.md)
 - [Install: public IP + Let's Encrypt](../install-simple-ip-acme.md)
 - [Configuration](../project/06-configuration-system.md)
 - [Admin UI and CLI](../project/user-guide/07-admin-and-cli.md)
+- [PostgreSQL](postgres.md) — optional application database (empty DB, not a SQLite conversion)
