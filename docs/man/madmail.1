@@ -86,7 +86,7 @@ a path that resolves to one of these, a directory of root or of a uid
 without an account name that is not empty and whose physical path is
 not named for madmail (such as /var/lib/dpkg; not with \fB--skip-user\fR),
 unless it holds only lost+found or the root-owned marker file
-madmail-state that install creates in a state directory it creates,
+\&.madmail-state that install creates in a state directory it creates,
 or a directory of another named account.\& Account names
 are looked up with the C library and then with \fBgetent passwd\fR, so
 accounts from LDAP or sssd count too; \fBgetent\fR cannot tell a directory
