@@ -4,8 +4,8 @@
 # Deploy: `make push` builds release chatmail, scp's to test servers, replaces binary, restarts systemd (no signing).
 
 .PHONY: all init build build-admin-web build-chatmail-embed build-chatmail-embed-release build-with-admin-web build-release build-profiling build-release-static build-workspace build-all build-landing preview-landing \
-	test test-unit test-integration test-e2e test-maintenance test-imap test-turn test-core-turn test-deltachat test-deltachat-cmlxc test-mini-cmlxc test-full-cmlxc test-cmlxc-fullrun test-cmlxc-fullrun-madmail _test-cmlxc-prereqs t1-bench t1-report-demo \
-	check vet lint fmt fmt-check cov run run-bg run-debug restart stop logs reset-db dev-certs clean help \
+	test test-unit test-integration test-e2e test-docker test-install-docker test-deltachat-docker test-mini-docker test-full-docker test-maintenance test-imap test-turn test-core-turn test-deltachat test-deltachat-cmlxc test-mini-cmlxc test-full-cmlxc test-cmlxc-fullrun test-cmlxc-fullrun-madmail _test-cmlxc-prereqs t1-bench t1-report-demo \
+	check vet lint fmt fmt-check cov run run-bg run-debug ensure-dev-config restart stop logs reset-db dev-certs clean help \
 	sign push push1 push2 log1 log2 push-signed publish init-publish build-publish \
 	build-windows build-windows-amd64 build-windows-arm64 build-windows-setup \
 	windows-vagrant-up windows-vagrant-e2e \
@@ -318,20 +318,52 @@ docker-down:
 	@chmod +x $(DOCKER_DEPLOY_SCRIPT)
 	$(DOCKER_DEPLOY_SCRIPT) --purge
 
+# Keep this installer-only build small without changing developer/release defaults.
+test-install-docker:
+	CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false CARGO_BUILD_JOBS=2 cargo build -p chatmail --locked
+	bash tests/install-system-docker.sh
+
+# Full workspace + landing tests in Docker, then isolated install/mail/API/TURN checks.
+test-websocket-bridge-docker:
+	bash tests/websocket-bridge-docker.sh
+
+.PHONY: test-websocket-bridge-docker
+
+test-docker:
+	bash tests/docker-test.sh
+
+test-deltachat-docker:
+	bash tests/deltachat-test-docker.sh $(DC_TEST_ARGS)
+
+test-mini-docker:
+	bash tests/deltachat-test-docker.sh --mini-only
+
+test-full-docker:
+	$(MAKE) test-docker
+	$(MAKE) test-deltachat-docker
+
 test: test-unit
 
+# Seed ./data/chatmail.toml so `make run` does not bind production :25 (needs root).
+ensure-dev-config:
+	@mkdir -p $(STATE_DIR)
+	@if [ ! -f $(CONFIG) ]; then \
+		cp chatmail.toml.example $(CONFIG); \
+		echo "Wrote $(CONFIG) (unprivileged ports: SMTP 2525, IMAP 1143, submission 1025, HTTP 8080)"; \
+	fi
+
 # ── Run local server ─────────────────────────────────────────────────────────
-run: build
+run: build ensure-dev-config
 	$(BINARY_DEBUG) $(CHATMAIL_FLAGS)
 
-run-debug: build
+run-debug: build ensure-dev-config
 	$(BINARY_DEBUG) $(CHATMAIL_FLAGS) --debug
 
 # Self-signed cert for local IMAP/SMTP TLS (127.0.0.1)
 dev-certs:
 	@mkdir -p $(STATE_DIR)/certs
 	@if [ ! -f $(STATE_DIR)/certs/fullchain.pem ]; then \
-		openssl req -x509 -newkey rsa:2048 -nodes \
+		openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
 			-keyout $(STATE_DIR)/certs/privkey.pem \
 			-out $(STATE_DIR)/certs/fullchain.pem \
 			-days 3650 \
@@ -342,8 +374,8 @@ dev-certs:
 		echo "Dev TLS certs already in $(STATE_DIR)/certs"; \
 	fi
 
-# Background dev server (HTTP 8080; mail 993/143/465/587 — Madmail defaults, see `make dev-certs`)
-run-bg: build
+# Background dev server (HTTP 8080; mail 2525/1143/1025 from chatmail.toml.example)
+run-bg: build ensure-dev-config
 	@if [ -f $(PID_FILE) ] && kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
 		echo "madmail already running (pid $$(cat $(PID_FILE)))"; \
 	else \
@@ -519,7 +551,10 @@ help:
 	@echo "Admin UI:  edit $(ADMIN_WEB_DIR) → make build-with-admin-web → make restart"
 	@echo "Deploy:    push, push1 (unsigned), push2 (static+sign+upgrade), push-signed, sign (scripts/sign.sh), log1, log2 (scripts/deploy.sh)"
 	@echo "Incus:     incus-up (data/incus-vm), incus-down (purge container + volume + data); INCUS_ARGS='--rebuild|--with-webadmin'"
+	@echo "Installer: test-install-docker (compact debug build + isolated Unix provisioning E2E)"
 	@echo "Docker:    docker-up (data/docker-vm), docker-down (purge container + image + data); DOCKER_ARGS='--rebuild|--with-webadmin'"
+	@echo "           test-docker (workspace + landing tests in Docker, then install/mail/API/TURN; cleans up containers and volumes)"
+	@echo "           test-deltachat-docker (cmlxc mini + extensive real-client messaging), test-mini-docker, test-full-docker (both suites)"
 	@echo "Test:      test, test-unit, test-e2e, test-maintenance, test-integration, test-imap, test-turn, test-core-turn, test-full-cmlxc (madmail-v2), test-cmlxc-fullrun (cmdeploy+madmail-v2 fullrun), test-cmlxc-fullrun-madmail, test-deltachat-cmlxc, test-mini-cmlxc"
 	@echo "Quality:   check, lint, fmt, fmt-check, cov (unit-test coverage + browser), man, man-lint, man-check"
 	@echo "Init:      init (download iroh-relay $(IROH_RELAY_VERSION) into $(IROH_ASSETS)/)"
@@ -530,3 +565,7 @@ help:
 	@echo ""
 	@echo "Defaults: STATE_DIR=$(STATE_DIR) CONFIG=$(CONFIG)"
 	@echo "Push uses: BINARY_PUSH=$(BINARY_PUSH) (remote paths: scripts/deploy.sh)"
+
+.PHONY: test-postgres-restart-docker
+test-postgres-restart-docker:
+	bash tests/postgres-restart-docker.sh

@@ -38,6 +38,10 @@ pub const MESSAGE_RETENTION: &str = "__MESSAGE_RETENTION__";
 pub const HTTP_PROXY_ENABLED: &str = "__HTTP_PROXY_ENABLED__";
 pub const ADMIN_WEB_ENABLED: &str = "__ADMIN_WEB_ENABLED__";
 pub const WEBIMAP_ENABLED: &str = "__WEBIMAP_ENABLED__";
+pub const WEBSOCKET_BRIDGE_ENABLED: &str = "__WEBSOCKET_BRIDGE_ENABLED__";
+/// Public `/share` pages and contact slug URLs. Unset falls back to
+/// `enable_contact_sharing` in the config file.
+pub const CONTACT_SHARING_ENABLED: &str = "__CONTACT_SHARING_ENABLED__";
 pub const WEBSMTP_ENABLED: &str = "__WEBSMTP_ENABLED__";
 /// Comma/newline-separated browser origins allowed for WebIMAP/WebSMTP CORS (e.g. `http://127.0.0.1:5173`).
 pub const WEBMAIL_CORS_ORIGINS: &str = "__WEBMAIL_CORS_ORIGINS__";
@@ -47,6 +51,24 @@ pub const PUSH_ENABLED: &str = "__PUSH_ENABLED__";
 pub const PUSH_MODE: &str = "__PUSH_MODE__";
 pub const FEDERATION_POLICY: &str = "__FEDERATION_POLICY__";
 pub const FEDERATION_ENABLED: &str = "__FEDERATION_ENABLED__";
+/// Outbound `/mxdeliv` over TLS. `allow` (default when unset) or `block`.
+pub const FEDERATION_TRANSPORT_HTTPS: &str = "__FEDERATION_TRANSPORT_HTTPS__";
+/// Outbound `/mxdeliv` over plain HTTP. `allow` (default when unset) or `block`.
+pub const FEDERATION_TRANSPORT_HTTP: &str = "__FEDERATION_TRANSPORT_HTTP__";
+/// Outbound SMTP fallback. `allow` (default when unset) or `block`.
+pub const FEDERATION_TRANSPORT_SMTP: &str = "__FEDERATION_TRANSPORT_SMTP__";
+/// JSON object of per-destination transport overrides. A missing transport
+/// inherits the global `__FEDERATION_TRANSPORT_*__` mode. Empty deletes the key.
+pub const FEDERATION_TRANSPORT_DOMAINS: &str = "__FEDERATION_TRANSPORT_DOMAINS__";
+/// When `"true"`, unauthenticated inbound SMTP (port 25) accepts non-local RCPT
+/// (open-relay-class). Default off — file `allow_inbound_remote_rcpt` is the fallback
+/// when this key is unset.
+pub const ALLOW_INBOUND_REMOTE_RCPT: &str = "__ALLOW_INBOUND_REMOTE_RCPT__";
+/// When set, overrides the `alpn_imap` directive: serve IMAP on the HTTPS port.
+/// Unset falls back to the config file, so an untouched server behaves as before.
+pub const SHARED_PORT_IMAP: &str = "__SHARED_PORT_IMAP__";
+/// Same for `alpn_smtp` — submission on the HTTPS port.
+pub const SHARED_PORT_SMTP: &str = "__SHARED_PORT_SMTP__";
 
 // ── Port settings ────────────────────────────────────────────────────────────
 pub const SMTP_PORT: &str = "__SMTP_PORT__";
@@ -79,6 +101,10 @@ pub const SASL_LOCAL_ONLY: &str = "__SASL_LOCAL_ONLY__";
 pub const IROH_LOCAL_ONLY: &str = "__IROH_LOCAL_ONLY__";
 pub const HTTP_LOCAL_ONLY: &str = "__HTTP_LOCAL_ONLY__";
 pub const HTTPS_LOCAL_ONLY: &str = "__HTTPS_LOCAL_ONLY__";
+
+/// Operator-only JSON webhook settings, including the signing secret.
+/// Read/write only through `/admin/services/webhooks`; never expose as generic settings.
+pub const OPERATOR_WEBHOOKS: &str = "__OPERATOR_WEBHOOKS__";
 
 // ── Configuration settings ───────────────────────────────────────────────────
 pub const SMTP_HOSTNAME: &str = "__SMTP_HOSTNAME__";

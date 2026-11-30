@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::dkim::{DkimSigner, DKIM_SELECTOR};
 use chatmail_auth::normalize_username;
 use chatmail_config::QueueSettings;
 use chatmail_db::DbPool;
@@ -41,6 +42,8 @@ pub struct DeliveryContext {
     pub primary_domain: String,
     /// All domains accepted for local delivery (`$(local_domains)` + forms).
     pub local_domains: Vec<String>,
+    /// Outbound federation DKIM (selector `default`). `None` if key setup failed.
+    pub dkim: Option<Arc<DkimSigner>>,
 }
 
 static OUTBOUND_QUEUE: OnceCell<Arc<OutboundQueue>> = OnceCell::const_new();
@@ -51,6 +54,22 @@ pub async fn start_outbound_queue(
     state_dir: &std::path::Path,
     queue_settings: &QueueSettings,
 ) -> Result<Arc<OutboundQueue>> {
+    let mut ctx = ctx;
+    if ctx.dkim.is_none() {
+        match DkimSigner::load_or_create(state_dir, DKIM_SELECTOR, &ctx.primary_domain) {
+            Ok(signer) => {
+                info!(
+                    domain = %signer.domain,
+                    selector = %signer.selector,
+                    "DKIM signer ready for federation outbound"
+                );
+                ctx.dkim = Some(Arc::new(signer));
+            }
+            Err(e) => {
+                warn!(error = %e, "DKIM signer unavailable; federation mail will be unsigned");
+            }
+        }
+    }
     let config = QueueConfig::from_settings(state_dir, queue_settings);
     let queue = OutboundQueue::start(ctx, config).await?;
     let _ = OUTBOUND_QUEUE.set(Arc::clone(&queue));
@@ -112,6 +131,18 @@ impl DeliveryContext {
         recipients: &[String],
         data: &[u8],
     ) -> Result<()> {
+        self.submit_authenticated_from(mail_from, recipients, data, "smtp.submission")
+            .await
+    }
+
+    /// The shared delivery policy, with an operator notification path label.
+    pub async fn submit_authenticated_from(
+        &self,
+        mail_from: &str,
+        recipients: &[String],
+        data: &[u8],
+        path: &'static str,
+    ) -> Result<()> {
         self.state.check_message_size(data.len())?;
 
         let ingest_start = std::time::Instant::now();
@@ -121,7 +152,7 @@ impl DeliveryContext {
 
         for raw_rcpt in recipients {
             let rcpt = normalize_username(raw_rcpt)?;
-            self.state.quota.check_quota(&rcpt, data.len() as u64)?;
+            self.state.check_quota(&rcpt, data.len() as u64, path)?;
 
             if self.is_local(&rcpt) {
                 // Authenticated submission may deliver to any local address (SMTP AUTH parity).
@@ -181,6 +212,25 @@ impl DeliveryContext {
                     failed = outcome.failed.len(),
                     "partial local fan-out: some recipients did not receive the message"
                 );
+                // Do not report SMTP/WebSMTP success when any local recipient missed the
+                // message (#115). The client can retry; delivered recipients keep their copy.
+                info!(
+                    total_rcpts,
+                    local_n,
+                    remote_enqueued,
+                    delivered = outcome.delivered.len(),
+                    failed = outcome.failed.len(),
+                    rcpt_phase_ms = rcpt_phase.as_millis(),
+                    deliver_ms = deliver_ms.as_millis(),
+                    notify_ms = notify_start.elapsed().as_millis(),
+                    ingest_ms = ingest_start.elapsed().as_millis(),
+                    "authenticated submission fan-out timing"
+                );
+                return Err(ChatmailError::storage(format!(
+                    "local delivery failed for {} of {} recipient(s)",
+                    outcome.failed.len(),
+                    local_n
+                )));
             }
             info!(
                 total_rcpts,
@@ -235,11 +285,17 @@ impl DeliveryContext {
                     .any(|f| f.eq_ignore_ascii_case(&domain))
             }) {
                 for rcpt in rcpts {
-                    if !self.state.auth.local_recipient_allowed(&rcpt) {
+                    if !self
+                        .state
+                        .auth
+                        .local_recipient_allowed_or_db(&self.pool, &rcpt)
+                        .await
+                    {
                         debug!(rcpt = %rcpt, "silently dropped inbound local delivery");
                         continue;
                     }
-                    self.state.quota.check_quota(&rcpt, data.len() as u64)?;
+                    self.state
+                        .check_quota(&rcpt, data.len() as u64, "federation.inbound")?;
                     local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
                 }
             } else {
@@ -291,6 +347,12 @@ impl DeliveryContext {
                     failed = outcome.failed.len(),
                     "partial local fan-out: some recipients did not receive the message"
                 );
+                // Match authenticated path: never accept after a partial local miss (#115).
+                return Err(ChatmailError::storage(format!(
+                    "local delivery failed for {} of {} recipient(s)",
+                    outcome.failed.len(),
+                    outcome.delivered.len() + outcome.failed.len()
+                )));
             }
         }
         chatmail_db::record_inbound_delivery();
@@ -343,6 +405,7 @@ mod tests {
             state: Arc::clone(&app),
             primary_domain: "local.test".into(),
             local_domains: local_domains.clone(),
+            dkim: None,
         };
         start_outbound_queue(
             DeliveryContext {
@@ -350,6 +413,7 @@ mod tests {
                 state: Arc::clone(&app),
                 primary_domain: "local.test".into(),
                 local_domains: local_domains.clone(),
+                dkim: None,
             },
             dir.path(),
             &QueueSettings::default(),
@@ -384,6 +448,7 @@ mod tests {
                 state: Arc::clone(&app),
                 primary_domain: "local.test".into(),
                 local_domains,
+                dkim: None,
             },
             dir.path(),
             &QueueSettings::default(),
@@ -437,6 +502,7 @@ mod tests {
                 state: Arc::clone(&app),
                 primary_domain: "local.test".into(),
                 local_domains,
+                dkim: None,
             },
             dir.path(),
             &QueueSettings::default(),
@@ -466,6 +532,7 @@ mod tests {
                 state: Arc::clone(&app),
                 primary_domain: "local.test".into(),
                 local_domains,
+                dkim: None,
             },
             dir.path(),
             &QueueSettings::default(),
@@ -504,6 +571,7 @@ mod tests {
                 state: Arc::clone(&app),
                 primary_domain: "local.test".into(),
                 local_domains,
+                dkim: None,
             },
             dir.path(),
             &QueueSettings::default(),
@@ -540,6 +608,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inbound_delivery_reaches_secondary_and_existing_ipv6_mailboxes() {
+        let pool = init_memory_db().await.unwrap();
+        for user in ["user@c.com", "user@2001:db8::1"] {
+            chatmail_db::passwords::create_user(&pool, user, "bcrypt:x")
+                .await
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppState::new(dir.path(), pool.clone()));
+        let cfg = chatmail_config::parse_maddy_config(
+            "$(primary_domain) = b.com,c.com,2001:db8::1\n$(local_domains) = $(primary_domain)\n",
+        )
+        .unwrap();
+        let ctx = DeliveryContext {
+            pool: pool.clone(),
+            state: app.clone(),
+            primary_domain: "b.com".into(),
+            local_domains: cfg.effective_local_domains("b.com"),
+            dkim: None,
+        };
+        for cached in [false, true] {
+            if cached {
+                app.auth.hydrate(&pool).await.unwrap();
+            }
+            // SMTP and federation handlers normalize recipients before routing.
+            let recipients = ["user@c.com", "user@[2001:db8::1]"]
+                .iter()
+                .map(|addr| chatmail_auth::normalize_username(addr).unwrap())
+                .collect::<Vec<_>>();
+            ctx.route_message(
+                "sender@foreign.com",
+                &recipients,
+                b"From: sender@foreign.com\r\nTo: user@c.com\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        }
+        for user in ["user@c.com", "user@2001:db8::1"] {
+            assert_eq!(
+                chatmail_storage::list_inbox(&app.mailbox_store, user)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        assert!(
+            chatmail_storage::list_inbox(&app.mailbox_store, "user@[2001:db8::1]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// Local group delivery uses in-memory auth cache (no per-recipient DB lookups).
     #[tokio::test]
     async fn route_message_local_group_uses_auth_cache() {
@@ -561,6 +684,7 @@ mod tests {
             state: Arc::clone(&app),
             primary_domain: "local.test".into(),
             local_domains,
+            dkim: None,
         };
 
         let recipients: Vec<String> = (1..=60)

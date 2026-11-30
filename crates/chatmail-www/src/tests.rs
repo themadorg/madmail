@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use chatmail_config::{parse_maddy_config, AppConfig, RuntimeListeners};
-use chatmail_db::{init_memory_db, set_setting, settings_keys};
+use chatmail_db::{delete_setting, init_memory_db, set_setting, settings_keys};
 use chatmail_state::AppState;
 
 use crate::context_cache::WwwContextCache;
@@ -41,6 +41,8 @@ async fn www_index_renders() {
         smtp_addr: None,
         http_plain_addr: Some("0.0.0.0:8080".into()),
         http_tls_addr: None,
+        alpn_imap_on_https: false,
+        alpn_smtp_on_https: false,
     };
     let dir = tempfile::tempdir().unwrap();
     let cache = WwwContextCache::new();
@@ -61,6 +63,120 @@ async fn www_index_renders() {
     let html = engine.render("index.html", &ctx).unwrap();
     assert!(html.contains("Chat Server"));
     assert!(html.contains("main.css"));
+    assert!(ctx.PasswordSignupEnabled);
+    assert!(html.contains(r#"const passwordSignupEnabled = "true" === "true";"#));
+}
+
+/// #235: with registration open and JIT disabled, the page must create the
+/// account through `POST /new` instead of handing out a password-only login.
+#[tokio::test]
+async fn index_uses_new_api_when_jit_disabled() {
+    let pool = init_memory_db().await.unwrap();
+    set_setting(&pool, settings_keys::REGISTRATION_OPEN, "true")
+        .await
+        .unwrap();
+    set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "false")
+        .await
+        .unwrap();
+    let cfg = AppConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = WwwContextCache::new();
+    let ctx = build_context(&pool, &cfg, None, None, None, dir.path(), &cache)
+        .await
+        .unwrap();
+    assert!(ctx.RegistrationOpen);
+    assert!(!ctx.JitRegistrationEnabled);
+    assert!(!ctx.PasswordSignupEnabled);
+    let html = TemplateEngine::new().render("index.html", &ctx).unwrap();
+    assert!(html.contains(r#"const passwordSignupEnabled = "false" === "true";"#));
+    assert!(html.contains("fetch('/new'"));
+    assert!(html.contains("if (registrationOpen && passwordSignupEnabled)"));
+    assert!(html.contains("generate-btn"));
+}
+
+/// Invite-only: the page must not hand out a password-only login that would
+/// skip the token check.
+#[tokio::test]
+async fn index_uses_new_api_when_token_required() {
+    let pool = init_memory_db().await.unwrap();
+    set_setting(&pool, settings_keys::REGISTRATION_OPEN, "true")
+        .await
+        .unwrap();
+    set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "true")
+        .await
+        .unwrap();
+    set_setting(&pool, settings_keys::REGISTRATION_TOKEN_REQUIRED, "true")
+        .await
+        .unwrap();
+    let cfg = AppConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = WwwContextCache::new();
+    let ctx = build_context(&pool, &cfg, None, None, None, dir.path(), &cache)
+        .await
+        .unwrap();
+    assert!(ctx.RegistrationOpen);
+    assert!(ctx.JitRegistrationEnabled);
+    assert!(!ctx.PasswordSignupEnabled);
+}
+
+/// #235: the settings snapshot follows the database within seconds, but IMAP
+/// and SMTP read the sign-up gate from the auth cache until reload. Reopening
+/// registration (or enabling JIT) without a reload must not make the live page
+/// hand out credentials that the first login would refuse.
+#[tokio::test]
+async fn live_index_follows_auth_cache_gate_not_db() {
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    set_setting(&pool, settings_keys::JIT_REGISTRATION_ENABLED, "true")
+        .await
+        .unwrap();
+    set_setting(&pool, settings_keys::REGISTRATION_OPEN, "false")
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    app_state.auth.hydrate(&pool).await.unwrap();
+    assert!(!app_state.auth.jit_registration_enabled());
+
+    // `madmail registration open` without `madmail reload`.
+    set_setting(&pool, settings_keys::REGISTRATION_OPEN, "true")
+        .await
+        .unwrap();
+
+    let get_index = |app: axum::Router| async move {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+
+    let www = crate::WwwState::new(
+        pool.clone(),
+        Arc::clone(&app_state),
+        AppConfig::default(),
+        dir.path(),
+    );
+    let html = get_index(crate::www_router(www)).await;
+    assert!(html.contains(r#"const registrationOpen = "true" === "true";"#));
+    assert!(html.contains(r#"const passwordSignupEnabled = "false" === "true";"#));
+
+    // After reload the auth cache allows first login, and the page may make
+    // credentials in the browser again.
+    app_state.auth.hydrate(&pool).await.unwrap();
+    let www = crate::WwwState::new(pool, app_state, AppConfig::default(), dir.path());
+    let html = get_index(crate::www_router(www)).await;
+    assert!(html.contains(r#"const passwordSignupEnabled = "true" === "true";"#));
 }
 
 #[tokio::test]
@@ -560,7 +676,7 @@ async fn new_account_returns_dclogin_url_with_ssl_hints() {
 }
 
 #[tokio::test]
-async fn mail_autoconfig_omits_https_alpn_entry() {
+async fn mail_autoconfig_omits_https_alpn_when_not_configured() {
     use axum::body::to_bytes;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -602,6 +718,138 @@ async fn mail_autoconfig_omits_https_alpn_entry() {
     assert!(xml.contains("<port>993</port>"));
     assert!(xml.contains("<port>143</port>"));
     assert!(!xml.contains("<port>443</port>"));
+}
+
+/// P12-IT03: end to end — with `alpn_imap` / `alpn_smtp` configured, the served
+/// autoconfig XML offers 443 for both IMAP and submission, after the dedicated
+/// ports.
+#[tokio::test]
+async fn p12_it03_mail_autoconfig_advertises_https_alpn_when_configured() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.mail_domain = Some("example.org".into());
+    cfg.imap_tls_listen = Some("0.0.0.0:993".into());
+    cfg.submission_tls_listen = Some("0.0.0.0:465".into());
+    cfg.http_tls_listen = Some("0.0.0.0:443".into());
+    cfg.alpn_imap = Some("imap".into());
+    cfg.alpn_smtp = Some("smtp".into());
+
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    app_state.shared_port.set_imap(true);
+    app_state.shared_port.set_smtp(true);
+    app_state.listener_ports.set_runtime(
+        "0.0.0.0:25",
+        None,
+        Some("0.0.0.0:993".into()),
+        None,
+        Some("0.0.0.0:465".into()),
+        None,
+        Some("0.0.0.0:443".into()),
+    );
+
+    let app = crate::www_router(crate::WwwState::new(pool, app_state, cfg, dir.path()));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/autoconfig/mail/config-v1.1.xml")
+                .header("host", "example.org")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let xml = String::from_utf8_lossy(&bytes);
+    assert!(xml.contains("<port>993</port>"));
+    assert!(xml.contains("<port>465</port>"));
+    assert_eq!(xml.matches("<port>443</port>").count(), 2);
+}
+
+/// P12-IT10: what we advertise to clients follows the live toggle.
+///
+/// Autoconfig is the half that is easy to forget when a protocol is switched off:
+/// a client that keeps being told to use 443 would go on dialling a port that no
+/// longer serves it. The handler therefore reads the flags rather than a snapshot
+/// taken at boot, and this drives the real served XML to prove it.
+#[tokio::test]
+async fn p12_it10_autoconfig_follows_the_live_shared_port_toggle() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.mail_domain = Some("example.org".into());
+    cfg.imap_tls_listen = Some("0.0.0.0:993".into());
+    cfg.submission_tls_listen = Some("0.0.0.0:465".into());
+    cfg.http_tls_listen = Some("0.0.0.0:443".into());
+    cfg.alpn_imap = Some("imap".into());
+    cfg.alpn_smtp = Some("smtp".into());
+
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    app_state.listener_ports.set_runtime(
+        "0.0.0.0:25",
+        None,
+        Some("0.0.0.0:993".into()),
+        None,
+        Some("0.0.0.0:465".into()),
+        None,
+        Some("0.0.0.0:443".into()),
+    );
+    let app = crate::www_router(crate::WwwState::new(
+        pool,
+        Arc::clone(&app_state),
+        cfg,
+        dir.path(),
+    ));
+
+    let fetch = |app: axum::Router| async move {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/autoconfig/mail/config-v1.1.xml")
+                    .header("host", "example.org")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    app_state.shared_port.set_imap(true);
+    app_state.shared_port.set_smtp(true);
+    assert_eq!(
+        fetch(app.clone()).await.matches("<port>443</port>").count(),
+        2,
+        "both protocols advertised while enabled"
+    );
+
+    app_state.shared_port.set_imap(false);
+    let xml = fetch(app.clone()).await;
+    assert_eq!(
+        xml.matches("<port>443</port>").count(),
+        1,
+        "the disabled protocol must stop being advertised"
+    );
+
+    app_state.shared_port.set_smtp(false);
+    let xml = fetch(app).await;
+    assert!(
+        !xml.contains("<port>443</port>"),
+        "nothing on 443 once both are off"
+    );
+    assert!(xml.contains("<port>993</port>"), "dedicated ports remain");
 }
 
 /// Contact sharing: POST /share persists to sharing.db; GET /{slug} renders contact page.
@@ -769,6 +1017,137 @@ async fn contact_sharing_rejects_multipart_form() {
     );
 }
 
+/// A database override gates public pages immediately and leaves sharing.db in place.
+#[tokio::test]
+async fn contact_sharing_override_hides_pages_without_deleting_links() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use chatmail_db::{get_sharing_contact, init_sharing_db};
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.enable_contact_sharing = false;
+    cfg.mail_domain = Some("share.test".into());
+    let sharing_db = dir.path().join("sharing.db");
+
+    let app = crate::www_router(crate::WwwState::new(
+        pool.clone(),
+        Arc::new(AppState::new(dir.path(), pool.clone())),
+        cfg.clone(),
+        dir.path(),
+    ));
+
+    let hidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/share")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !sharing_db.exists(),
+        "a disabled GET must not create sharing.db"
+    );
+
+    set_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED, "true")
+        .await
+        .unwrap();
+    let form = "url=https%3A%2F%2Fi.delta.chat%2F%23ABCDEF0123456789%26name%3DTest&name=Alice&slug=alicepage";
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/share")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+
+    set_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED, "false")
+        .await
+        .unwrap();
+    for uri in ["/share", "/alicepage"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    let rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/share")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+
+    let sharing_pool = init_sharing_db(&sharing_db).await.unwrap();
+    let row = get_sharing_contact(&sharing_pool, "alicepage")
+        .await
+        .unwrap()
+        .expect("saved link");
+    assert_eq!(row.name, "Alice");
+
+    // Same files and pool, new process state: the saved disable still wins over config.
+    cfg.enable_contact_sharing = true;
+    let restarted = crate::www_router(crate::WwwState::new(
+        pool.clone(),
+        Arc::new(AppState::new(dir.path(), pool.clone())),
+        cfg.clone(),
+        dir.path(),
+    ));
+    let still_hidden = restarted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/alicepage")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_hidden.status(), StatusCode::NOT_FOUND);
+
+    delete_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED)
+        .await
+        .unwrap();
+    let restored = restarted
+        .oneshot(
+            Request::builder()
+                .uri("/alicepage")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::OK);
+    let page = to_bytes(restored.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("Alice"));
+}
+
 /// Dev browser access (WebIMAP + WebSMTP) also applies CORS to `POST /new` / OPTIONS.
 #[tokio::test]
 async fn new_account_cors_reflects_origin_when_browser_access_enabled() {
@@ -835,4 +1214,382 @@ async fn new_account_cors_reflects_origin_when_browser_access_enabled() {
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(v.get("email").and_then(|e| e.as_str()).is_some());
+}
+
+#[test]
+fn database_docs_are_v2_sqlite_or_postgres() {
+    for src in [
+        include_str!("../www-src/docs/en/database.html"),
+        include_str!("../www-src/docs/es/database.html"),
+        include_str!("../www-src/docs/fa/database.html"),
+        include_str!("../www-src/docs/ru/database.html"),
+        include_str!("../www-src/database_docs.html"),
+    ] {
+        assert!(
+            src.contains("sqlite-to-postgres"),
+            "in-server database docs must mention the copy CLI"
+        );
+        assert!(
+            !src.contains("now supports <strong>GORM</strong>"),
+            "GORM is Go-era copy, not v2"
+        );
+        assert!(
+            !src.contains("tcp(localhost:3306)"),
+            "MySQL DSN must not be documented as a backend"
+        );
+    }
+    let translations = include_str!("../www-src/translations.js");
+    assert!(!translations.contains("PostgreSQL and MySQL"));
+}
+
+#[tokio::test]
+async fn registration_uses_each_configured_browser_domain_and_authenticates() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = parse_maddy_config("$(primary_domain) = b.com,c.com,1.1.1.1,2001:db8::1\n$(local_domains) = $(primary_domain)\n").unwrap();
+    let state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    state.auth.hydrate(&pool).await.unwrap();
+    let router = crate::www_router(crate::WwwState::new(
+        pool.clone(),
+        state.clone(),
+        cfg.clone(),
+        dir.path(),
+    ));
+    let auth = chatmail_auth::AuthContext {
+        pool: pool.clone(),
+        state,
+        primary_domain: "b.com".into(),
+        jit_domain: cfg.effective_jit_domain("b.com"),
+        credential_policy: cfg.credential_policy(),
+    };
+    let cache = WwwContextCache::new();
+    for (host, expected) in [
+        ("b.com", "b.com"),
+        ("c.com:8080", "c.com"),
+        ("1.1.1.1:8080", "[1.1.1.1]"),
+        ("foreign.com", "b.com"),
+        ("b.com,c.com,1.1.1.1,2001:db8::1", "b.com"),
+        ("[2001:db8::1]:8080", "2001:db8::1"),
+    ] {
+        let ctx = build_context(&pool, &cfg, None, Some(host), None, dir.path(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(ctx.MailDomain, expected);
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/new")
+                    .header("host", host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let email = data["email"].as_str().unwrap();
+        let password = data["password"].as_str().unwrap();
+        assert!(email.ends_with(&format!("@{expected}")), "{email}");
+        assert!(chatmail_db::passwords::user_exists(&pool, email)
+            .await
+            .unwrap());
+        chatmail_auth::authenticate(&auth, email, password)
+            .await
+            .unwrap();
+        if expected == "2001:db8::1" {
+            let bracketed = email.replace("@2001:db8::1", "@[2001:db8::1]");
+            chatmail_auth::authenticate(&auth, &bracketed, password)
+                .await
+                .unwrap();
+            assert!(!chatmail_db::passwords::user_exists(&pool, &bracketed)
+                .await
+                .unwrap());
+            assert!(auth.state.auth.local_recipient_allowed(&bracketed));
+        }
+    }
+    for domain in ["b.com", "c.com", "[1.1.1.1]"] {
+        chatmail_auth::authenticate(&auth, &format!("jituser1@{domain}"), "longpassword1")
+            .await
+            .unwrap();
+    }
+    assert!(
+        chatmail_auth::authenticate(&auth, "jituser1@foreign.com", "longpassword1")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ipv6_existing_bare_account_is_shared_by_page_new_and_login() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = parse_maddy_config("$(primary_domain) = 2001:db8::1\n$(local_domains) = $(primary_domain) [2001:db8::1] 2001:db8::1\n").unwrap();
+    let hash = chatmail_auth::hash_password("longpassword1").unwrap();
+    chatmail_db::passwords::create_user(&pool, "existing@2001:db8::1", &hash)
+        .await
+        .unwrap();
+    let state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    let auth = chatmail_auth::AuthContext {
+        pool: pool.clone(),
+        state: state.clone(),
+        primary_domain: "2001:db8::1".into(),
+        jit_domain: cfg.effective_jit_domain("2001:db8::1"),
+        credential_policy: cfg.credential_policy(),
+    };
+    // Cold DB login must use the existing row even through the bracketed spelling.
+    chatmail_auth::authenticate(&auth, "existing@[2001:db8::1]", "longpassword1")
+        .await
+        .unwrap();
+    state.auth.hydrate(&pool).await.unwrap();
+    chatmail_auth::authenticate(&auth, "existing@[2001:db8::1]", "longpassword1")
+        .await
+        .unwrap();
+    assert!(
+        chatmail_auth::authenticate(&auth, "existing@[2001:db8::1]", "wrongpassword1")
+            .await
+            .is_err()
+    );
+    let router = crate::www_router(crate::WwwState::new(pool.clone(), state, cfg, dir.path()));
+    let page = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("host", "[2001:db8::1]:8080")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("REGISTRATION_DOMAIN = \"2001:db8::1\""),
+        "{html}"
+    );
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/new")
+                .header("host", "[2001:db8::1]:8080")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let email = data["email"].as_str().unwrap();
+    assert!(email.ends_with("@2001:db8::1"));
+    chatmail_auth::authenticate(
+        &auth,
+        &email.replace("@2001:db8::1", "@[2001:db8::1]"),
+        data["password"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows = chatmail_db::passwords::list_all_credentials(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(user, _)| user.ends_with("@2001:db8::1")));
+}
+
+#[tokio::test]
+async fn documentation_follows_admin_language_even_with_reader_query() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for language in ["fa", "en", "ru", "es"] {
+        set_setting(&pool, settings_keys::LANGUAGE, language)
+            .await
+            .unwrap();
+        let app = Arc::new(AppState::new(dir.path(), pool.clone()));
+        let router = crate::www_router(crate::WwwState::new(
+            pool.clone(),
+            app,
+            AppConfig::default(),
+            dir.path(),
+        ));
+        for uri in [
+            "/docs/database",
+            "/docs/database?lang=en",
+            "/docs/database?lang=fa",
+            "/docs/",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                html.contains(&format!("lang=\"{language}\"")),
+                "{uri}: {language}"
+            );
+            assert!(!html.contains("document-languages"));
+        }
+    }
+}
+
+#[test]
+fn every_page_declares_the_favicon_and_the_colour_mode_control() {
+    let mut checked = 0;
+    for path in crate::assets::WwwAssets::iter() {
+        if !path.ends_with(".html") {
+            continue;
+        }
+        // app.html is the web client's own page, with its own head and control.
+        if path == "app.html" {
+            continue;
+        }
+        let file = crate::assets::WwwAssets::get(&path).expect("embedded page");
+        let src = String::from_utf8_lossy(&file.data);
+        assert!(
+            src.contains("rel=\"icon\""),
+            "{} does not declare a favicon",
+            path
+        );
+        assert!(
+            src.contains("class=\"mode-button\""),
+            "{} does not carry the colour mode control",
+            path
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no embedded pages were checked");
+}
+
+/// The icon paths are copied Lucide artwork, some of it Feather-derived, so both
+/// notices ship in every page that carries them. Keyed on the artwork rather than
+/// on a list of pages: adding the control somewhere new without its notice fails
+/// here instead of shipping.
+#[test]
+fn every_page_with_the_icons_carries_their_licence_notices() {
+    let mut checked = 0;
+    for path in crate::assets::WwwAssets::iter() {
+        if !path.ends_with(".html") {
+            continue;
+        }
+        let file = crate::assets::WwwAssets::get(&path).expect("embedded page");
+        let src = String::from_utf8_lossy(&file.data);
+        if !src.contains("class=\"mi-auto\"") {
+            continue;
+        }
+        assert!(
+            src.contains("Copyright (c) 2026 Lucide Icons and Contributors"),
+            "{} carries the icons without the Lucide copyright notice",
+            path
+        );
+        assert!(
+            src.contains("Permission to use, copy, modify, and/or distribute"),
+            "{} carries the icons without the ISC permission notice",
+            path
+        );
+        assert!(
+            src.contains("Copyright (c) 2013-present Cole Bemis"),
+            "{} carries the icons without the Feather copyright notice",
+            path
+        );
+        assert!(
+            src.contains("Permission is hereby granted, free of charge"),
+            "{} carries the icons without the MIT permission notice",
+            path
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no pages with the icons were checked");
+}
+
+#[test]
+fn logo_begins_with_its_xml_declaration() {
+    let file = crate::assets::WwwAssets::get("logo.svg").expect("logo.svg is embedded");
+    let src = String::from_utf8_lossy(&file.data);
+    assert!(
+        src.starts_with("<?xml"),
+        "an XML declaration must be the first thing in the document; with anything \
+         before it browsers reject the file and the favicon silently fails to render"
+    );
+}
+
+#[test]
+fn the_colour_mode_bootstrap_is_identical_in_every_copy() {
+    const OPEN: &str = "\n(function () {\n";
+    const CLOSE: &str = "\n})();\n";
+    const COPIES: [&str; 5] = [
+        "main.js",
+        "docker_docs.html",
+        "relay_docs.html",
+        "docs/fa/docker.html",
+        "docs/fa/relay.html",
+    ];
+    let mut first: Option<String> = None;
+    for path in COPIES {
+        let file = crate::assets::WwwAssets::get(path).expect("embedded copy");
+        let src = String::from_utf8_lossy(&file.data).into_owned();
+        assert_eq!(
+            src.matches(OPEN).count(),
+            1,
+            "{} does not contain exactly one bootstrap",
+            path
+        );
+        let start = src.find(OPEN).expect("bootstrap start");
+        let end = src[start..].find(CLOSE).expect("bootstrap end") + start + CLOSE.len();
+        let block = src[start..end].to_string();
+        match &first {
+            None => first = Some(block),
+            Some(expected) => assert_eq!(
+                expected, &block,
+                "{} has drifted from the copy in main.js",
+                path
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_colour_mode_bootstrap_sets_both_classes() {
+    let file = crate::assets::WwwAssets::get("main.js").expect("main.js is embedded");
+    let src = String::from_utf8_lossy(&file.data);
+    for needle in [
+        "classList.toggle('dark'",
+        "classList.toggle('light'",
+        "madmail-light",
+        "prefers-color-scheme: dark",
+        "--default-mode",
+    ] {
+        assert!(
+            src.contains(needle),
+            "the bootstrap no longer contains {}; selecting light stops working \
+             if .light is not applied alongside .dark",
+            needle
+        );
+    }
 }

@@ -15,17 +15,25 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+/// HTTP connection was terminated by Madmail's TLS listener.
+#[derive(Clone, Copy)]
+pub struct SecureHttp;
+
 pub mod auth;
 pub mod events;
 pub mod federation_size;
+pub mod federation_transport;
 pub mod flusher;
+pub mod inbound_remote_rcpt;
 pub mod listener_ports;
 pub mod message_size;
 pub mod policy;
 pub mod quota;
 pub mod reload;
+pub mod shared_port;
 pub mod silent_dismiss;
 pub mod tracker;
+pub mod webhooks;
 
 use std::sync::Arc;
 
@@ -40,12 +48,20 @@ use tokio::sync::Mutex;
 pub use auth::AuthCache;
 pub use events::{EventBus, NewMessageEvent};
 pub use federation_size::FederationSizeLimit;
+pub use federation_transport::{
+    check_domain_overrides_writable, domain_overrides_json, load_domain_overrides,
+    load_transport_policy, normalize_transport_domain, parse_override_mode, parse_transport_mode,
+    set_transport_mode, update_domain_transports, DomainTransportOverride,
+    FederationTransportPolicy, TransportName, TransportPolicy, ALL_BLOCKED_REASON, INHERIT,
+};
 pub use flusher::{flush_federation_stats, flush_modseq, start_flusher, FlusherHandle};
+pub use inbound_remote_rcpt::InboundRemoteRcptFlag;
 pub use listener_ports::{ListenerPorts, ListenerPortsStore};
 pub use message_size::MessageSizeLimit;
 pub use policy::{FederationPolicyCache, PolicyMode};
 pub use quota::QuotaCache;
 pub use reload::{ReloadRequest, ReloadScope};
+pub use shared_port::SharedPortFlags;
 pub use silent_dismiss::FederationSilentDismissCache;
 pub use tracker::{FederationTracker, ServerStat};
 
@@ -58,13 +74,21 @@ pub struct AppState {
     pub quota: Arc<QuotaCache>,
     pub federation_tracker: Arc<FederationTracker>,
     pub federation_policy: Arc<FederationPolicyCache>,
+    /// Outbound HTTPS / plain HTTP / SMTP allow-block. Default allows all three.
+    pub federation_transport: Arc<FederationTransportPolicy>,
     pub federation_silent_dismiss: Arc<FederationSilentDismissCache>,
+    /// When true, inbound port 25 may accept non-local RCPT (open-relay-class). Default off.
+    pub inbound_remote_rcpt: Arc<InboundRemoteRcptFlag>,
     pub mailbox_store: Arc<MailboxStore>,
     pub events: Arc<EventBus>,
     /// FCM/APNS wake-up via Delta Chat notification proxy.
     pub push: Arc<PushNotifier>,
+    /// Operator-only account/quota metadata notifications.
+    pub webhooks: webhooks::OperatorWebhooks,
     /// Bound listener ports (IMAP, etc.) for admin status / `ss` probes.
     pub listener_ports: Arc<ListenerPortsStore>,
+    /// Which mail protocols the HTTPS port also serves (admin-toggleable).
+    pub shared_port: Arc<SharedPortFlags>,
     /// Per-user mutexes so concurrent JIT logins coalesce on one DB create.
     pub jit_flights: Arc<DashMap<String, Arc<Mutex<()>>>>,
 }
@@ -96,7 +120,7 @@ impl AppState {
     ) -> Self {
         let state_dir = state_dir.as_ref().to_path_buf();
         let queue_dir = state_dir.join("pending_notifications");
-        let push = Arc::new(PushNotifier::new(pool, queue_dir, None));
+        let push = Arc::new(PushNotifier::new(pool.clone(), queue_dir, None));
         Self {
             auth: Arc::new(AuthCache::new()),
             message_size: Arc::new(MessageSizeLimit::new(config)),
@@ -104,7 +128,10 @@ impl AppState {
             quota: Arc::new(QuotaCache::new(default_quota_bytes)),
             federation_tracker: Arc::new(FederationTracker::new()),
             federation_policy: Arc::new(FederationPolicyCache::new()),
+            federation_transport: Arc::new(FederationTransportPolicy::new()),
             federation_silent_dismiss: Arc::new(FederationSilentDismissCache::new()),
+            inbound_remote_rcpt: Arc::new(InboundRemoteRcptFlag::new(config)),
+            shared_port: Arc::new(SharedPortFlags::new(config)),
             mailbox_store: Arc::new(MailboxStore::with_policy(
                 state_dir,
                 StoragePolicy::from_config(
@@ -114,6 +141,7 @@ impl AppState {
             )),
             events: Arc::new(EventBus::new()),
             push,
+            webhooks: webhooks::OperatorWebhooks::new(pool),
             listener_ports: Arc::new(ListenerPortsStore::new()),
             jit_flights: Arc::new(DashMap::new()),
         }
@@ -125,6 +153,16 @@ impl AppState {
             .entry(user.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Keep quota policy unchanged while enqueueing metadata on rejection.
+    pub fn check_quota(&self, user: &str, incoming: u64, path: &'static str) -> Result<()> {
+        let result = self.quota.check_quota(user, incoming);
+        if let Err(chatmail_types::ChatmailError::QuotaExceeded { used, max, .. }) = &result {
+            self.webhooks
+                .quota_exceeded(user, *used, *max, incoming, path);
+        }
+        result
     }
 
     pub fn check_message_size(&self, len: usize) -> Result<()> {
@@ -151,12 +189,16 @@ impl AppState {
     }
 
     pub async fn hydrate(&self, pool: &DbPool, config: &AppConfig) -> Result<()> {
+        self.webhooks.hydrate().await?;
         self.auth.hydrate(pool).await?;
         self.message_size.hydrate(pool, config).await?;
         self.federation_size.hydrate(pool, config).await?;
         self.quota.hydrate(pool, &self.mailbox_store).await?;
         self.federation_policy.hydrate(pool).await?;
+        self.federation_transport.hydrate(pool).await?;
         self.federation_silent_dismiss.hydrate(pool).await?;
+        self.inbound_remote_rcpt.hydrate(pool, config).await?;
+        self.shared_port.hydrate(pool, config).await?;
         self.federation_tracker.hydrate(pool).await?;
         // Seed durable INBOX modseq so change-ids stay monotonic across restarts.
         for (user, modseq) in chatmail_db::load_all_modseq(pool).await? {

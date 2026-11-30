@@ -17,7 +17,7 @@
 
 //! TLS certificate issuance for madmail-v2 (Madmail-compatible paths).
 //!
-//! - **self_signed** — local/IP testing (`/var/lib/<binary>/certs/`)
+//! - **self_signed** — local/IP testing (`/var/lib/<binary>/certs/`), ECDSA P-256
 //! - **autocert** — Let's Encrypt via HTTP-01 (`madmail certificate get|regenerate`)
 //! - **IP autocert** — Let's Encrypt short-lived profile (~6 days) for public IPs
 
@@ -28,7 +28,7 @@ mod obtain_ip;
 mod self_signed;
 mod status;
 
-pub use acme_common::resolve_domain_to_public_ip;
+pub use acme_common::{prefer_public_ip_for_install, resolve_domain_to_public_ip};
 pub use obtain::{
     cert_needs_renewal, obtain_certificate, parse_http_listen, ObtainOptions,
     DNS_CERT_RENEW_WITHIN_DAYS,
@@ -37,7 +37,7 @@ pub use obtain_ip::{
     is_public_ip, obtain_ip_certificate, parse_public_ip, IP_CERT_RENEW_WITHIN_DAYS,
     LETS_ENCRYPT_SHORTLIVED_PROFILE,
 };
-pub use self_signed::generate_self_signed;
+pub use self_signed::{generate_self_signed, self_signed_pems};
 pub use status::{read_certificate_info, CertIssuerKind, CertificateInfo};
 
 /// Whether `domain` is suitable for Let's Encrypt DNS identifiers.

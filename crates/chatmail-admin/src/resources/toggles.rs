@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 
-use chatmail_db::{get_bool_setting, set_setting, settings_keys, DbPool};
+use chatmail_db::{get_bool_setting, get_setting, set_setting, settings_keys, DbPool};
 use chatmail_state::{ReloadRequest, ReloadScope};
 
 use super::{status_storage::db_err, AdminResult};
@@ -47,17 +47,76 @@ pub async fn jit(st: &AdminState, method: &str, body: &Value) -> AdminResult {
     .await
 }
 
+pub async fn contact_sharing(st: &AdminState, method: &str, body: &Value) -> AdminResult {
+    match method {
+        "GET" => Ok((200, Some(contact_sharing_body(st).await?))),
+        "POST" => {
+            let req: ActionBody = serde_json::from_value(body.clone())
+                .map_err(|e| (400, format!("invalid body: {e}")))?;
+            let on = match req.action.to_ascii_lowercase().as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err((400, "action must be enable or disable".into())),
+            };
+            set_setting(
+                &st.pool,
+                settings_keys::CONTACT_SHARING_ENABLED,
+                if on { "true" } else { "false" },
+            )
+            .await
+            .map_err(db_err)?;
+            Ok((200, Some(contact_sharing_body(st).await?)))
+        }
+        _ => Err((405, format!("method {method} not allowed"))),
+    }
+}
+
+async fn contact_sharing_body(st: &AdminState) -> Result<Value, (u16, String)> {
+    let stored = get_setting(&st.pool, settings_keys::CONTACT_SHARING_ENABLED)
+        .await
+        .map_err(db_err)?;
+    let config_enabled = st.file_config.enable_contact_sharing;
+    let enabled = get_bool_setting(
+        &st.pool,
+        settings_keys::CONTACT_SHARING_ENABLED,
+        config_enabled,
+    )
+    .await
+    .map_err(db_err)?;
+    let source = if stored.is_some() {
+        "database"
+    } else {
+        "config"
+    };
+    Ok(json!({
+        "status": if enabled { "enabled" } else { "disabled" },
+        "enabled": enabled,
+        "source": source,
+        "config_enabled": config_enabled,
+        "reload_required": false,
+        "file_change_requires_restart": source == "config",
+    }))
+}
+
+pub async fn websocket_bridge(st: &AdminState, method: &str, body: &Value) -> AdminResult {
+    if method == "GET" {
+        let on = get_bool_setting(
+            &st.pool,
+            settings_keys::WEBSOCKET_BRIDGE_ENABLED,
+            st.file_config.websocket_bridge_enabled,
+        )
+        .await
+        .map_err(db_err)?;
+        return Ok((
+            200,
+            Some(json!({"status": if on {"enabled"} else {"disabled"}})),
+        ));
+    }
+    service_bool(st, method, body, settings_keys::WEBSOCKET_BRIDGE_ENABLED).await
+}
+
 pub async fn service_bool(st: &AdminState, method: &str, body: &Value, key: &str) -> AdminResult {
     let mut res = toggle_setting(&st.pool, method, body, key, "enabled", "disabled").await?;
-    if method == "POST" && key == chatmail_db::settings_keys::ADMIN_WEB_ENABLED {
-        if let Some(body) = &res.1 {
-            if body.get("status").and_then(|v| v.as_str()) == Some("enabled") {
-                chatmail_admin_web::ensure_default_admin_web_path(&st.file_config, &st.pool)
-                    .await
-                    .map_err(|e| (500, e.to_string()))?;
-            }
-        }
-    }
     if method == "POST"
         && (key == chatmail_db::settings_keys::TURN_ENABLED
             || key == chatmail_db::settings_keys::IROH_ENABLED
@@ -130,9 +189,13 @@ fn reload_send_err(err: tokio::sync::mpsc::error::TrySendError<ReloadRequest>) -
 async fn registration_toggle(pool: &DbPool, method: &str, body: &Value) -> AdminResult {
     match method {
         "GET" => {
-            let open = get_bool_setting(pool, settings_keys::REGISTRATION_OPEN, false)
-                .await
-                .map_err(db_err)?;
+            let open = get_bool_setting(
+                pool,
+                settings_keys::REGISTRATION_OPEN,
+                chatmail_db::REGISTRATION_OPEN_DEFAULT,
+            )
+            .await
+            .map_err(db_err)?;
             let status = if open { "open" } else { "closed" };
             Ok((200, Some(json!({ "status": status }))))
         }

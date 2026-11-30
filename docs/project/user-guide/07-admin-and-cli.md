@@ -1,5 +1,7 @@
 # Admin Interface and Command Line Tools
 
+Configuration precedence is **environment → explicit file setting → database → defaults**. A `CHATMAIL_*` variable, a `.conf` `settings { }` entry, or a top-level TOML setting protects its value from database-backed commands. Listener lines and other module directives are file defaults these commands override. File/environment changes require restart. See [configuration sources and migration](../../guide/configuration.md).
+
 Once your chatmail server is running, you will spend most of your time in the admin tools.
 
 There are two main ways to manage a server:
@@ -9,7 +11,22 @@ There are two main ways to manage a server:
 
 Both talk to the same underlying system.
 
+The application database defaults to SQLite (`credentials.db` / `chatmail.db`). PostgreSQL is optional — [PostgreSQL operator guide](./18-postgres.md). Copy an existing SQLite application database with `madmail db sqlite-to-postgres`; changing `driver` alone does not move rows.
+
 One particularly useful CLI command for production servers is `madmail upgrade` (see the Quick Start guide for how signed binary upgrades work).
+
+## Installation and host repair
+
+The [full CLI index](../../guide/cli/README.md) documents operator commands.
+For installation, use the [complete `install` reference](../../guide/cli/install.md):
+`--system` provisions a Unix service even at custom paths; `--local` bootstraps
+application files without host provisioning. `--user-only` repairs an existing
+account and permissions; `--systemd-only` replaces its unit and reloads systemd.
+Repair modes preserve application file contents and never start services.
+
+Use the [Quick Setup examples](02-quick-start.md#custom-paths-and-targeted-repair)
+and [repair prerequisites](../../guide/cli/install.md#repair-only-the-service-account-or-systemd-unit).
+Full install rewrites configuration; skip flags do not make it a targeted repair.
 
 ## The Web Admin Dashboard
 
@@ -350,6 +367,58 @@ https://your-server/admin-panel-abc987/
 ```
 
 Using non-default paths makes automated attacks and casual discovery much harder.
+
+## Operator webhooks
+
+In **Services → Operator webhooks**, configure an HTTPS receiver, optionally set
+an HMAC signing secret, enable account registration and/or quota alerts, then
+save and enable the service. It is off by default. Leave the secret field blank
+to keep the current key; use **Remove the current secret** to clear it. The key
+is never shown back to the browser. **Send test webhook** uses saved settings and
+shows delivery counters, including failed attempts and capacity drops.
+
+Registrations from JIT login, `/new`, or the admin account API report username,
+time, and source. Host-side CLI account creation does not emit these runtime
+events. Quota alerts report username, usage, limit, incoming size, and
+rejection path; repeated rejections for one user coalesce for one hour. Neither
+payload contains a password or message body. The URL and settings are operator
+only, never displayed on public registration pages.
+
+The authenticated RPC resource is `/admin/services/webhooks`: GET reads settings,
+PUT makes partial updates, and POST with `{"action":"test"}` tests the receiver.
+For example, send this envelope to your configured admin API path:
+
+```json
+{
+  "method": "PUT",
+  "resource": "/admin/services/webhooks",
+  "headers": { "Authorization": "Bearer <admin-token>" },
+  "body": {
+    "enabled": true,
+    "url": "https://hooks.example.org/madmail",
+    "secret": "<signing-key>",
+    "event_user_registered": true,
+    "event_quota_exceeded": true,
+    "timeout_seconds": 5,
+    "retry_attempts": 2
+  }
+}
+```
+
+Receivers verify `X-Madmail-Signature: sha256=<hex>` as HMAC-SHA256 over the raw
+JSON request body. Protect the receiver and signing key, validate the signed
+Unix timestamp, and handle retries without duplicating automation. HTTP is
+permitted only for loopback testing; production receivers use HTTPS.
+
+Settings persist in the DB and take effect immediately. Delivery is asynchronous
+and bounded so a slow receiver does not block mail or login. This is a best-effort
+notification service: pending events and dedup state do not survive a process
+restart, and overload can drop alerts. Counters are runtime state. See the
+[design and delivery contract](../../TDD/25-operator-webhooks.md) for retry,
+payload and security details.
+
+For complete API examples and troubleshooting, see the
+[operator webhook guide](../../guide/operator-webhooks.md).
 
 ## Next
 

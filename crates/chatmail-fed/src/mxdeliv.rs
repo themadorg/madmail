@@ -21,6 +21,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use chatmail_auth::normalize_username;
 use chatmail_db::{is_federation_sender_blocked, DbPool};
 use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::AppState;
@@ -28,6 +29,15 @@ use chatmail_storage::deliver_local_messages;
 use chatmail_types::ChatmailError;
 
 use crate::security::recipient_matches_server;
+
+/// Normalize envelope addresses for /mxdeliv (same rules as SMTP login).
+///
+/// Uses [`chatmail_auth::normalize_username`] so bare IPv4 domains become
+/// `user@[1.2.3.4]` and match registration / maildir paths. Malformed values
+/// become `None` and are dropped by the caller.
+fn normalize_addr(raw: &str) -> Option<String> {
+    normalize_username(raw).ok()
+}
 
 #[derive(Clone)]
 pub struct FedState {
@@ -44,7 +54,7 @@ pub fn mxdeliv_http_status(err: &ChatmailError) -> StatusCode {
         ChatmailError::EncryptionNeeded(_) => StatusCode::FORBIDDEN,
         ChatmailError::QuotaExceeded { .. } => StatusCode::INSUFFICIENT_STORAGE,
         ChatmailError::MessageTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        ChatmailError::Protocol(_) => StatusCode::BAD_REQUEST,
+        ChatmailError::Protocol(_) | ChatmailError::UnauthorizedSender => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -66,7 +76,7 @@ fn status_body(err: &ChatmailError) -> &'static str {
         ChatmailError::EncryptionNeeded(_) => "Encryption Needed: Invalid Unencrypted Mail",
         ChatmailError::QuotaExceeded { .. } => "quota",
         ChatmailError::MessageTooLarge => "message too large",
-        ChatmailError::Protocol(_) => "bad request",
+        ChatmailError::Protocol(_) | ChatmailError::UnauthorizedSender => "bad request",
         _ => "error",
     }
 }
@@ -76,10 +86,16 @@ async fn handle_mxdeliv(
     headers: &HeaderMap,
     body: &[u8],
 ) -> chatmail_types::Result<()> {
-    let mail_from = header_str(headers, "x-mail-from").unwrap_or_default();
+    let mail_from = header_str(headers, "x-mail-from")
+        .and_then(|s| normalize_addr(&s))
+        .unwrap_or_default();
     // One POST carries one X-Mail-To header per recipient on this server
     // (TDD 07-federation.md); deliver to each of them.
-    let mut rcpts = header_strs(headers, "x-mail-to");
+    // Normalize so bare `user@1.2.3.4` matches registered `user@[1.2.3.4]`.
+    let mut rcpts: Vec<String> = header_strs(headers, "x-mail-to")
+        .into_iter()
+        .filter_map(|r| normalize_addr(&r))
+        .collect();
     if rcpts.is_empty() {
         return Err(ChatmailError::protocol("missing X-Mail-To"));
     }
@@ -100,13 +116,20 @@ async fn handle_mxdeliv(
         return Ok(());
     }
 
-    rcpts.retain(|rcpt| {
-        let keep = st.app.auth.local_recipient_allowed(rcpt);
-        if !keep {
+    let mut allowed = Vec::with_capacity(rcpts.len());
+    for rcpt in rcpts {
+        if st
+            .app
+            .auth
+            .local_recipient_allowed_or_db(&st.pool, &rcpt)
+            .await
+        {
+            allowed.push(rcpt);
+        } else {
             tracing::debug!(rcpt = %rcpt, "mxdeliv: silently dropped (no account or reserved rcpt)");
         }
-        keep
-    });
+    }
+    let rcpts = allowed;
     if rcpts.is_empty() {
         return Ok(());
     }
@@ -134,7 +157,7 @@ async fn handle_mxdeliv(
     let mut deliveries: Vec<(String, String)> = Vec::new();
     let mut quota_err = None;
     for rcpt in rcpts {
-        match st.app.quota.check_quota(&rcpt, body.len() as u64) {
+        match st.app.check_quota(&rcpt, body.len() as u64, "mxdeliv") {
             Ok(()) => deliveries.push((rcpt, uuid::Uuid::new_v4().to_string())),
             Err(e) => {
                 tracing::warn!(rcpt = %rcpt, error = %e, "mxdeliv: recipient over quota");
@@ -169,6 +192,14 @@ async fn handle_mxdeliv(
     }
     for (rcpt, _msg_id, err) in &outcome.failed {
         tracing::warn!(rcpt = %rcpt, error = %err, "mxdeliv: local delivery failed for recipient");
+    }
+    if !outcome.failed.is_empty() {
+        // Same contract as SMTP AUTH: do not 200-OK when some locals missed the body (#115).
+        return Err(ChatmailError::storage(format!(
+            "mxdeliv: local delivery failed for {} of {} recipient(s)",
+            outcome.failed.len(),
+            outcome.delivered.len() + outcome.failed.len()
+        )));
     }
 
     chatmail_db::record_inbound_delivery();
@@ -340,6 +371,61 @@ mod tests {
 
         handle_mxdeliv(&st, &headers, pgp).await.unwrap();
         assert_eq!(app.quota.used_bytes("user@example.org"), pgp.len() as u64);
+    }
+
+    /// Bare `X-Mail-To: alice@1.2.3.4` must deliver when the account is
+    /// registered as `alice@[1.2.3.4]` (IP-mode silent-drop regression).
+    #[tokio::test]
+    async fn p7_delivers_bare_ip_x_mail_to_bracketed_account() {
+        let pool = init_memory_db().await.unwrap();
+        chatmail_db::passwords::create_user(&pool, "alice@[1.2.3.4]", "hash")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppState::new(dir.path(), pool.clone()));
+        app.federation_policy.hydrate(&pool).await.unwrap();
+        app.auth.hydrate(&pool).await.unwrap();
+
+        let st = FedState {
+            pool,
+            app: Arc::clone(&app),
+            primary_domain: "[1.2.3.4]".into(),
+            local_domains: chatmail_types::build_local_domains("[1.2.3.4]", None),
+        };
+
+        let pgp = b"From: a@peer.test\r\nTo: alice@1.2.3.4\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
+        headers.insert("x-mail-to", "alice@1.2.3.4".parse().unwrap());
+
+        handle_mxdeliv(&st, &headers, pgp).await.unwrap();
+        // Delivery is charged under the normalized bracketed key.
+        assert_eq!(app.quota.used_bytes("alice@[1.2.3.4]"), pgp.len() as u64);
+        assert_eq!(app.quota.used_bytes("alice@1.2.3.4"), 0);
+    }
+
+    #[tokio::test]
+    async fn p7_all_malformed_x_mail_to_is_protocol_error() {
+        let pool = init_memory_db().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppState::new(dir.path(), pool.clone()));
+        app.federation_policy.hydrate(&pool).await.unwrap();
+
+        let st = FedState {
+            pool,
+            app,
+            primary_domain: "example.org".into(),
+            local_domains: chatmail_types::build_local_domains("example.org", None),
+        };
+
+        let pgp = b"From: a@peer.test\r\nTo: x\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
+        headers.insert("x-mail-to", "not-an-email".parse().unwrap());
+
+        let err = handle_mxdeliv(&st, &headers, pgp).await.unwrap_err();
+        assert!(matches!(err, ChatmailError::Protocol(_)));
+        assert_eq!(mxdeliv_http_status(&err), StatusCode::BAD_REQUEST);
     }
 
     /// One POST with several X-Mail-To headers (TDD 07-federation.md) must

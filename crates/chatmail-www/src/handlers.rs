@@ -140,7 +140,7 @@ async fn doc_lang(st: &WwwState, name: &str, headers: &HeaderMap) -> Response {
 }
 
 pub async fn share_get(State(st): State<WwwState>, headers: HeaderMap) -> impl IntoResponse {
-    if st.sharing.is_none() {
+    if !st.contact_sharing_enabled().await || st.sharing.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     render_template(&st, "contact_share.html", None, client_host(&headers)).await
@@ -151,6 +151,9 @@ pub async fn share_post(
     headers: HeaderMap,
     axum::Form(form): axum::Form<ShareForm>,
 ) -> impl IntoResponse {
+    if !st.contact_sharing_enabled().await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(sharing) = st.sharing.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -289,18 +292,26 @@ pub async fn new_account(
                 &cors,
             );
         }
-    } else if get_bool_setting(&st.pool, settings_keys::REGISTRATION_TOKEN_REQUIRED, false)
-        .await
-        .unwrap_or(false)
+    } else if get_bool_setting(
+        &st.pool,
+        settings_keys::REGISTRATION_TOKEN_REQUIRED,
+        chatmail_db::REGISTRATION_TOKEN_REQUIRED_DEFAULT,
+    )
+    .await
+    .unwrap_or(false)
     {
         return cors_json(
             StatusCode::FORBIDDEN,
             json!({"error": "Registration token is required"}),
             &cors,
         );
-    } else if !get_bool_setting(&st.pool, settings_keys::REGISTRATION_OPEN, true)
-        .await
-        .unwrap_or(false)
+    } else if !get_bool_setting(
+        &st.pool,
+        settings_keys::REGISTRATION_OPEN,
+        chatmail_db::REGISTRATION_OPEN_DEFAULT,
+    )
+    .await
+    .unwrap_or(false)
     {
         return cors_json(
             StatusCode::FORBIDDEN,
@@ -310,9 +321,7 @@ pub async fn new_account(
     }
 
     const MAX_ATTEMPTS: u32 = 5;
-    let domain = st
-        .config
-        .effective_registration_domain(client_host(&headers));
+    let domain = st.config.web_registration_domain(client_host(&headers));
     for _ in 0..MAX_ATTEMPTS {
         let policy = st.config.credential_policy();
         let user = match normalize_username(&format!(
@@ -384,6 +393,11 @@ pub async fn new_account(
             }
         }
         st.app.auth.insert(&user, &hash);
+        st.app.webhooks.registered(
+            &user,
+            chatmail_state::webhooks::RegistrationSource::Web,
+            !registration_token.is_empty(),
+        );
         let mail = dclogin_mail_settings(&st, &headers).await;
         let dclogin_url = build_dclogin_link(&user, &password, &mail);
         return cors_json(
@@ -460,6 +474,10 @@ pub(crate) fn web_delivery_error(e: &ChatmailError) -> (StatusCode, String) {
             StatusCode::BAD_REQUEST,
             format!("federation rejected: {d}"),
         ),
+        ChatmailError::UnauthorizedSender => (
+            StatusCode::FORBIDDEN,
+            "Unauthorized use of sender address".into(),
+        ),
         ChatmailError::Protocol(m) | ChatmailError::Config(m) | ChatmailError::Storage(m) => {
             (StatusCode::BAD_REQUEST, m.clone())
         }
@@ -485,7 +503,7 @@ pub async fn websmtp_deliver(
 ) -> Result<(), ChatmailError> {
     let raw = body.as_bytes();
     st.app.check_message_size(raw.len())?;
-    validate_submission_headers(raw, user)?;
+    validate_submission_headers(raw, user, Some(user))?;
 
     enforce_encryption(
         raw,
@@ -505,12 +523,18 @@ pub async fn websmtp_deliver(
         state: Arc::clone(&st.app),
         primary_domain: primary,
         local_domains: st.local_domains.clone(),
+        dkim: None,
     };
 
     // Same function path as SMTP submission after AUTH + DATA.
-    delivery.submit_authenticated(user, to, raw).await
+    delivery
+        .submit_authenticated_from(user, to, raw, "websmtp")
+        .await
 }
 
+// The Err variant is the very response we hand back to the client,
+// so boxing it would only add a deref at every call site.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn webimap_authenticate(
     app: &chatmail_state::AppState,
     pool: &chatmail_db::DbPool,
@@ -637,6 +661,10 @@ pub async fn mail_autoconfig(State(st): State<WwwState>, headers: HeaderMap) -> 
         smtp_addr: snap.smtp_addr,
         http_plain_addr: snap.http_plain_addr,
         http_tls_addr: snap.http_tls_addr,
+        // Live flags, not the boot-time snapshot: an admin toggle must show up
+        // in what we advertise to clients on the very next request.
+        alpn_imap_on_https: st.app.shared_port.imap(),
+        alpn_smtp_on_https: st.app.shared_port.smtp(),
     };
     let params = AutoconfigParams::from_mail_settings(&st.mail_domain, &mail, Some(&runtime));
     let xml = build_autoconfig_xml(&params);
@@ -689,6 +717,9 @@ fn plain_error(status: StatusCode, message: &str) -> Response {
 
 async fn lookup_shared_contact(st: &WwwState, path: &str) -> Option<CustomFields> {
     if path.contains('.') || path.contains('/') || is_reserved_slug(path) {
+        return None;
+    }
+    if !st.contact_sharing_enabled().await {
         return None;
     }
     let sharing = st.sharing.as_ref()?;
@@ -751,6 +782,10 @@ async fn dclogin_mail_settings(st: &WwwState, headers: &HeaderMap) -> DcloginMai
         smtp_addr: snap.smtp_addr,
         http_plain_addr: snap.http_plain_addr,
         http_tls_addr: snap.http_tls_addr,
+        // Live flags, not the boot-time snapshot: an admin toggle must show up
+        // in what we advertise to clients on the very next request.
+        alpn_imap_on_https: st.app.shared_port.imap(),
+        alpn_smtp_on_https: st.app.shared_port.smtp(),
     };
 
     let db_ports = if st
@@ -791,8 +826,12 @@ async fn render_template(
         smtp_addr: snap.smtp_addr,
         http_plain_addr: snap.http_plain_addr,
         http_tls_addr: snap.http_tls_addr,
+        // Live flags, not the boot-time snapshot: an admin toggle must show up
+        // in what we advertise to clients on the very next request.
+        alpn_imap_on_https: st.app.shared_port.imap(),
+        alpn_smtp_on_https: st.app.shared_port.smtp(),
     };
-    let ctx = match build_context(
+    let mut ctx = match build_context(
         &st.pool,
         &st.config,
         custom,
@@ -809,6 +848,11 @@ async fn render_template(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    // The settings snapshot follows the database within seconds, but IMAP and
+    // SMTP only pick up a changed sign-up gate on reload. Advertise what the auth
+    // cache enforces so the page never hands out credentials that the first
+    // login would refuse (#235).
+    ctx.PasswordSignupEnabled = st.app.auth.jit_registration_enabled();
     match st.templates.render(name, &ctx) {
         Ok(html) => {
             let mut resp = Html(html).into_response();

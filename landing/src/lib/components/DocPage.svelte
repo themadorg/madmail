@@ -1,14 +1,23 @@
 <script>
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { siteLanguage, t } = useSiteLanguage();
+	import { docTreeModal, openDocTree } from '$lib/docTreeModal.svelte.js';
+	import showSidebarIcon from '$lib/icons/chevron-right.svg?raw';
+	import { setDocFocus } from '$lib/docFocus.js';
+	import exitFocusIcon from '$lib/icons/arrows-pointing-in.svg?raw';
 	import { browser } from '$app/environment';
 	import { page } from '$app/state';
+	import DocBreadcrumb from '$lib/components/DocBreadcrumb.svelte';
 	import DocFooter from '$lib/components/DocFooter.svelte';
 	import DocHeader from '$lib/components/DocHeader.svelte';
 	import DocPageActions from '$lib/components/DocPageActions.svelte';
 	import SiteFooter from '$lib/components/SiteFooter.svelte';
 	import { enhanceDocProse } from '$lib/enhanceDocProse.js';
 
-	/** @type {{ href: string, children: import('svelte').Snippet }} */
-	let { href, children } = $props();
+	/** @type {{ href: string, children: import('svelte').Snippet, language?: string, directory?: boolean, languages?: { label: string, href: string, current: boolean }[] }} */
+	let { href, children, language = 'en', directory = false, languages = [] } = $props();
+	const contentLanguage = $derived(directory ? siteLanguage.code : language);
+	const focused = $derived(browser && page.url.searchParams.get('focus') === 'true');
 
 	$effect(() => {
 		if (!browser) return;
@@ -27,25 +36,95 @@
 	});
 </script>
 
-<main class="doc">
-	<DocHeader currentHref={href} />
-	<article class="prose" use:enhanceDocProse>
+<svelte:window onkeydown={(event) => { if (focused && event.key === 'Escape') setDocFocus(false); }} />
+{#if !focused}<DocHeader currentHref={href} {languages} />{/if}
+<main class="doc" class:focused>
+	{#if !focused}
+	<div class="page-breadcrumb">
+		<DocBreadcrumb currentHref={href} currentTitle={language === 'fa' ? page.data.metaTitle : undefined} />
+		<div class="page-tools">
+			<DocPageActions currentHref={href} />
+		</div>
+	</div>
+	{/if}
+	{#if !directory && siteLanguage.code === 'fa' && language !== 'fa'}
+	<p class="translation-notice" lang="fa" dir="rtl">{t('This article is not available in Persian yet. Showing the original.')}</p>
+	{/if}
+	<article class="prose" lang={contentLanguage} dir={contentLanguage === 'fa' ? 'rtl' : 'ltr'} use:enhanceDocProse>
 		{@render children()}
 	</article>
+	{#if !focused}
 	<DocPageActions currentHref={href} variant="footer" />
 	<DocFooter {href} />
-	<SiteFooter />
+	{/if}
 </main>
+{#if !focused}<SiteFooter spacious />{/if}
+{#if !focused && !docTreeModal.open}
+	<button class="restore-sidebar" aria-label={t("Show documentation sidebar")} title={t("Show sidebar")} onclick={() => { docTreeModal.docked = true; openDocTree(); }}>
+		<span aria-hidden="true">{@html showSidebarIcon}</span>
+	</button>
+{/if}
+{#if focused}
+	<button class="exit-focus" aria-label={t("Exit focus mode")} title={t("Exit focus mode (Escape)")} onclick={() => setDocFocus(false)}>
+		<span aria-hidden="true">{@html exitFocusIcon}</span>
+		<span>{t("Exit focus")}</span>
+	</button>
+{/if}
 
 <style>
+	.translation-notice { max-width: 48rem; margin: 1rem auto; padding: 0.75rem 1rem; border: 1px solid var(--color-border); border-radius: 0.5rem; color: var(--color-text-muted); font-size: 0.85rem; }
+	.prose[dir="rtl"] :global(pre), .prose[dir="rtl"] :global(.code-block) { direction: ltr; text-align: left; }
+	.prose[dir="rtl"] :global(code) { direction: ltr; unicode-bidi: isolate; }
+	.restore-sidebar { position: fixed; bottom: 1rem; inset-inline-start: 1rem; z-index: 50; display: grid; place-items: center; width: 2rem; height: 2rem; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-surface); color: var(--color-text-muted); cursor: pointer; }
+	.restore-sidebar:hover { background: var(--color-surface-raised); color: var(--color-text); }
+	.restore-sidebar :global(svg) { display: block; width: 1rem; height: 1rem; }
+
+	.exit-focus {
+		position: fixed;
+		bottom: 1rem;
+		inset-inline-start: 1rem;
+		z-index: 50;
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		padding: 0.55rem 0.75rem;
+		border: 1px solid var(--color-border);
+		border-radius: 0.5rem;
+		background: var(--color-surface);
+		color: var(--color-text);
+		font: inherit;
+		font-size: 0.75rem;
+		opacity: 0.35;
+		cursor: pointer;
+		transition: opacity 160ms ease, background-color 160ms ease;
+	}
+	.exit-focus:hover, .exit-focus:focus-visible { opacity: 1; background: var(--color-surface-raised); }
+	.exit-focus :global(svg) { display: block; width: 1rem; height: 1rem; }
+	@media (prefers-reduced-motion: reduce) { .exit-focus { transition: none; } }
+
+	.doc.focused { padding-top: 2rem; }
+	.page-tools { display: flex; align-items: center; gap: 0.5rem; }
+
 	.doc {
+		position: relative;
+		z-index: 1;
 		min-height: 100vh;
 		min-height: 100dvh;
 		min-width: 0;
-		padding: 0 1.5rem 0;
+		padding: 4.5rem 2rem 0;
 		background: var(--color-bg);
 		color: var(--color-text);
 		transition: var(--transition-theme);
+	}
+
+	.page-breadcrumb {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		flex-wrap: wrap;
+		max-width: 48rem;
+		margin: 0 auto 1.25rem;
 	}
 
 	.prose {
@@ -60,7 +139,9 @@
 
 	@media (max-width: 640px) {
 		.doc {
-			padding: 0 1rem 0;
+		position: relative;
+		z-index: 1;
+			padding: 4rem 1rem 0;
 		}
 	}
 
@@ -232,6 +313,9 @@
 		display: block;
 		width: 100%;
 		overflow-x: auto;
+		overflow-wrap: normal;
+		word-break: normal;
+		overscroll-behavior-x: contain;
 		border-collapse: collapse;
 		font-size: 0.925rem;
 		line-height: 1.55;
@@ -239,6 +323,7 @@
 
 	.prose :global(th),
 	.prose :global(td) {
+		min-width: 10rem;
 		padding: 0.65rem 0.85rem;
 		border: 1px solid var(--color-border);
 		text-align: left;
@@ -246,6 +331,7 @@
 	}
 
 	.prose :global(th) {
+		white-space: nowrap;
 		background: var(--color-surface-raised);
 		font-weight: 600;
 	}
@@ -276,14 +362,14 @@
 
 	.prose :global(.heading-wrap) {
 		position: relative;
-		margin-left: -1.75rem;
-		padding-left: 1.75rem;
+		margin-inline-start: -1.75rem;
+		padding-inline-start: 1.75rem;
 	}
 
 	.prose :global(.heading-link) {
 		position: absolute;
-		left: 0;
-		top: 0;
+		inset-inline-start: 0;
+		top: 0.5rem;
 		display: flex;
 		align-items: flex-start;
 		justify-content: flex-end;
@@ -308,8 +394,8 @@
 
 	@media (max-width: 640px) {
 		.prose :global(.heading-wrap) {
-			margin-left: 0;
-			padding-left: 0;
+			margin-inline-start: 0;
+			padding-inline-start: 0;
 		}
 
 		.prose :global(.heading-link) {

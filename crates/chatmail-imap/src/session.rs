@@ -36,7 +36,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
-use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
@@ -77,6 +76,7 @@ pub struct ImapSession {
     cfg: ImapSessionConfig,
     _tag: u32,
     authenticated_user: Option<String>,
+    transport_authenticated: Option<Arc<std::sync::atomic::AtomicBool>>,
     selected_mailbox: Option<String>,
     selected_folder_needs_expunge: bool,
     messages: Vec<MailMessage>,
@@ -95,6 +95,9 @@ pub struct ImapSession {
     /// (any local or remote mutation bumps it), so it never serves stale state.
     cached_inbox_version: u64,
     cached_inbox_messages: Option<Vec<MailMessage>>,
+    /// Predicted next UID captured with `cached_inbox_messages`. A cache hit must return this
+    /// value: deriving it from the last remaining message decreases UIDNEXT after a deletion.
+    cached_inbox_uid_next: u32,
     /// Per-user delivery subscription kept alive for the whole connection so that messages
     /// arriving while the client is *between* IDLE commands (i.e. mid FETCH/STORE/re-IDLE) stay
     /// buffered in the broadcast channel instead of being dropped. Re-subscribing on every IDLE
@@ -124,14 +127,31 @@ impl ImapSession {
             cfg,
             _tag: 0,
             authenticated_user: None,
+            transport_authenticated: None,
             selected_mailbox: None,
             selected_folder_needs_expunge: false,
             messages: Vec::new(),
             announced_exists: 0,
             cached_inbox_version: 0,
             cached_inbox_messages: None,
+            cached_inbox_uid_next: 1,
             events_rx: None,
         }
+    }
+
+    /// Serve bytes from a trusted TLS-terminated transport. Caller must establish
+    /// confidentiality before invoking this entry point; STARTTLS is unavailable.
+    pub async fn handle_secure_transport<S>(
+        &mut self,
+        stream: S,
+        authenticated: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.cfg.starttls_config = None;
+        self.transport_authenticated = Some(authenticated);
+        self.serve_loop(stream, true, false).await
     }
 
     pub async fn handle_connection(&mut self, stream: TcpStream) -> Result<()> {
@@ -142,7 +162,14 @@ impl ImapSession {
         }
     }
 
-    pub async fn handle_tls_connection(&mut self, stream: TlsStream<TcpStream>) -> Result<()> {
+    /// Serve one already-TLS-terminated connection.
+    ///
+    /// Generic over the stream so the shared-port demux can pass a reader that has
+    /// already buffered the client's first bytes while identifying the protocol.
+    pub async fn handle_tls_connection<S>(&mut self, stream: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         // RFC 8314: implicit TLS (:993) must emit `* OK`; after STARTTLS the client already
         // saw the cleartext greeting and must not get a duplicate.
         let greeted = self.cfg.starttls_config.is_some();
@@ -209,9 +236,7 @@ impl ImapSession {
                 writer.write_all(r.as_bytes()).await?;
             }
             if cmd_upper == "LOGOUT" {
-                writer
-                    .write_all(b"* BYE madmail-v2 logging out\r\n")
-                    .await?;
+                writer.write_all(b"* BYE Logging out\r\n").await?;
                 if let Some(t) = tag {
                     writer
                         .write_all(format!("{t} OK LOGOUT completed\r\n").as_bytes())
@@ -280,9 +305,7 @@ impl ImapSession {
                 writer.write_all(r.as_bytes()).await?;
             }
             if cmd_upper == "LOGOUT" {
-                writer
-                    .write_all(b"* BYE madmail-v2 logging out\r\n")
-                    .await?;
+                writer.write_all(b"* BYE Logging out\r\n").await?;
                 if let Some(t) = tag {
                     writer
                         .write_all(format!("{t} OK LOGOUT completed\r\n").as_bytes())
@@ -312,6 +335,7 @@ impl ImapSession {
             "CAPABILITY" => Ok(Some(format!(
                 "* CAPABILITY {}\r\n{t} OK CAPABILITY completed\r\n",
                 capability_string(
+                    self.authenticated_user.is_some(),
                     self.cfg.advertise_metadata(),
                     self.cfg.push_enabled,
                     self.cfg.starttls_config.is_some() && !tls_active,
@@ -347,6 +371,9 @@ impl ImapSession {
                     .init_mailbox_dir(&user, "DeltaChat")
                     .await;
                 self.authenticated_user = Some(user);
+                if let Some(flag) = &self.transport_authenticated {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 Ok(Some(format!("{t} OK LOGIN completed\r\n")))
             }
             "LIST" | "LSUB" => {
@@ -395,9 +422,8 @@ impl ImapSession {
                 if !mailbox_exists(&self.ctx.mailbox_store, &user, &mailbox).await {
                     return Ok(Some(format!("{t} NO Mailbox does not exist\r\n")));
                 }
-                let msgs = list_messages(&self.ctx, &user, &mailbox).await?;
+                let (msgs, uid_next) = list_messages(&self.ctx, &user, &mailbox).await?;
                 let exists = msgs.len();
-                let uid_next = msgs.last().map(|m| m.uid + 1).unwrap_or(1);
                 Ok(Some(format!(
                     "* STATUS \"{mailbox}\" (MESSAGES {exists} UIDNEXT {uid_next} UIDVALIDITY 1 UNSEEN {exists})\r\n{t} OK STATUS completed\r\n"
                 )))
@@ -515,19 +541,26 @@ impl ImapSession {
     /// Load a mailbox listing, serving the INBOX from an in-session cache keyed by the per-user
     /// version counter so repeated re-checks within one client cycle don't re-scan the maildir.
     async fn load_messages(&mut self, user: &str, mailbox: &str) -> Result<Vec<MailMessage>> {
+        Ok(self.load_listing(user, mailbox).await?.0)
+    }
+
+    /// Listing plus the persisted UIDNEXT. The INBOX pair is cached together so a later SELECT
+    /// cannot derive UIDNEXT from `messages.last()` after a message has been removed.
+    async fn load_listing(&mut self, user: &str, mailbox: &str) -> Result<(Vec<MailMessage>, u32)> {
         if !mailbox.eq_ignore_ascii_case("INBOX") {
             return list_messages(&self.ctx, user, mailbox).await;
         }
         let version = self.ctx.events.inbox_version(user);
         if version == self.cached_inbox_version {
             if let Some(cached) = &self.cached_inbox_messages {
-                return Ok(cached.clone());
+                return Ok((cached.clone(), self.cached_inbox_uid_next));
             }
         }
-        let msgs = list_messages(&self.ctx, user, mailbox).await?;
+        let (msgs, uid_next) = list_messages(&self.ctx, user, mailbox).await?;
         self.cached_inbox_version = version;
+        self.cached_inbox_uid_next = uid_next;
         self.cached_inbox_messages = Some(msgs.clone());
-        Ok(msgs)
+        Ok((msgs, uid_next))
     }
 
     /// Mark the INBOX listing changed after a local mutation so the cache (and any IDLE re-check)
@@ -1126,7 +1159,7 @@ impl ImapSession {
                     tokio::fs::remove_file(&tmp_path).await.ok();
                     return Err(e);
                 }
-                if let Err(e) = self.ctx.quota.check_quota(user, written) {
+                if let Err(e) = self.ctx.check_quota(user, written, "imap.append") {
                     tokio::fs::remove_file(&tmp_path).await.ok();
                     return Err(e);
                 }
@@ -1199,7 +1232,8 @@ impl ImapSession {
                 recipients: vec![user.to_string()],
             },
         )?;
-        self.ctx.quota.check_quota(user, written_len as u64)?;
+        self.ctx
+            .check_quota(user, written_len as u64, "imap.append")?;
         let msg_id = uuid::Uuid::new_v4().to_string();
         write_blob_mailbox(&self.ctx.mailbox_store, user, &mailbox, &msg_id, &literal).await?;
         self.ctx.quota.record_write(user, written_len as u64);
@@ -1236,22 +1270,31 @@ impl ImapSession {
             return Ok(format!("{tag} NO [NONEXISTENT] Mailbox does not exist\r\n"));
         }
         self.selected_mailbox = Some(mailbox.clone());
-        self.messages = self.load_messages(user, &mailbox).await?;
+        let (messages, uid_next) = self.load_listing(user, &mailbox).await?;
+        self.messages = messages;
         let exists = self.messages.len();
         self.announced_exists = exists;
-        let uid_next = self.messages.last().map(|m| m.uid + 1).unwrap_or(1);
         Ok(format!(
             "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n* OK [UIDNEXT {uid_next}] Predicted next UID\r\n{tag} OK [{cmd}] completed\r\n"
         ))
     }
 }
 
-async fn list_messages(ctx: &AppState, user: &str, mailbox: &str) -> Result<Vec<MailMessage>> {
-    Ok(list_mailbox_messages(&ctx.mailbox_store, user, mailbox)
-        .await?
-        .into_iter()
-        .map(stored_to_mail_message)
-        .collect())
+async fn list_messages(
+    ctx: &AppState,
+    user: &str,
+    mailbox: &str,
+) -> Result<(Vec<MailMessage>, u32)> {
+    let listing = list_mailbox_messages(&ctx.mailbox_store, user, mailbox).await?;
+    let uid_next = listing.uid_next;
+    Ok((
+        listing
+            .messages
+            .into_iter()
+            .map(stored_to_mail_message)
+            .collect(),
+        uid_next,
+    ))
 }
 
 /// Carry the persistent uidlist UID through to the IMAP layer instead of renumbering by position,
@@ -1362,7 +1405,12 @@ fn parse_uid_set_and_mailbox(args: &str) -> Result<(Vec<u32>, String)> {
 }
 
 /// Advertised IMAP capabilities (TDD `03-imap-server.md`: XCHATMAIL, XDELTAPUSH, IDLE, QUOTA, METADATA).
+///
+/// Pre-auth responses intentionally omit chatmail-identifying tokens (`XCHATMAIL`,
+/// `XDELTAPUSH`, `METADATA`) so unauthenticated probes see a generic IMAP4rev1
+/// server (#120). Delta Chat only needs those after login.
 pub fn capability_string(
+    authenticated: bool,
     advertise_metadata: bool,
     advertise_push: bool,
     advertise_starttls: bool,
@@ -1375,16 +1423,18 @@ pub fn capability_string(
         "UIDPLUS",
         "AUTH=PLAIN",
         "LITERAL+",
-        "XCHATMAIL",
     ];
-    if advertise_push {
-        caps.push("XDELTAPUSH");
-    }
     if advertise_starttls {
         caps.push("STARTTLS");
     }
-    if advertise_metadata {
-        caps.push("METADATA");
+    if authenticated {
+        caps.push("XCHATMAIL");
+        if advertise_push {
+            caps.push("XDELTAPUSH");
+        }
+        if advertise_metadata {
+            caps.push("METADATA");
+        }
     }
     caps.join(" ")
 }
@@ -1657,7 +1707,10 @@ fn fetch_response_mode(args: &str) -> FetchResponseMode {
     {
         return FetchResponseMode::Headers;
     }
-    if args.split_whitespace().any(|w| w == "RFC822") {
+    if args
+        .split_whitespace()
+        .any(|w| w.trim_matches(['(', ')']) == "RFC822")
+    {
         return FetchResponseMode::FullBody;
     }
     FetchResponseMode::Metadata
@@ -1836,14 +1889,30 @@ mod tests {
     use std::time::Duration;
     // write_blob delivers to INBOX
 
-    /// P5-UT01: CAPABILITY includes Chatmail extensions (TDD + cmdeploy `test_capabilities`).
+    /// P5-UT01: post-auth CAPABILITY includes Chatmail extensions; pre-auth stays generic (#120).
     #[test]
     fn p5_ut01_test_capability_includes_chatmail_extensions() {
-        let caps = capability_string(false, false, false);
+        let pre = capability_string(false, true, true, true);
+        assert!(pre.contains("IMAP4rev1"));
+        assert!(pre.contains("IDLE"));
+        assert!(pre.contains("QUOTA"));
+        assert!(pre.contains("MOVE"));
+        assert!(pre.contains("STARTTLS"));
+        assert!(
+            !pre.contains("XCHATMAIL"),
+            "XCHATMAIL must not leak pre-auth: {pre}"
+        );
+        assert!(
+            !pre.contains("XDELTAPUSH"),
+            "XDELTAPUSH must not leak pre-auth: {pre}"
+        );
+        assert!(
+            !pre.contains("METADATA"),
+            "METADATA must not leak pre-auth: {pre}"
+        );
+
+        let caps = capability_string(true, false, false, false);
         assert!(caps.contains("IMAP4rev1"));
-        assert!(caps.contains("IDLE"));
-        assert!(caps.contains("QUOTA"));
-        assert!(caps.contains("MOVE"));
         assert!(caps.contains("XCHATMAIL"));
         assert!(
             !caps.contains("XDELTAPUSH"),
@@ -1854,13 +1923,13 @@ mod tests {
             "METADATA is advertised only when TURN/Iroh/push discovery is enabled"
         );
 
-        let with_push = capability_string(false, true, false);
+        let with_push = capability_string(true, false, true, false);
         assert!(with_push.contains("XDELTAPUSH"));
 
-        let with_starttls = capability_string(false, false, true);
+        let with_starttls = capability_string(false, false, false, true);
         assert!(with_starttls.contains("STARTTLS"));
 
-        let with_metadata = capability_string(true, false, false);
+        let with_metadata = capability_string(true, true, false, false);
         assert!(with_metadata.contains("METADATA"));
     }
 
@@ -1946,6 +2015,16 @@ mod tests {
     }
 
     #[test]
+    fn test_fetch_rfc822_is_full_body() {
+        // Clients send the item parenthesized (`FETCH 1:* (RFC822)`).
+        assert_eq!(
+            fetch_response_mode("1:* (RFC822)"),
+            FetchResponseMode::FullBody
+        );
+        assert_eq!(fetch_response_mode("1 RFC822"), FetchResponseMode::FullBody);
+    }
+
+    #[test]
     fn test_parse_store_args() {
         let (uids, mode, flags) = parse_store_args("1 +FLAGS (\\Seen)").unwrap();
         assert_eq!(uids, vec![1]);
@@ -1979,8 +2058,8 @@ mod tests {
         let msgs = list_mailbox_messages(&store, "u@test", "INBOX")
             .await
             .unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].flags.seen);
+        assert_eq!(msgs.messages.len(), 1);
+        assert!(msgs.messages[0].flags.seen);
     }
 
     #[tokio::test]
@@ -1999,11 +2078,13 @@ mod tests {
         assert!(list_mailbox_messages(&store, "u@test", "INBOX")
             .await
             .unwrap()
+            .messages
             .is_empty());
         assert_eq!(
             list_mailbox_messages(&store, "u@test", "DeltaChat")
                 .await
                 .unwrap()
+                .messages
                 .len(),
             1
         );
@@ -2075,9 +2156,10 @@ mod tests {
         write_blob(&store, "u@example.org", "m1", body)
             .await
             .unwrap();
-        let msgs = list_messages(&ctx, "u@example.org", "INBOX").await.unwrap();
+        let (msgs, uid_next) = list_messages(&ctx, "u@example.org", "INBOX").await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].size, body.len() as u64);
+        assert_eq!(uid_next, 2);
     }
 
     /// APPEND `{N}` larger than message cap is rejected before reading the literal.
@@ -2244,7 +2326,10 @@ mod tests {
         );
         session.authenticated_user = Some("u@example.org".into());
         session.selected_mailbox = Some("INBOX".into());
-        session.messages = list_messages(&ctx, "u@example.org", "INBOX").await.unwrap();
+        session.messages = list_messages(&ctx, "u@example.org", "INBOX")
+            .await
+            .unwrap()
+            .0;
         assert_eq!(session.messages.len(), 1);
         // Simulate SELECT having announced the 1 pre-existing message to the client.
         session.announced_exists = 1;
@@ -2560,6 +2645,7 @@ mod integration_tests {
             &[
                 "a001 CAPABILITY",
                 "a002 LOGIN u@test pw",
+                "a002b CAPABILITY",
                 "a003 SELECT INBOX",
                 "a003b STATUS INBOX (UIDNEXT MESSAGES)",
                 "a004 UID FETCH 1 (UID INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])",
@@ -2567,13 +2653,109 @@ mod integration_tests {
             ],
         )
         .await;
-        assert!(t.contains("XCHATMAIL"), "caps: {t}");
+        // Pre-auth CAPABILITY must not fingerprint chatmail (#120).
+        // Transcript is server responses only (no client command text).
+        let pre = t
+            .split("a002 OK LOGIN")
+            .next()
+            .expect("transcript includes pre-login CAPABILITY");
+        assert!(
+            !pre.contains("XCHATMAIL"),
+            "pre-auth must not advertise XCHATMAIL: {pre}"
+        );
+        assert!(t.contains("a002b OK CAPABILITY"), "post-auth caps: {t}");
+        assert!(t.contains("XCHATMAIL"), "post-auth caps: {t}");
         assert!(t.contains("a002 OK LOGIN"), "login: {t}");
         assert!(t.contains("UIDNEXT"), "select: {t}");
         assert!(t.contains("EXISTS"), "select: {t}");
         assert!(t.contains("STATUS"), "status: {t}");
         assert!(t.contains("RFC822.SIZE"), "fetch: {t}");
         assert!(t.contains("MESSAGE-ID"), "header fetch: {t}");
+    }
+
+    /// Issue #233: deleting the only message must not rewind UIDNEXT to 1 on SELECT or STATUS.
+    /// The same connection covers the session listing cache; a second connection covers the
+    /// maildir listing cache.
+    #[tokio::test]
+    async fn uidnext_stays_stable_after_mailbox_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("pw").unwrap();
+        chatmail_db::passwords::create_user(&pool, "u@test", &hash)
+            .await
+            .unwrap();
+
+        let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
+        write_blob(&ctx.mailbox_store, "u@test", "m1", b"hello")
+            .await
+            .unwrap();
+
+        let first = imap_dialog(
+            pool.clone(),
+            Arc::clone(&ctx),
+            &[
+                "a001 LOGIN u@test pw",
+                "a002 SELECT INBOX",
+                "a003 UID STORE 1 +FLAGS (\\Deleted)",
+                "a004 SELECT INBOX",
+                "a005 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)",
+                "a006 LOGOUT",
+            ],
+        )
+        .await;
+        let before_delete = first.split("a003 OK").next().expect("select before delete");
+        assert!(
+            before_delete.contains("* OK [UIDNEXT 2]"),
+            "first select: {before_delete}"
+        );
+        assert!(
+            before_delete.contains("* 1 EXISTS"),
+            "message present: {before_delete}"
+        );
+        let after_delete = first
+            .split("a003 OK")
+            .nth(1)
+            .expect("responses after delete");
+        assert!(
+            after_delete.contains("* 0 EXISTS"),
+            "mailbox empty: {after_delete}"
+        );
+        assert!(
+            after_delete.contains("* OK [UIDNEXT 2]"),
+            "select uidnext: {after_delete}"
+        );
+        assert!(
+            after_delete.contains("MESSAGES 0 UIDNEXT 2 UIDVALIDITY 1"),
+            "status uidnext: {after_delete}"
+        );
+        assert!(
+            !after_delete.contains("[UIDNEXT 1]") && !after_delete.contains("UIDNEXT 1"),
+            "uidnext decreased: {after_delete}"
+        );
+
+        let second = imap_dialog(
+            pool,
+            ctx,
+            &[
+                "b001 LOGIN u@test pw",
+                "b002 SELECT INBOX",
+                "b003 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)",
+                "b004 LOGOUT",
+            ],
+        )
+        .await;
+        assert!(
+            second.contains("* OK [UIDNEXT 2]"),
+            "fresh session select: {second}"
+        );
+        assert!(
+            second.contains("MESSAGES 0 UIDNEXT 2 UIDVALIDITY 1"),
+            "fresh session status: {second}"
+        );
+        assert!(
+            !second.contains("[UIDNEXT 1]") && !second.contains("UIDNEXT 1"),
+            "fresh session rewound uidnext: {second}"
+        );
     }
 
     /// Login domain validation must return tagged NO, not drop the connection (E2E test #19).

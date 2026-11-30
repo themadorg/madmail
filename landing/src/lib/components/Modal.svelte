@@ -1,10 +1,14 @@
 <script>
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	const { t } = useSiteLanguage();
+	import { browser } from '$app/environment';
 	import { fade } from 'svelte/transition';
 	import { cubicInOut } from 'svelte/easing';
+	import closeIcon from '$lib/icons/x-mark.svg?raw';
 	import panelCenter from '$lib/icons/panel-center.svg?raw';
 	import panelLeft from '$lib/icons/panel-left.svg?raw';
 
-	/** @type {{ open?: boolean, title?: string, logo?: string, label?: string, maxWidth?: string, maxHeight?: string, height?: string, dockable?: boolean, docked?: boolean, toolbar?: import('svelte').Snippet, children: import('svelte').Snippet }} */
+	/** @type {{ open?: boolean, title?: string, logo?: string, label?: string, maxWidth?: string, maxHeight?: string, height?: string, sidebarWidth?: number, sidebarLayout?: boolean, controlsBottom?: boolean, hideClose?: boolean, dockable?: boolean, docked?: boolean, footerControls?: import('svelte').Snippet, toolbar?: import('svelte').Snippet, children: import('svelte').Snippet }} */
 	let {
 		open = $bindable(false),
 		title,
@@ -14,10 +18,81 @@
 		maxHeight = 'var(--modal-max-height)',
 		height = '',
 		dockable = false,
+		hideClose = false,
+		controlsBottom = false,
+		sidebarLayout = false,
+		sidebarWidth = $bindable(272),
 		docked = $bindable(false),
 		toolbar,
+		footerControls,
 		children
 	} = $props();
+
+	function stopAtFooter(node) {
+		let frame = 0;
+		function update() {
+			frame = 0;
+			const footer = document.querySelector('[data-doc-footer]');
+			const page = document.querySelector('main.doc');
+			const desktopSidebar = sidebarLayout && docked && window.innerWidth >= 1024;
+			const overlap = desktopSidebar && footer && page ? Math.max(0, window.innerHeight - page.getBoundingClientRect().bottom) : 0;
+			node.style.translate = `0 ${-overlap}px`;
+		}
+		function schedule() {
+			if (!frame) frame = requestAnimationFrame(update);
+		}
+		const observer = new ResizeObserver(schedule);
+		observer.observe(document.body);
+		window.addEventListener('scroll', schedule, { passive: true });
+		window.addEventListener('resize', schedule);
+		update();
+		return { destroy() {
+			observer.disconnect();
+			window.removeEventListener('scroll', schedule);
+			window.removeEventListener('resize', schedule);
+			cancelAnimationFrame(frame);
+		} };
+	}
+
+	let resizing = $state(false);
+
+	function resizeTo(width) {
+		sidebarWidth = Math.round(Math.max(200, Math.min(width, 560, window.innerWidth * 0.8)));
+	}
+
+	function startResize(event) {
+		if (event.button !== 0) return;
+		event.preventDefault();
+		resizing = true;
+		event.currentTarget.setPointerCapture(event.pointerId);
+	}
+
+	function moveResize(event) {
+		if (resizing) resizeTo(document.documentElement.dir === 'rtl' ? window.innerWidth - event.clientX : event.clientX);
+	}
+
+	function resizeKey(event) {
+		if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+		event.preventDefault();
+		if (event.key === 'Home') resizeTo(200);
+		else if (event.key === 'End') resizeTo(560);
+		else resizeTo(sidebarWidth + ((event.key === 'ArrowRight') !== (document.documentElement.dir === 'rtl') ? 16 : -16));
+	}
+
+	$effect(() => {
+		if (!browser || !open || !sidebarLayout || !docked) return;
+		const smallScreen = window.matchMedia('(max-width: 1023px)');
+		const previousOverflow = document.body.style.overflow;
+		function updateScrollLock() {
+			document.body.style.overflow = smallScreen.matches ? 'hidden' : previousOverflow;
+		}
+		updateScrollLock();
+		smallScreen.addEventListener('change', updateScrollLock);
+		return () => {
+			smallScreen.removeEventListener('change', updateScrollLock);
+			document.body.style.overflow = previousOverflow;
+		};
+	});
 
 	const duration = 280;
 
@@ -45,10 +120,13 @@
 
 	/** @param {HTMLElement} node */
 	function modalTransition(node, { duration: ms = duration, easing = cubicInOut } = {}) {
+		const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		const fromLeft = node.classList.contains('docked');
 		return {
-			duration: ms,
+			duration: reducedMotion ? 0 : ms,
 			easing,
 			css: (/** @type {number} */ t) => {
+				if (fromLeft) return `opacity: ${t}; transform: translateX(${(t - 1) * (document.documentElement.dir === 'rtl' ? -24 : 24)}px);`;
 				const scale = 0.96 + 0.04 * t;
 				return `opacity: ${t}; transform: translate(-50%, -50%) scale(${scale});`;
 			}
@@ -62,13 +140,19 @@
 	<div
 		class="backdrop"
 		class:docked={docked}
+		class:sidebar-backdrop={sidebarLayout}
 		role="presentation"
 		transition:fade={{ duration, easing: cubicInOut }}
 		onclick={close}
 	></div>
 	<div
 		class="modal"
+		use:stopAtFooter
 		class:fixed-height={Boolean(height)}
+		class:compact-header={hideClose && !title}
+		class:controls-bottom={controlsBottom}
+		class:sidebar-layout={sidebarLayout}
+		class:resizing={resizing}
 		class:docked={docked}
 		style={modalStyle}
 		role="dialog"
@@ -77,19 +161,27 @@
 		aria-label={!title ? label : undefined}
 		transition:modalTransition={{ duration, easing: cubicInOut }}
 	>
+		{#if sidebarLayout && docked}
+			<div class="resize-handle" role="slider" tabindex="0" aria-label={t("Resize documentation sidebar")}
+				aria-orientation="vertical" aria-valuemin="200" aria-valuemax="560" aria-valuenow={sidebarWidth}
+				onpointerdown={startResize} onpointermove={moveResize}
+				onpointerup={() => { resizing = false; }} onlostpointercapture={() => { resizing = false; }}
+				onpointercancel={() => { resizing = false; }} onkeydown={resizeKey}></div>
+		{/if}
 		<div class="controls">
 			{#if canDock}
 				<button
 					type="button"
 					class="dock"
-					aria-label={docked ? 'Center modal' : 'Dock to left'}
+					aria-label={t(docked ? 'Center modal' : 'Dock to left')}
 					aria-pressed={docked}
 					onclick={toggleDock}
 				>
 					<span class="icon" aria-hidden="true">{@html docked ? panelCenter : panelLeft}</span>
 				</button>
 			{/if}
-			<button type="button" class="close" aria-label="Close" onclick={close}>×</button>
+			{#if footerControls}{@render footerControls()}{/if}
+			{#if !hideClose}<button type="button" class="close" aria-label={t("Close")} onclick={close}><span class="icon" aria-hidden="true">{@html closeIcon}</span></button>{/if}
 		</div>
 
 		{#if title && !logo}
@@ -115,6 +207,17 @@
 {/if}
 
 <style>
+	.resize-handle { position: absolute; top: 0; inset-inline-end: 0; bottom: 0; width: 6px; padding: 0; border: 0; background: transparent; cursor: col-resize; touch-action: none; z-index: 2; }
+	.resize-handle:hover, .resize-handle:focus-visible, .resizing .resize-handle { background: var(--color-border-strong); }
+	.resizing { user-select: none; }
+	.modal.sidebar-layout.docked { transition: var(--transition-theme); }
+
+	@media (max-width: 1023px) {
+		.backdrop.sidebar-backdrop.docked { top: 3rem; background: var(--color-overlay); pointer-events: auto; }
+		.modal.sidebar-layout.fixed-height.docked { width: min(var(--doc-sidebar-width, 17rem), 85vw); box-shadow: 0.5rem 0 2rem var(--color-shadow); }
+		.sidebar-layout .resize-handle { display: none; }
+	}
+
 	.backdrop {
 		position: fixed;
 		inset: 0;
@@ -152,13 +255,23 @@
 
 	.modal.docked {
 		top: 0;
-		left: 0;
+		left: auto;
+		inset-inline-start: 0;
 		width: var(--modal-docked-width);
 		height: 100dvh;
 		max-height: 100dvh;
 		transform: none;
 		border-radius: 0;
 		box-shadow: none;
+	}
+
+	.modal.sidebar-layout.fixed-height.docked {
+		top: 3rem;
+		height: calc(100dvh - 3rem);
+		max-height: calc(100dvh - 3rem);
+		padding: 0.75rem;
+		border-inline-end: 1px solid var(--color-border);
+		background: var(--color-bg);
 	}
 
 	.backdrop.docked {
@@ -177,24 +290,41 @@
 	.controls {
 		position: absolute;
 		top: calc(1rem - 2px);
-		right: 1rem;
+		inset-inline-end: 1rem;
 		z-index: 1;
 		display: flex;
 		align-items: center;
 		gap: 0.35rem;
 	}
 
+	.compact-header .controls {
+		position: static;
+		justify-content: flex-end;
+		margin-bottom: 0.5rem;
+		flex-shrink: 0;
+	}
+
+	.controls-bottom .controls {
+		position: static;
+		order: 3;
+		flex-shrink: 0;
+		justify-content: flex-end;
+		margin: 0.75rem 0 0;
+		padding-top: 0.5rem;
+		border-top: 1px solid var(--color-border);
+	}
+
 	h2 {
 		flex-shrink: 0;
 		margin: 0 0 0.75rem;
-		padding-right: 2.5rem;
+		padding-inline-end: 2.5rem;
 		font-size: 1.15rem;
 		font-weight: 600;
 		letter-spacing: -0.02em;
 	}
 
 	.modal:has(.dock) h2 {
-		padding-right: 4.5rem;
+		padding-inline-end: 4.5rem;
 	}
 
 	.toolbar {
@@ -236,8 +366,8 @@
 	}
 
 	.dock[aria-pressed='true'] {
-		background: var(--color-border-strong);
-		color: var(--color-modal-text);
+		background: var(--color-surface-raised);
+		color: var(--color-text-muted);
 	}
 
 	.close:hover,
@@ -284,7 +414,7 @@
 
 	.body :global(p:not(.modal-links)) {
 		margin: 0 0 0.75rem;
-		text-align: justify;
+		text-align: start;
 		hyphens: auto;
 	}
 

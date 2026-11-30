@@ -2,7 +2,7 @@
 
 madmail-v2 uses **one consolidated database** (`state_dir/chatmail.db` for SQLite, or Postgres DSN from `maddy.conf`) containing the Madmail **imapsql** extension tables. Madmail splits `credentials.db` (auth KV) and `imapsql.db` (everything else); madmail-v2 can still read Madmail `passwords` tables that use `key`/`value` columns.
 
-**Backends:** SQLite (default) and **Postgres** (`DbPool::Postgres`, `migrations/postgres/`). Postgres supports Madmail schema import plus extension migrations.
+**Backends:** SQLite (default) and **Postgres** (`DbPool::Postgres`, `migrations/postgres/`). Postgres supports Madmail schema import plus extension migrations. Copy SQLite application tables with [`madmail db sqlite-to-postgres`](../guide/cli/db-sqlite-to-postgres.md). Operator how-to: [user-guide/18-postgres.md](../project/user-guide/18-postgres.md).
 
 Schema source of truth in code: `crates/chatmail-db/migrations/` (SQLite + Postgres variants).
 
@@ -23,7 +23,7 @@ Sample keys:
 
 | Key | CLI / admin | Notes |
 |-----|-------------|-------|
-| `__REGISTRATION_OPEN__` | [`registration`](../guide/cli/registration.md) | `/new` gate (default `false`) |
+| `__REGISTRATION_OPEN__` | [`registration`](../guide/cli/registration.md) | `/new` gate (default `true`, as seeded on install); with JIT, also the first-login IMAP/SMTP gate |
 | `__MESSAGE_RETENTION_ENABLED__` | admin settings | Hourly maildir purge toggle |
 | `__MESSAGE_RETENTION__` | admin settings | Duration (`30d`, `720h`, …) |
 | `__APPENDLIMIT__` / `__MAX_MESSAGE_SIZE__` | [`message-size`](../guide/cli/message-size.md) | Effective cap (min of both) |
@@ -173,7 +173,7 @@ Separate SQLite file (`{state_dir}/sharing.db`) — not in `chatmail.db`. Manage
 | `name` | TEXT |
 | `created_at` | TEXT |
 
-CLI: `madmail sharing` (create/list/delete). Admin HTTP `/admin/shares` not yet implemented.
+CLI: `madmail sharing` (create/list/edit/reserve/remove). The public on/off switch is not a column here. It is `__CONTACT_SHARING_ENABLED__` in the main `settings` table, falling back to config `enable_contact_sharing` when that row is absent. Disabling public pages does not delete this file. Admin RPC: `GET`/`POST /admin/services/contact_sharing`. Per-link admin HTTP `/admin/shares` is not implemented.
 
 ## Not replicated (Madmail-only)
 

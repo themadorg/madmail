@@ -19,8 +19,8 @@
 
 use chatmail_auth::{hash_password, is_importable_hash, normalize_username};
 use chatmail_db::{
-    account_info, blocklist, passwords, registration_tokens, AccountQuotaInfo, ADMIN_DELETE_REASON,
-    BULK_DELETE_REASON,
+    account_info, blocklist, is_reserved_address, passwords, registration_tokens, AccountQuotaInfo,
+    ADMIN_DELETE_REASON, BULK_DELETE_REASON,
 };
 use getrandom::getrandom;
 use serde::Deserialize;
@@ -112,6 +112,12 @@ async fn provision_account(
     username: &str,
     stored_hash: &str,
 ) -> Result<(), (u16, String)> {
+    // Share the JIT flight so simultaneous provisioning emits one creation event.
+    let flight = st.app.jit_flight(username);
+    let _guard = flight.lock().await;
+    let existed = passwords::user_exists(&st.pool, username)
+        .await
+        .map_err(db_err)?;
     passwords::create_user(&st.pool, username, stored_hash)
         .await
         .map_err(db_err)?;
@@ -124,6 +130,13 @@ async fn provision_account(
     registration_tokens::ensure_new_account_quota(&st.pool, username)
         .await
         .map_err(db_err)?;
+    if !existed {
+        st.app.webhooks.registered(
+            username,
+            chatmail_state::webhooks::RegistrationSource::Admin,
+            false,
+        );
+    }
     Ok(())
 }
 
@@ -286,6 +299,12 @@ async fn import_accounts(st: &AdminState, users: Vec<ImportUser>) -> AdminResult
 
         if st.app.auth.user_exists(&username) {
             skipped += 1;
+            continue;
+        }
+
+        if is_reserved_address(&username) {
+            skipped += 1;
+            errors.push(format!("{username}: reserved username"));
             continue;
         }
 

@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 # Incus harness sets REMOTE1/REMOTE2 before Python starts; keep them when .env
 # also defines deploy hosts (REMOTE1/REMOTE2 for make push).
 _incus_remotes = {}
-if os.getenv("DELTACHAT_TEST_INCUS"):
+if os.getenv("DELTACHAT_TEST_INCUS") or os.getenv("DELTACHAT_TEST_DOCKER"):
     for _key in ("REMOTE1", "REMOTE2"):
         _val = os.getenv(_key)
         if _val:
@@ -70,10 +70,11 @@ from scenarios import (
 )
 from utils.lxc import LXCManager
 from stress import run_stress
+from utils.accounts import account_addr, account_password
 
 REMOTE1 = os.getenv("REMOTE1", "127.0.0.1")
 REMOTE2 = os.getenv("REMOTE2", "127.0.0.1")
-ROOT_DIR = PROJECT_ROOT
+ROOT_DIR = os.getenv("DELTACHAT_TEST_ROOT", PROJECT_ROOT)
 
 def collect_server_logs(test_dir, remote1, remote2):
     from utils.ssh import run_ssh_command
@@ -97,11 +98,11 @@ def collect_server_logs(test_dir, remote1, remote2):
 
 def _ensure_secure_join(rpc, inviter, joiner) -> None:
     """Secure-join joiner to inviter when cross-server E2E is required."""
-    joiner_email = joiner.get_config("addr")
+    joiner_email = account_addr(joiner)
     contact = inviter.get_contact_by_addr(joiner_email)
-    if contact and contact.get_snapshot().is_verified:
+    if contact and contact.get_snapshot().e2ee_avail:
         return
-    print(f"  Secure-joining {inviter.get_config('addr')} <-> {joiner_email}...")
+    print(f"  Secure-joining {account_addr(inviter)} <-> {joiner_email}...")
     test_03_secure_join.run(rpc, inviter, joiner)
 
 
@@ -583,9 +584,9 @@ def main():
                         print(_green("✓ TEST #1 PASSED: Accounts created successfully"))
                 
                 # Store credentials for SMTP test
-                acc1_email = acc1.get_config("addr")
-                acc1_password = acc1.get_config("mail_pw")
-                acc2_email = acc2.get_config("addr")
+                acc1_email = account_addr(acc1)
+                acc1_password = account_password(acc1)
+                acc2_email = account_addr(acc2)
                 
                 # ── Helper: run a test with cool-mode wrapping ──
                 def _run_cool(num, fn):
@@ -903,6 +904,8 @@ def main():
         
         if not cool:
             print(f"\nTest finished. Results in {test_dir}")
+        if cool and any(status == "fail" for status in cool.status.values()):
+            success = False
         if not success:
             sys.exit(1)
 
