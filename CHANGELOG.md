@@ -1,3 +1,11 @@
+# [2.46.1](https://github.com/themadorg/madmail/compare/v2.46.0-unstable...v2.46.1-unstable) (2026-11-30)
+
+### Bug Fixes
+
+* drop a needless borrow in admin-api path reset ([5cba907](https://github.com/themadorg/madmail/commit/5cba90731be2b27f371480f97fefb0daea445bec))
+* reject admin paths that collide with POST routes ([77b5437](https://github.com/themadorg/madmail/commit/77b54376c87cb2d8e939b960ec7ddd0adacb217b))
+* remount the admin API when its path changes ([1fb0a0b](https://github.com/themadorg/madmail/commit/1fb0a0b95b83e65ebb0f01c1ef5e04507026b2e8)), [#252](https://github.com/themadorg/madmail/issues/252)
+
 # [2.46.0](https://github.com/themadorg/madmail/compare/v2.45.0-unstable...v2.46.0-unstable) (2026-11-30)
 
 ### Features
