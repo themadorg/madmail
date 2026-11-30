@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use chatmail_config::{parse_maddy_config, AppConfig, RuntimeListeners};
-use chatmail_db::{init_memory_db, set_setting, settings_keys};
+use chatmail_db::{delete_setting, init_memory_db, set_setting, settings_keys};
 use chatmail_state::AppState;
 
 use crate::context_cache::WwwContextCache;
@@ -1017,6 +1017,137 @@ async fn contact_sharing_rejects_multipart_form() {
     );
 }
 
+/// A database override gates public pages immediately and leaves sharing.db in place.
+#[tokio::test]
+async fn contact_sharing_override_hides_pages_without_deleting_links() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use chatmail_db::{get_sharing_contact, init_sharing_db};
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.enable_contact_sharing = false;
+    cfg.mail_domain = Some("share.test".into());
+    let sharing_db = dir.path().join("sharing.db");
+
+    let app = crate::www_router(crate::WwwState::new(
+        pool.clone(),
+        Arc::new(AppState::new(dir.path(), pool.clone())),
+        cfg.clone(),
+        dir.path(),
+    ));
+
+    let hidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/share")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !sharing_db.exists(),
+        "a disabled GET must not create sharing.db"
+    );
+
+    set_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED, "true")
+        .await
+        .unwrap();
+    let form = "url=https%3A%2F%2Fi.delta.chat%2F%23ABCDEF0123456789%26name%3DTest&name=Alice&slug=alicepage";
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/share")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+
+    set_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED, "false")
+        .await
+        .unwrap();
+    for uri in ["/share", "/alicepage"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    let rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/share")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+
+    let sharing_pool = init_sharing_db(&sharing_db).await.unwrap();
+    let row = get_sharing_contact(&sharing_pool, "alicepage")
+        .await
+        .unwrap()
+        .expect("saved link");
+    assert_eq!(row.name, "Alice");
+
+    // Same files and pool, new process state: the saved disable still wins over config.
+    cfg.enable_contact_sharing = true;
+    let restarted = crate::www_router(crate::WwwState::new(
+        pool.clone(),
+        Arc::new(AppState::new(dir.path(), pool.clone())),
+        cfg.clone(),
+        dir.path(),
+    ));
+    let still_hidden = restarted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/alicepage")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_hidden.status(), StatusCode::NOT_FOUND);
+
+    delete_setting(&pool, settings_keys::CONTACT_SHARING_ENABLED)
+        .await
+        .unwrap();
+    let restored = restarted
+        .oneshot(
+            Request::builder()
+                .uri("/alicepage")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::OK);
+    let page = to_bytes(restored.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("Alice"));
+}
+
 /// Dev browser access (WebIMAP + WebSMTP) also applies CORS to `POST /new` / OPTIONS.
 #[tokio::test]
 async fn new_account_cors_reflects_origin_when_browser_access_enabled() {
@@ -1325,5 +1456,140 @@ async fn documentation_follows_admin_language_even_with_reader_query() {
             );
             assert!(!html.contains("document-languages"));
         }
+    }
+}
+
+#[test]
+fn every_page_declares_the_favicon_and_the_colour_mode_control() {
+    let mut checked = 0;
+    for path in crate::assets::WwwAssets::iter() {
+        if !path.ends_with(".html") {
+            continue;
+        }
+        // app.html is the web client's own page, with its own head and control.
+        if path == "app.html" {
+            continue;
+        }
+        let file = crate::assets::WwwAssets::get(&path).expect("embedded page");
+        let src = String::from_utf8_lossy(&file.data);
+        assert!(
+            src.contains("rel=\"icon\""),
+            "{} does not declare a favicon",
+            path
+        );
+        assert!(
+            src.contains("class=\"mode-button\""),
+            "{} does not carry the colour mode control",
+            path
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no embedded pages were checked");
+}
+
+/// The icon paths are copied Lucide artwork, some of it Feather-derived, so both
+/// notices ship in every page that carries them. Keyed on the artwork rather than
+/// on a list of pages: adding the control somewhere new without its notice fails
+/// here instead of shipping.
+#[test]
+fn every_page_with_the_icons_carries_their_licence_notices() {
+    let mut checked = 0;
+    for path in crate::assets::WwwAssets::iter() {
+        if !path.ends_with(".html") {
+            continue;
+        }
+        let file = crate::assets::WwwAssets::get(&path).expect("embedded page");
+        let src = String::from_utf8_lossy(&file.data);
+        if !src.contains("class=\"mi-auto\"") {
+            continue;
+        }
+        assert!(
+            src.contains("Copyright (c) 2026 Lucide Icons and Contributors"),
+            "{} carries the icons without the Lucide copyright notice",
+            path
+        );
+        assert!(
+            src.contains("Permission to use, copy, modify, and/or distribute"),
+            "{} carries the icons without the ISC permission notice",
+            path
+        );
+        assert!(
+            src.contains("Copyright (c) 2013-present Cole Bemis"),
+            "{} carries the icons without the Feather copyright notice",
+            path
+        );
+        assert!(
+            src.contains("Permission is hereby granted, free of charge"),
+            "{} carries the icons without the MIT permission notice",
+            path
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no pages with the icons were checked");
+}
+
+#[test]
+fn logo_begins_with_its_xml_declaration() {
+    let file = crate::assets::WwwAssets::get("logo.svg").expect("logo.svg is embedded");
+    let src = String::from_utf8_lossy(&file.data);
+    assert!(
+        src.starts_with("<?xml"),
+        "an XML declaration must be the first thing in the document; with anything \
+         before it browsers reject the file and the favicon silently fails to render"
+    );
+}
+
+#[test]
+fn the_colour_mode_bootstrap_is_identical_in_every_copy() {
+    const OPEN: &str = "\n(function () {\n";
+    const CLOSE: &str = "\n})();\n";
+    const COPIES: [&str; 5] = [
+        "main.js",
+        "docker_docs.html",
+        "relay_docs.html",
+        "docs/fa/docker.html",
+        "docs/fa/relay.html",
+    ];
+    let mut first: Option<String> = None;
+    for path in COPIES {
+        let file = crate::assets::WwwAssets::get(path).expect("embedded copy");
+        let src = String::from_utf8_lossy(&file.data).into_owned();
+        assert_eq!(
+            src.matches(OPEN).count(),
+            1,
+            "{} does not contain exactly one bootstrap",
+            path
+        );
+        let start = src.find(OPEN).expect("bootstrap start");
+        let end = src[start..].find(CLOSE).expect("bootstrap end") + start + CLOSE.len();
+        let block = src[start..end].to_string();
+        match &first {
+            None => first = Some(block),
+            Some(expected) => assert_eq!(
+                expected, &block,
+                "{} has drifted from the copy in main.js",
+                path
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_colour_mode_bootstrap_sets_both_classes() {
+    let file = crate::assets::WwwAssets::get("main.js").expect("main.js is embedded");
+    let src = String::from_utf8_lossy(&file.data);
+    for needle in [
+        "classList.toggle('dark'",
+        "classList.toggle('light'",
+        "madmail-light",
+        "prefers-color-scheme: dark",
+        "--default-mode",
+    ] {
+        assert!(
+            src.contains(needle),
+            "the bootstrap no longer contains {}; selecting light stops working \
+             if .light is not applied alongside .dark",
+            needle
+        );
     }
 }
