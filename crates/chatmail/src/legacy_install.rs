@@ -861,8 +861,11 @@ fn effective_exec_lines(roots: &Roots, fragment: &Path, unit_name: &str) -> Resu
 }
 
 fn exec_lines_in(path: &Path) -> Result<Vec<ExecLine>> {
-    let text = fs::read_to_string(path)
-        .map_err(|err| ChatmailError::config(format!("read {}: {err}", path.display())))?;
+    // An unreadable fragment (a dangling alias symlink, a non-UTF-8 unit from
+    // another package) cannot be ours to migrate. Skip it instead of aborting.
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(Vec::new());
+    };
     let mut lines = Vec::new();
     for (index, raw) in text.lines().enumerate() {
         if let Some(line) = parse_exec_line(path, index, raw)? {
@@ -970,13 +973,18 @@ fn worth_identifying(path: &Path, roots: &Roots, stable: &Path) -> bool {
     if normalize_lexical(path) == normalize_lexical(stable) {
         return true;
     }
-    if entry_under(path, &roots.bin_dir) || entry_under_versions(path, &roots.install_root) {
+    if entry_under_versions(path, &roots.install_root) {
         return true;
     }
-    matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("maddy" | "madmail" | "maddy.exe" | "madmail.exe")
-    )
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if matches!(name, "maddy" | "madmail" | "maddy.exe" | "madmail.exe") {
+        return true;
+    }
+    // Identification runs the binary with `version`, so other daemons in the
+    // bin dir are never executed: only names that look like ours qualify.
+    entry_under(path, &roots.bin_dir) && (name.contains("maddy") || name.contains("madmail"))
 }
 
 fn uses_stable_entry(path: &Path, stable: &Path) -> bool {
@@ -1559,6 +1567,37 @@ mod tests {
         );
         let again = decide(&roots, &stable, ours).unwrap();
         assert!(matches!(again.action, Action::AlreadyCanonical));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_units_neither_abort_nor_get_executed() {
+        let (_dir, roots, stable) = layout();
+        let maddy = roots.bin_dir.join("maddy");
+        fs::write(&maddy, b"old-binary").unwrap();
+        write_unit(
+            &roots.etc_unit_dir.join("maddy.service"),
+            &format!("{} --config /etc/maddy/maddy.conf run", maddy.display()),
+        );
+        std::os::unix::fs::symlink(
+            _dir.path().join("gone.service"),
+            roots.etc_unit_dir.join("dangling.service"),
+        )
+        .unwrap();
+        let foreign = roots.bin_dir.join("food");
+        fs::write(&foreign, b"other-daemon").unwrap();
+        write_unit(
+            &roots.etc_unit_dir.join("food.service"),
+            &foreign.display().to_string(),
+        );
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ours = |path: &Path| {
+            asked.borrow_mut().push(path.to_path_buf());
+            path == maddy || path == stable
+        };
+        let inspection = decide(&roots, &stable, ours).unwrap();
+        assert!(matches!(inspection.action, Action::Migrate(_)));
+        assert!(!asked.borrow().iter().any(|path| path == &foreign));
     }
 
     #[cfg(unix)]
