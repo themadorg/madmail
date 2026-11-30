@@ -133,7 +133,7 @@ macro_rules! db_fetch_optional {
     ($pool:expr, $ty:ty, $sql:expr $(, $bind:expr)*) => {{
         match ($pool).connection() {
             $crate::pool::DbConnection::Sqlite(__p) => {
-                sqlx::query_as::<_, $ty>($sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(($sql).to_string()))
                     $(.bind($bind))*
                     .fetch_optional(__p)
                     .await
@@ -141,7 +141,7 @@ macro_rules! db_fetch_optional {
             }
             $crate::pool::DbConnection::Postgres(__p) => {
                 let __pg_sql = $crate::pool::pg_sql($sql);
-                sqlx::query_as::<_, $ty>(&__pg_sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(__pg_sql))
                     $(.bind($bind))*
                     .fetch_optional(__p)
                     .await
@@ -157,7 +157,7 @@ macro_rules! db_fetch_one {
     ($pool:expr, $ty:ty, $sql:expr $(, $bind:expr)*) => {{
         match ($pool).connection() {
             $crate::pool::DbConnection::Sqlite(__p) => {
-                sqlx::query_as::<_, $ty>($sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(($sql).to_string()))
                     $(.bind($bind))*
                     .fetch_one(__p)
                     .await
@@ -165,7 +165,7 @@ macro_rules! db_fetch_one {
             }
             $crate::pool::DbConnection::Postgres(__p) => {
                 let __pg_sql = $crate::pool::pg_sql($sql);
-                sqlx::query_as::<_, $ty>(&__pg_sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(__pg_sql))
                     $(.bind($bind))*
                     .fetch_one(__p)
                     .await
@@ -181,7 +181,7 @@ macro_rules! db_fetch_all {
     ($pool:expr, $ty:ty, $sql:expr $(, $bind:expr)*) => {{
         match ($pool).connection() {
             $crate::pool::DbConnection::Sqlite(__p) => {
-                sqlx::query_as::<_, $ty>($sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(($sql).to_string()))
                     $(.bind($bind))*
                     .fetch_all(__p)
                     .await
@@ -189,7 +189,7 @@ macro_rules! db_fetch_all {
             }
             $crate::pool::DbConnection::Postgres(__p) => {
                 let __pg_sql = $crate::pool::pg_sql($sql);
-                sqlx::query_as::<_, $ty>(&__pg_sql)
+                sqlx::query_as::<_, $ty>(sqlx::AssertSqlSafe(__pg_sql))
                     $(.bind($bind))*
                     .fetch_all(__p)
                     .await
@@ -213,7 +213,7 @@ macro_rules! db_execute {
     ($pool:expr, $sql:expr $(, $bind:expr)*) => {{
         match ($pool).connection() {
             $crate::pool::DbConnection::Sqlite(__p) => {
-                sqlx::query($sql)
+                sqlx::query(sqlx::AssertSqlSafe(($sql).to_string()))
                     $(.bind($bind))*
                     .execute(__p)
                     .await
@@ -221,7 +221,7 @@ macro_rules! db_execute {
             }
             $crate::pool::DbConnection::Postgres(__p) => {
                 let __pg_sql = $crate::pool::pg_sql($sql);
-                sqlx::query(&__pg_sql)
+                sqlx::query(sqlx::AssertSqlSafe(__pg_sql))
                     $(.bind($bind))*
                     .execute(__p)
                     .await
@@ -380,8 +380,7 @@ pub(crate) async fn run_migrations(pool: &DbPool) -> Result<()> {
     }
 
     match pool.connection() {
-        crate::pool::DbConnection::Sqlite(p) => sqlx::migrate!("./migrations/sqlite")
-            .run(p)
+        crate::pool::DbConnection::Sqlite(p) => crate::migration_compat::run(p)
             .await
             .map_err(map_migration_error)?,
         crate::pool::DbConnection::Postgres(p) => sqlx::migrate!("./migrations/postgres")
@@ -417,13 +416,13 @@ async fn apply_legacy_schema_tables(pool: &DbPool) -> Result<()> {
     for sql in stmts {
         match pool.connection() {
             crate::pool::DbConnection::Sqlite(p) => {
-                sqlx::query(sql)
+                sqlx::query(*sql)
                     .execute(p)
                     .await
                     .map_err(ChatmailError::from)?;
             }
             crate::pool::DbConnection::Postgres(p) => {
-                sqlx::query(sql)
+                sqlx::query(*sql)
                     .execute(p)
                     .await
                     .map_err(ChatmailError::from)?;
@@ -659,8 +658,15 @@ pub fn pg_sql(sql: &str) -> String {
 fn map_migration_error(e: sqlx::migrate::MigrateError) -> ChatmailError {
     if let sqlx::migrate::MigrateError::VersionMismatch(version) = e {
         return ChatmailError::config(format!(
-            "migration {version} no longer matches the database checksum (the .sql file changed after it was applied). \
-             For local SQLite dev, run `make reset-db` then `make restart`"
+            "migration {version} no longer matches the database checksum. \
+             Keep a complete backup of the state directory (including SQLite WAL files) and use a verified compatible binary. \
+             Do not reset the database or overwrite migration checksums; investigate the unrecognized migration before retrying"
+        ));
+    }
+    if let sqlx::migrate::MigrateError::Dirty(version) = e {
+        return ChatmailError::config(format!(
+            "migration {version} is recorded as failed. Preserve a complete backup and investigate the failed migration; \
+             do not delete migration records or mark them successful to force startup"
         ));
     }
     ChatmailError::Db(sqlx::Error::Migrate(Box::new(e)))

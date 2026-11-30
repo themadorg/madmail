@@ -271,6 +271,16 @@ mod tests {
     }
 
     #[test]
+    fn bash_completion_includes_admin_api_path() {
+        let script = bash_completion("madmail").unwrap();
+        assert!(
+            script.contains("admin-api"),
+            "bash completion should include admin-api"
+        );
+        assert!(script.contains("path"));
+    }
+
+    #[test]
     fn bash_completion_includes_queue_subcommand() {
         let script = bash_completion("madmail").unwrap();
         assert!(
@@ -338,6 +348,20 @@ mod tests {
         assert!(
             script.contains("--domain"),
             "bash completion should offer federation transport --domain"
+        );
+    }
+
+    #[test]
+    fn bash_completion_includes_sharing_toggle() {
+        let script = bash_completion("madmail").unwrap();
+        let marker = script
+            .find("__sharing)")
+            .or_else(|| script.find("sharing)"))
+            .expect("bash completion should list sharing");
+        let arm = script[marker..].split(";;").next().unwrap_or("");
+        assert!(
+            arm.contains("status") && arm.contains("enable") && arm.contains("disable"),
+            "bash completion should offer sharing status, enable, and disable: {arm}"
         );
     }
 

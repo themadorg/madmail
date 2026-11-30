@@ -219,7 +219,10 @@ Extended documentation:
 	Outbound delivery DNS override cache.
 
 *sharing*
-	Delta Chat contact share links.
+	Delta Chat contact share links. *status*, *enable*, and *disable*
+	switch the public pages. A saved setting overrides the config file and
+	applies on the next HTTP request. A file-only change needs a restart.
+	Saved links stay in *sharing.db*.
 
 *message\-size*
 	View or set maximum message size limits.
@@ -448,6 +451,12 @@ Print the DKIM TXT to publish at *default.\_domainkey*, then verify DNS:
 	madmail dkim status
 
 # OPERATOR WEBHOOKS
+
+Show or move the admin API mount with *madmail admin-api path*.
+*--reset* deletes the database override. A running server is asked to
+remount at the path that is still mounted, then at the built-in path.
+A refused remount keeps the saved path and the command still succeeds.
+A file or environment *admin_path* protects the value.
 
 Enable the embedded dashboard with *madmail admin-web enable* and apply
 HTTP route changes with *madmail reload*. In Services, configure Operator

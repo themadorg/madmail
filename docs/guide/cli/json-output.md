@@ -422,6 +422,21 @@ On Windows the result has no `left_in_place` and no `found`: a dry run returns
 }
 ```
 
+### `admin-api path`
+
+```json
+{
+  "ok": true,
+  "command": "admin-api path",
+  "data": {
+    "path": "/api/admin",
+    "api_url": "https://your-server/api/admin"
+  }
+}
+```
+
+A set or reset uses the same `command` and adds `message`. `data.reset` is `true` after `--reset`. `data.applied` is true only when a remount was accepted. `data.restart_required` is the opposite. `data.diagnostic` is optional and is present when a candidate refused the remount; the command still exits 0 and keeps the saved path.
+
 ### `admin-web status`
 
 ```json
@@ -1136,6 +1151,32 @@ madmail-v2 writes `quotas`.
   }
 }
 ```
+
+### `sharing status`
+
+`source` is `config` when no override is saved, and `database` after `enable` or `disable`. `config_enabled` is the file fallback. `reload_required` is `false` in both cases: `madmail reload` is not how this setting is applied. `file_change_requires_restart` is true when `source` is `config`. A saved row applies on the next HTTP request. A file-only value is the one captured at process start.
+
+```json
+{
+  "ok": true,
+  "command": "sharing status",
+  "data": {
+    "enabled": false,
+    "source": "config",
+    "config_enabled": false,
+    "reload_required": false,
+    "file_change_requires_restart": true
+  }
+}
+```
+
+### `sharing enable`
+
+Same `data` fields as `sharing status`, with `enabled` true and `source` set to `database`. `message` is `Contact sharing enabled`.
+
+### `sharing disable`
+
+Same `data` fields as `sharing status`, with `enabled` false and `source` set to `database`. `message` is `Contact sharing disabled`. Saved links are not deleted.
 
 ### `sharing create` / `edit` / `reserve` / `remove`
 
