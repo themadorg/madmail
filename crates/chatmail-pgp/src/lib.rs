@@ -135,10 +135,7 @@ fn header_content_type_is_multipart_mixed(text: &str) -> bool {
             continued = line.to_string();
         }
     }
-    if !continued.is_empty() && content_type_line_is_multipart_mixed(&continued) {
-        return true;
-    }
-    false
+    !continued.is_empty() && content_type_line_is_multipart_mixed(&continued)
 }
 
 fn content_type_line_is_multipart_mixed(line: &str) -> bool {
