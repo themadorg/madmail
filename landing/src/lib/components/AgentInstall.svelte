@@ -1,71 +1,89 @@
 <script>
 	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
-	import CodeBlock from '$lib/components/CodeBlock.svelte';
-	import { agentInstallCommand, agentQuickstart } from '$lib/agentInstall.js';
+	import { agentQuickstart } from '$lib/agentInstall.js';
 
 	const { t, localize } = useSiteLanguage();
 </script>
 
-<details class="agent-install">
-	<summary>{t('Install for agents')}</summary>
-	<div class="agent-install-panel">
-		<p>{t('Set up a fresh Linux server for agent email in one command.')}</p>
-		<p class="requirements">
-			{t('Linux x86_64, systemd, glibc 2.38+, curl and sudo. Configure DNS and allow ACME on port 80 first. Replace the example domain and contact email before running. Do not use this on an existing installation.')}
-		</p>
-		<CodeBlock code={agentInstallCommand} wrap />
-		<p class="requirements">
-			{t('Installs Madmail, enables WebSMTP and WebIMAP server-wide, and starts the service. Account and encryption-key setup follow in the guide.')}
-		</p>
-		<a href={localize(`${agentQuickstart}#install-for-agents-on-linux`)}>{t('Full agent email quickstart')}</a>
-	</div>
-</details>
+<a href={localize(agentQuickstart)}><span>{t('Give Your AI Agent an Inbox')}</span></a>
 
 <style>
-	.agent-install {
-		width: min(44rem, 100%);
-		margin: 1rem 0;
-	}
-
-	summary {
+	a {
 		display: inline-flex;
 		min-height: 2.75rem;
 		align-items: center;
+		margin: 1rem 0;
 		padding: 0.65rem 1.35rem;
 		border: 1px solid var(--color-btn-border);
 		border-radius: 999px;
 		color: var(--color-btn-fg);
 		font-size: 0.95rem;
 		font-weight: 500;
-		list-style: none;
-		cursor: pointer;
+		text-decoration: none;
 	}
 
-	summary::-webkit-details-marker { display: none; }
-
-	summary:hover {
-		border-color: var(--color-hover-border);
-		background: var(--color-hover);
+	a:hover {
+		background-color: var(--color-hover);
 	}
 
-	summary:focus-visible,
 	a:focus-visible {
 		outline: 2px solid currentColor;
 		outline-offset: 4px;
 	}
 
-	.agent-install-panel {
-		margin-top: 1rem;
-		padding: 1.25rem;
-		border: 1px solid var(--color-btn-border);
-		border-radius: 0.75rem;
-		background: var(--color-bg);
-		color: var(--color-text);
-		text-align: start;
-		overflow-wrap: anywhere;
+	@supports (background: conic-gradient(#4b5364, #fff)) {
+		a {
+			--agent-fill: var(--color-surface);
+			position: relative;
+			isolation: isolate;
+			overflow: hidden;
+			border: 0;
+			padding: calc(0.65rem + 1px) calc(1.35rem + 1px);
+		}
+
+		a::before,
+		a::after {
+			content: '';
+			position: absolute;
+			pointer-events: none;
+		}
+
+		a::before {
+			top: 50%;
+			left: 50%;
+			width: 115%;
+			aspect-ratio: 1;
+			background: conic-gradient(
+				#4b5364, #78c4d2 10%, #f9fafc 17%, #8288dc 25%, #414759 43%,
+				#b788d1 58%, #e8c8a9 67%, #f9fafc 72%, #798b9e 80%, #4b5364
+			);
+			transform: translate(-50%, -50%) rotate(125deg);
+		}
+
+		a::after {
+			inset: 2px;
+			border-radius: inherit;
+			background: var(--agent-fill);
+		}
+
+		a:hover, a:focus-visible {
+			--agent-fill: var(--color-hover);
+		}
+
+		span {
+			position: relative;
+			z-index: 1;
+		}
+
+		@media (prefers-reduced-motion: no-preference) {
+			a::before {
+				animation: metal-rim 4s linear infinite;
+			}
+		}
 	}
 
-	p { margin: 0 0 1rem; line-height: 1.6; }
-	.requirements { font-size: 0.875rem; color: var(--color-text-subtle); }
-	a { display: inline-block; margin-top: 1rem; color: var(--color-text); }
+	@keyframes metal-rim {
+		from { transform: translate(-50%, -50%) rotate(125deg); }
+		to { transform: translate(-50%, -50%) rotate(485deg); }
+	}
 </style>
