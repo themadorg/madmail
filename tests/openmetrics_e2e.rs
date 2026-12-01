@@ -87,10 +87,8 @@ async fn smtp_submit_encrypted(smtp_addr: SocketAddr) {
     cmd(&mut stream, &mut buf, "MAIL FROM:<u@test>", "250").await;
     cmd(&mut stream, &mut buf, "RCPT TO:<u@test>", "250").await;
     cmd(&mut stream, &mut buf, "DATA", "354").await;
+    // Keep blank lines: they separate MIME part headers from bodies.
     for line in body.lines() {
-        if line.is_empty() {
-            continue;
-        }
         stream
             .write_all(format!("{line}\r\n").as_bytes())
             .await
