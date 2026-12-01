@@ -1,3 +1,9 @@
+# [2.47.3](https://github.com/themadorg/madmail/compare/v2.47.2-unstable...v2.47.3-unstable) (2026-12-01)
+
+### Bug Fixes
+
+* **landing:** link the animated AI inbox button to the guide ([537cb9d](https://github.com/themadorg/madmail/commit/537cb9dfa9ec761e51481fec2d6945858c8211e5))
+
 # [2.47.2](https://github.com/themadorg/madmail/compare/v2.47.1-unstable...v2.47.2-unstable) (2026-12-01)
 
 ### Bug Fixes
