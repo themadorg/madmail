@@ -1,6 +1,6 @@
 # Enable debug logging
 
-[فارسی](debug-logging.fa.md) · [Русский](debug-logging.ru.md)
+[فارسی](debug-logging-fa.md) · [Русский](debug-logging-ru.md)
 
 Enable debug logging when you need more detail about SMTP, IMAP, or message
 delivery. Edit the configuration file Madmail reads at startup. For a standard

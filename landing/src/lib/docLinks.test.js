@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveHref, sourcePathFromFile, splitHash } from './docLinks.js';
+import { renderMarkdown } from './renderMarkdown.js';
 
 const USER_GUIDE = 'content/docs/project/user-guide/02-quick-start.md';
 const IP_ACME = 'content/docs/install-simple-ip-acme.md';
@@ -89,4 +90,13 @@ test('heuristics still work when mdsvex omits file.path', () => {
 		resolveHref('./12-dns-mail-auth.md', ''),
 		'/docs/project/user-guide/12-dns-mail-auth'
 	);
+});
+
+test('links between translations retain their explicit destination language', () => {
+	const fa = renderMarkdown('[English](debug-logging.md) · [Русский](debug-logging-ru.md#restart)', 'guide/debug-logging-fa');
+	assert.match(fa, /href="\/docs\/guide\/debug-logging" hreflang="en"/);
+	assert.match(fa, /href="\/docs\/guide\/debug-logging-ru#restart" hreflang="ru"/);
+	const en = renderMarkdown('[فارسی](debug-logging-fa.md) · [Configuration](configuration.md)', 'guide/debug-logging');
+	assert.match(en, /href="\/fa\/docs\/guide\/debug-logging-fa" hreflang="fa"/);
+	assert.match(en, /href="\/docs\/guide\/configuration">Configuration/);
 });

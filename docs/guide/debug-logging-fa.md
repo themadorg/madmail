@@ -1,6 +1,6 @@
 # فعال‌سازی لاگ دیباگ
 
-[English](debug-logging.md) · [Русский](debug-logging.ru.md)
+[English](debug-logging.md) · [Русский](debug-logging-ru.md)
 
 زمانی که به جزئیات بیشتری درباره SMTP، IMAP یا تحویل پیام‌ها نیاز دارید، لاگ دیباگ را فعال کنید. فایل پیکربندی‌ای را که Madmail در هنگام راه‌اندازی می‌خواند ویرایش کنید. در یک نصب استاندارد، این فایل `/etc/madmail/madmail.conf` است. اگر سرویس از `--config` استفاده می‌کند، فایل مشخص‌شده در آن را ویرایش کنید. در نصب‌های مبتنی بر systemd، دستور سرویس را با `sudo systemctl show madmail -p ExecStart` بررسی کنید.
 
