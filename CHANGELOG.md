@@ -1,3 +1,19 @@
+# [2.47.0](https://github.com/themadorg/madmail/compare/v2.46.1-unstable...v2.47.0-unstable) (2026-12-01)
+
+### Features
+
+* **landing:** Airmail design tokens and base styles ([0ebb2e8](https://github.com/themadorg/madmail/commit/0ebb2e8864796a1fa5bbb1b63b5f259e0f55c750))
+* **landing:** English, Persian, Spanish and Russian editions ([e8b904d](https://github.com/themadorg/madmail/commit/e8b904dd3ab38e2e344881a38e61196efd917452))
+* **landing:** localize and square the docs, blog and release chrome ([569cc78](https://github.com/themadorg/madmail/commit/569cc78070aeed9577ff27963bc080d4f197f988))
+* **landing:** localized metadata, structured data and crawler files ([a757002](https://github.com/themadorg/madmail/commit/a757002a7faa2e35af99bf5c8105bd586abb9e65))
+* **landing:** redesign the home page as Madmail's own mail ([bdfa0a5](https://github.com/themadorg/madmail/commit/bdfa0a52a961ffba4beb6d6c5d3cd7e834d61db0))
+
+### Bug Fixes
+
+* **landing:** tag localized docs header labels with their language ([bebf3f8](https://github.com/themadorg/madmail/commit/bebf3f866a13bf2e34f65e0e62e2bd4ccedfa013))
+* **windows:** add no\_turn to newer InstallArgs and open the configured TURN relay range ([bed251f](https://github.com/themadorg/madmail/commit/bed251f56eb2697ff7e6b06f17f73f033a3625ed))
+* **windows:** open TURN media UDP range; installer TURN option ([d7e75ce](https://github.com/themadorg/madmail/commit/d7e75cebb52c505b4ad75da52d7918acfec228e4))
+
 # [2.46.1](https://github.com/themadorg/madmail/compare/v2.46.0-unstable...v2.46.1-unstable) (2026-11-30)
 
 ### Bug Fixes
