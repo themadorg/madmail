@@ -27,6 +27,8 @@ alternative formats, not two automatically merged files. `.toml` selects TOML;
 `madmail reload` re-resolves database-backed runtime values; it does not reread files
 or obtain changed systemd environment variables.
 
+For debug verbosity, see [Enable debug logging](debug-logging.md).
+
 ## Examples
 
 Top-level TOML (place before any TOML table headers):
