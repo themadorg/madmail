@@ -11,6 +11,16 @@ This document is the short path into the project. For a deeper tour of the codeb
 - Design source of truth for significant behavior: [`docs/TDD/`](docs/TDD/).
 - Client and federation **interop with Madmail v1** matters; document intentional differences.
 
+## Branch names
+
+Use `<type>/<short-kebab-case-description>` for contribution branches. Pick a
+prefix that describes the work, such as `feat/`, `fix/`, `docs/`, or
+`chore/`. Examples include `fix/admin-api-path` and
+`docs/debug-logging-guide`.
+
+The `codex/` prefix is prohibited. AI-assisted changes follow the same naming
+convention as other contributions.
+
 ## Development setup
 
 Requirements:
