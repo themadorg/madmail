@@ -1,3 +1,9 @@
+# [2.47.2](https://github.com/themadorg/madmail/compare/v2.47.1-unstable...v2.47.2-unstable) (2026-12-01)
+
+### Bug Fixes
+
+* **landing:** make the Airmail redesign opt-in ([3e7cf14](https://github.com/themadorg/madmail/commit/3e7cf14dc461351b7b4b4f91f448ac3e0cfa6b0c))
+
 # [2.47.1](https://github.com/themadorg/madmail/compare/v2.47.0-unstable...v2.47.1-unstable) (2026-12-01)
 
 ### Bug Fixes
