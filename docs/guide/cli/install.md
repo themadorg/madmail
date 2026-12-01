@@ -414,7 +414,8 @@ original paths, optional custom certificate paths, and output/preview options.
 | `--http-listen` | | address:port | `0.0.0.0:80` | HTTP-01 listener; public ACME validation must reach port 80. |
 | `--install-service` | | — | off | Windows: register service after install; notice only on Unix. |
 | `--start-service` | | — | off | Windows: register and start service after install; notice only on Unix. |
-| `--firewall` | | — | off | Windows: apply mail/HTTP firewall rules after install; notice only on Unix. |
+| `--firewall` | | — | off | Windows: apply mail/HTTP firewall rules (plus TURN when enabled) after install; notice only on Unix. |
+| `--no-turn` | | — | off | Disable embedded TURN (Delta Chat audio/video); TURN is on by default. |
 | `--help` | `-h` | — | — | Show options supported by this binary. |
 
 
