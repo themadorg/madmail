@@ -9,6 +9,8 @@
 	import DocTreeModal from '$lib/components/DocTreeModal.svelte';
 	import SiteMeta from '$lib/components/SiteMeta.svelte';
 	import { docTreeModal } from '$lib/docTreeModal.svelte.js';
+	import { homePath, langDir } from '$lib/i18n/index.js';
+	import { loadPreference, savePreference } from '$lib/locale.svelte.js';
 	import madmailLogoUrl from '$lib/logoUrl.js';
 	import { madMode } from '$lib/madMode.svelte.js';
 	import { theme, watchSystemTheme } from '$lib/theme.svelte.js';
@@ -21,6 +23,20 @@
 	const { siteLanguage, setSiteLanguage, localize, t } = scope;
 	const pathname = $derived(stripLanguagePrefix(page.url.pathname));
 	onMount(watchSystemTheme);
+	onMount(loadPreference);
+
+	/* Keep <html lang/dir> right across client navigation; hooks.server.js sets it for prerendered HTML. */
+	$effect(() => {
+		if (!browser) return;
+		const lang = page.data?.lang ?? 'en';
+		document.documentElement.lang = lang;
+		document.documentElement.dir = langDir(lang);
+		/* Opening a home edition is a language choice: docs and releases chrome follow it. */
+		if (page.data?.lang && page.url.pathname === homePath(page.data.lang)) {
+			untrack(() => savePreference(page.data.lang));
+		}
+	});
+	/* The /fa edition (docs, blog, releases, phone) also has localized links and generated labels. */
 	$effect(() => {
 		const language = languageFromPath(page.url.pathname);
 		untrack(() => setSiteLanguage(language));
@@ -28,8 +44,7 @@
 	$effect(() => {
 		if (!browser) return;
 		page.url.pathname;
-		document.documentElement.lang = siteLanguage.code === 'fa' ? 'fa' : 'en';
-		document.documentElement.dir = siteLanguage.code === 'fa' ? 'rtl' : 'ltr';
+		siteLanguage.code;
 		queueMicrotask(() => {
 			for (const [selector, message] of [['.code-copy', 'Copy code'], ['.code-edit', 'Edit code'], ['.code-undo', 'Undo changes']]) {
 				document.querySelectorAll(selector).forEach((button) => button.setAttribute('aria-label', t(message)));
@@ -43,7 +58,7 @@
 
 	$effect(() => {
 		if (!browser) return;
-		document.documentElement.classList.toggle('docs-theme', pathname === '/docs' || pathname.startsWith('/docs/') || pathname === '/releases' || pathname.startsWith('/releases/') || pathname === '/blog' || pathname.startsWith('/blog/'));
+		document.documentElement.classList.toggle('docs-theme', /^\/(docs|releases|blog)(\/|$)/.test(pathname));
 	});
 
 	let activeTransition;
@@ -71,6 +86,7 @@
 	$effect(() => {
 		if (!browser) return;
 
+		document.documentElement.dataset.theme = theme.light ? 'light' : 'dark';
 		if (theme.light) {
 			document.documentElement.dataset.light = '';
 		} else {
@@ -127,6 +143,7 @@
 	<link rel="icon" href="/favicon.ico" sizes="any" />
 	<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32" />
 	<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+	<link rel="manifest" href="/site.webmanifest" />
 	<link rel="stylesheet" href="/fonts/fonts.css" />
 </svelte:head>
 

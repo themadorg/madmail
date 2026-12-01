@@ -7,7 +7,7 @@ import { releases } from '$lib/releases.js';
 export const prerender = true;
 
 const pages = {
-	'': () => Promise.all([import('../../+page.js'), import('../../+page.svelte')]),
+	'': () => Promise.all([import('../../[lang=locale]/+page.js'), import('../../[lang=locale]/+page.svelte')]),
 	docs: () => Promise.all([import('../../docs/+page.js'), import('../../docs/+page.svelte')]),
 	'docs/quick-setup': () => Promise.all([import('../../docs/quick-setup/+page.js'), import('../../docs/quick-setup/+page.svelte')]),
 	blog: () => Promise.all([import('../../blog/+page.js'), import('../../blog/+page.svelte')]),
@@ -30,7 +30,7 @@ export function entries() {
 export async function load(event) {
 	const path = event.params.path ?? '';
 	let modules;
-	const params = { ...event.params, locale: 'fa' };
+	const params = { ...event.params, locale: 'fa', lang: 'fa' };
 	if (path === 'mobile') redirect(301, '/fa/phone');
 	if (path === 'docs/features') redirect(301, '/fa/docs/project/user-guide/01-what-is-chatmail');
 	if (path === 'docs/deployment') redirect(301, '/fa/docs/project/user-guide/11-deployment-ip-domain-certs');
