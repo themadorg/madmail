@@ -245,7 +245,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: admin@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: admin@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "admin@example.org".parse().unwrap());
@@ -282,7 +282,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@evil.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@evil.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@evil.test".parse().unwrap());
         headers.insert("x-mail-to", "user@example.org".parse().unwrap());
@@ -333,7 +333,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "user@example.org".parse().unwrap());
@@ -364,7 +364,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "user@example.org".parse().unwrap());
@@ -393,7 +393,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("[1.2.3.4]", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: alice@1.2.3.4\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: alice@1.2.3.4\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "alice@1.2.3.4".parse().unwrap());
@@ -418,7 +418,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: x\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: x\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "not-an-email".parse().unwrap());
@@ -451,7 +451,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: alice@example.org, bob@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: alice@example.org, bob@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.append("x-mail-to", "alice@example.org".parse().unwrap());
@@ -479,7 +479,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: a@peer.test\r\nTo: ghost@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: a@peer.test\r\nTo: ghost@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "sender@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "ghost@example.org".parse().unwrap());
@@ -506,7 +506,7 @@ mod tests {
             local_domains: chatmail_types::build_local_domains("example.org", None),
         };
 
-        let pgp = b"From: admin@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let pgp = b"From: admin@peer.test\r\nTo: user@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut headers = HeaderMap::new();
         headers.insert("x-mail-from", "admin@peer.test".parse().unwrap());
         headers.insert("x-mail-to", "user@example.org".parse().unwrap());

@@ -2050,7 +2050,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = MailboxStore::new(tmp.path());
         store.init_user_dir("u@test").await.unwrap();
-        let body = b"From: a@b.test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: a@b.test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&store, "u@test", "m1", body).await.unwrap();
         store_add_flags(&store, "u@test", "INBOX", "m1", true, false)
             .await
@@ -2070,7 +2070,7 @@ mod tests {
         let store = MailboxStore::new(tmp.path());
         store.init_user_dir("u@test").await.unwrap();
         store.init_mailbox_dir("u@test", "DeltaChat").await.unwrap();
-        let body = b"From: a@b.test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: a@b.test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&store, "u@test", "m1", body).await.unwrap();
         move_message(&store, "u@test", "INBOX", "DeltaChat", "m1")
             .await
@@ -2152,7 +2152,7 @@ mod tests {
         let pool = chatmail_db::init_memory_db().await.unwrap();
         let store = MailboxStore::new(dir.path());
         let ctx = AppState::new(dir.path(), pool);
-        let body = b"From: a@b.test\r\nTo: u@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: a@b.test\r\nTo: u@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&store, "u@example.org", "m1", body)
             .await
             .unwrap();
@@ -2305,7 +2305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = chatmail_db::init_memory_db().await.unwrap();
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
-        let body = b"From: a@b.test\r\nTo: u@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: a@b.test\r\nTo: u@example.org\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&ctx.mailbox_store, "u@example.org", "m1", body)
             .await
             .unwrap();
@@ -2634,7 +2634,7 @@ mod integration_tests {
             .unwrap();
 
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
-        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&ctx.mailbox_store, "u@test", "m1", body)
             .await
             .unwrap();
@@ -2885,7 +2885,7 @@ mod integration_tests {
     }
 
     fn large_pgp_mime_body(min_bytes: usize) -> Vec<u8> {
-        let header = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let header = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         let mut body = header.to_vec();
         if body.len() < min_bytes {
             body.extend(std::iter::repeat_n(b'X', min_bytes - body.len()));
@@ -3035,7 +3035,7 @@ mod integration_tests {
 
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
         ctx.auth.hydrate(&pool).await.unwrap();
-        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&ctx.mailbox_store, "u@test", "m1", body)
             .await
             .unwrap();
@@ -3132,7 +3132,7 @@ mod integration_tests {
 
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
         ctx.auth.hydrate(&pool).await.unwrap();
-        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         write_blob(&ctx.mailbox_store, "u@test", "m1", body)
             .await
             .unwrap();
@@ -3229,7 +3229,7 @@ mod integration_tests {
             .unwrap();
         let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
         ctx.auth.hydrate(&pool).await.unwrap();
-        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b--\r\n";
+        let body = b"From: u@test\r\nTo: u@test\r\nContent-Type: multipart/encrypted; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nv\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--b--\r\n";
         // First message already in the mailbox.
         write_blob(&ctx.mailbox_store, "u@test", "m1", body)
             .await
