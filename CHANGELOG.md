@@ -1,3 +1,14 @@
+# [2.47.1](https://github.com/themadorg/madmail/compare/v2.47.0-unstable...v2.47.1-unstable) (2026-12-01)
+
+### Bug Fixes
+
+* allow unused systemd migration helpers on Windows ([6a378c3](https://github.com/themadorg/madmail/commit/6a378c331fa49f7cbe7c55d966c56c54259e2522))
+* ask before switching a leftover maddy service ([2d49f7a](https://github.com/themadorg/madmail/commit/2d49f7ac54d4a50721d099b6104c8d3dde2effb3))
+* point legacy maddy services at the active madmail binary ([2a52172](https://github.com/themadorg/madmail/commit/2a521727a0f39d1734bfb2a540aff2af63ca99f0)), [#244](https://github.com/themadorg/madmail/issues/244)
+* **legacy-migrate:** skip unreadable units and never run foreign binaries ([feedbf6](https://github.com/themadorg/madmail/commit/feedbf672fd742db5af808c9aa8ea8dc02a9d9c3))
+* **pgp:** require real PGP/MIME structure for encryption gate ([9d87ac9](https://github.com/themadorg/madmail/commit/9d87ac904de79a2ac6ebaf2590b08ece5637a2a7))
+* **pgp:** require the full RFC 3156 structure and a real mailer-daemon sender ([40dc80b](https://github.com/themadorg/madmail/commit/40dc80bf8f54775788a8e1fc80d70500016f878e))
+
 # [2.47.0](https://github.com/themadorg/madmail/compare/v2.46.1-unstable...v2.47.0-unstable) (2026-12-01)
 
 ### Features
