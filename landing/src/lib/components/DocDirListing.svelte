@@ -83,7 +83,7 @@
 		list-style: none;
 		line-height: 1.4;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.75rem;
 		overflow: hidden;
 	}
 
@@ -133,4 +133,6 @@
 		height: 1rem;
 		color: var(--color-text-faint);
 	}
+
+	:global(html[data-airmail]) .section ul.list { border-radius: 0; }
 </style>

@@ -26,7 +26,7 @@
 		flex-shrink: 0;
 		padding: 0.45rem 0.7rem;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.5rem;
 		background: var(--color-surface);
 		color: var(--color-text);
 		font: inherit;
@@ -44,4 +44,6 @@
 		width: 0.95rem;
 		height: 0.95rem;
 	}
+
+	:global(html[data-airmail]) .edit-page { border-radius: 0; }
 </style>

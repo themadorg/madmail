@@ -1,5 +1,5 @@
 <script>
-	import SiteFooter from '$lib/components/SiteFooter.svelte';
+	import SiteFooter from './SiteFooter.svelte';
 	import Envelope from './Envelope.svelte';
 	import Faq from './Faq.svelte';
 	import Install from './Install.svelte';

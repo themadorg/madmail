@@ -1,4 +1,5 @@
 <script>
+	import { carryAirmail } from '$lib/homeTemplate.js';
 	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
 	const { t, localize } = useSiteLanguage();
 	import { browser } from '$app/environment';
@@ -127,7 +128,7 @@
 	/** @param {string} href */
 	function navigate(href) {
 		close();
-		goto(localize(href));
+		goto(carryAirmail(localize(href), new URL(window.location.href)));
 	}
 </script>
 
@@ -209,7 +210,7 @@
 		max-height: min(70vh, 32rem);
 		overflow: hidden;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.75rem;
 		background: var(--color-modal-bg);
 		box-shadow: 0 1rem 3rem var(--color-shadow);
 		transform: translateX(-50%);
@@ -262,7 +263,7 @@
 		flex-shrink: 0;
 		padding: 0.15rem 0.4rem;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.35rem;
 		background: var(--color-surface);
 		font-family: var(--font-mono);
 		font-size: 0.68rem;
@@ -284,7 +285,7 @@
 	}
 
 	.results::-webkit-scrollbar-thumb {
-		border-radius: 0;
+		border-radius: 0.25rem;
 		background: var(--color-scrollbar-thumb);
 	}
 
@@ -296,7 +297,7 @@
 		width: 100%;
 		padding: 0.65rem 0.75rem;
 		border: none;
-		border-radius: 0;
+		border-radius: 0.45rem;
 		background: transparent;
 		color: var(--color-text);
 		font: inherit;
@@ -351,4 +352,9 @@
 		color: var(--color-text-subtle);
 		text-align: center;
 	}
+
+	:global(html[data-airmail]) .palette { border-radius: 0; }
+	:global(html[data-airmail]) .hint { border-radius: 0; }
+	:global(html[data-airmail]) .results::-webkit-scrollbar-thumb { border-radius: 0; }
+	:global(html[data-airmail]) .result { border-radius: 0; }
 </style>

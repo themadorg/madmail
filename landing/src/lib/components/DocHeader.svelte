@@ -1,4 +1,8 @@
 <script>
+	import { page } from '$app/state';
+	import { languageFromPath } from '$lib/localization.js';
+	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
+	import LanguageSwitcher from './LanguageSwitcher.svelte';
 	import HeaderDropdown from '$lib/components/HeaderDropdown.svelte';
 	import SharePageModal from '$lib/components/SharePageModal.svelte';
 	import MadmailLogo from '$lib/components/MadmailLogo.svelte';
@@ -21,6 +25,19 @@
 	let { currentHref = '', section = 'Docs', languages = [], article = null, blogLanguage = 'en' } = $props();
 
 	const i18n = useI18n();
+	const { localize } = useSiteLanguage();
+	const languageItems = $derived(languages.map((item) => {
+		const lang = item.label === 'فارسی' ? 'fa' : item.label === 'Русский' ? 'ru' : item.label === 'English' ? 'en' : item.label === 'Español' ? 'es' : undefined;
+		if (section !== 'Docs') return { ...item, lang };
+
+		const persianEdition = languageFromPath(page.url.pathname) === 'fa';
+		return {
+			...item,
+			lang,
+			href: lang === 'fa' ? localize(item.href, 'fa') : item.href,
+			current: item.current && (lang === 'fa') === persianEdition
+		};
+	}));
 	/** @type {Record<string, string>} */
 	const sectionKeys = { Docs: 'chrome_docs', Releases: 'chrome_releases', Blog: 'chrome_blog' };
 	const sectionLabel = $derived(i18n.t(sectionKeys[section] ?? 'chrome_docs'));
@@ -69,7 +86,9 @@
 		</button>
 		<div class="brand-end">
 			{#if languages.length}
-				<HeaderDropdown id="post-languages" label={i18n.t('chrome_change_post_language')} menuLabel={i18n.t('chrome_post_languages')} icon={languageIcon} align="right" items={languages.map((language) => ({ ...language, lang: language.label === 'فارسی' ? 'fa' : language.label === 'Русский' ? 'ru' : language.label === 'English' ? 'en' : language.label === 'Español' ? 'es' : undefined }))} />
+				<HeaderDropdown id="post-languages" label={i18n.t('chrome_change_post_language')} menuLabel={i18n.t('chrome_post_languages')} icon={languageIcon} align="right" items={languageItems} />
+			{:else}
+				<LanguageSwitcher />
 			{/if}
 			<button
 				type="button"
@@ -99,8 +118,9 @@
 <style>
 	.doc-header {
 		position: fixed;
-		inset-block-start: 0;
-		inset-inline: 0;
+		top: 0;
+		left: 0;
+		right: 0;
 		height: 3rem;
 		z-index: 110;
 		display: flex;
@@ -110,8 +130,8 @@
 		margin: 0;
 		padding: 0 1rem;
 		justify-content: center;
-		border-bottom: 2px solid var(--ink);
-		background: var(--paper);
+		border-bottom: 1px solid var(--color-border);
+		background: var(--color-bg);
 		transition: var(--transition-theme);
 	}
 
@@ -128,7 +148,7 @@
 		align-items: center;
 	}
 
-	.docs-label { color: var(--ink); text-decoration: none; font-family: var(--font-display); font-size: 1.125rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; line-height: 1; }
+	.docs-label { color: var(--color-text-muted); text-decoration: none; font-size: 0.85rem; }
 	.docs-label a { color: inherit; text-decoration: none; }
 	.docs-label a:hover { text-decoration: underline; }
 
@@ -137,9 +157,9 @@
 		.brand { grid-template-columns: 1fr minmax(16rem, 28rem) 1fr; gap: 1rem; }
 		.brand > .brand-end { grid-column: 3; }
 		.brand-end .search { display: none; }
-		.search-bar { display: flex; align-items: center; gap: 0.6rem; width: 100%; padding: 0.35rem 0.65rem; border: 1px solid color-mix(in oklab, var(--ink) 28%, transparent); border-radius: 0; background: var(--paper); color: var(--color-text-subtle); font: inherit; font-size: 0.8rem; text-align: start; cursor: pointer; transition: background-color 160ms ease; }
+		.search-bar { display: flex; align-items: center; gap: 0.6rem; width: 100%; padding: 0.35rem 0.65rem; border: 1px solid transparent; border-radius: 0.4rem; background: transparent; color: var(--color-text-subtle); font: inherit; font-size: 0.8rem; text-align: start; cursor: pointer; transition: background-color 160ms ease; }
 		.search-bar:hover { background: var(--color-hover); }
-		.search-bar kbd { margin-inline-start: auto; font-size: 0.7rem; border: 1px solid var(--color-border); border-radius: 0; padding: 0.1rem 0.3rem; opacity: 0.6; }
+		.search-bar kbd { margin-inline-start: auto; font-size: 0.7rem; border: 1px solid var(--color-border); border-radius: 0.2rem; padding: 0.1rem 0.3rem; opacity: 0.6; }
 	}
 
 	.brand-start {
@@ -150,7 +170,7 @@
 		justify-self: start;
 	}
 
-	.share-status { position: absolute; inset-block-start: 3.25rem; inset-inline-end: 1rem; padding: 0.4rem 0.65rem; border: 1px solid var(--color-border); border-radius: 0; background: var(--color-surface); color: var(--color-text-muted); font-size: 0.75rem; }
+	.share-status { position: absolute; top: 3.25rem; right: 1rem; padding: 0.4rem 0.65rem; border: 1px solid var(--color-border); border-radius: 0.4rem; background: var(--color-surface); color: var(--color-text-muted); font-size: 0.75rem; }
 
 	.brand-end {
 		display: flex;
@@ -170,7 +190,7 @@
 		height: 1.9rem;
 		padding: 0;
 		border: none;
-		border-radius: 0;
+		border-radius: 0.5rem;
 		background: transparent;
 		color: var(--color-text-subtle);
 		cursor: pointer;
@@ -189,7 +209,7 @@
 		justify-content: center;
 		width: 2.25rem;
 		height: 1.9rem;
-		border-radius: 0;
+		border-radius: 0.5rem;
 		color: var(--color-text-subtle);
 		text-decoration: none;
 	}
@@ -204,4 +224,35 @@
 		width: 1.25rem;
 		height: 1.25rem;
 	}
+
+	:global(html[data-airmail]) .doc-header {
+		inset-block-start: 0;
+		inset-inline: 0;
+		border-bottom: 2px solid var(--ink);
+		background: var(--paper);
+	}
+	:global(html[data-airmail]) .docs-label {
+		color: var(--ink);
+		font-family: var(--font-display);
+		font-size: 1.125rem;
+		font-weight: 800;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		line-height: 1;
+	}
+	@media (min-width: 900px) {
+		:global(html[data-airmail]) .search-bar {
+			border: 1px solid color-mix(in oklab, var(--ink) 28%, transparent);
+			border-radius: 0;
+			background: var(--paper);
+		}
+		:global(html[data-airmail]) .search-bar kbd { border-radius: 0; }
+	}
+	:global(html[data-airmail]) .share-status {
+		inset-block-start: 3.25rem;
+		inset-inline-end: 1rem;
+		border-radius: 0;
+	}
+	:global(html[data-airmail]) .share, :global(html[data-airmail]) .docs-tree, :global(html[data-airmail]) .search { border-radius: 0; }
+	:global(html[data-airmail]) .github { border-radius: 0; }
 </style>

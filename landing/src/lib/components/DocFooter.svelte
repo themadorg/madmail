@@ -67,7 +67,7 @@
 		min-width: 0;
 		padding: 0.75rem 1rem;
 		border: 1px solid var(--color-border-input);
-		border-radius: 0;
+		border-radius: 0.5rem;
 		font-size: 0.9rem;
 		font-weight: 500;
 		color: var(--color-text);
@@ -105,4 +105,6 @@
 		width: 1.1rem;
 		height: 1.1rem;
 	}
+
+	:global(html[data-airmail]) .nav-btn { border-radius: 0; }
 </style>

@@ -1,4 +1,3 @@
-import { faqKeys } from './i18n/faq.js';
 import { homePath, languages, translate } from './i18n/index.js';
 import {
 	defaultDescription,
@@ -44,7 +43,7 @@ const website = {
 
 /**
  * The home page graph for one locale: who publishes Madmail, what the software and its
- * source are, this page, and the questions shown on it (FAQPage mirrors the visible list).
+ * source are, and the page that describes them.
  * @param {{ tag_name: string, published_at?: string } | null | undefined} latest
  * @param {string} [lang]
  */
@@ -112,18 +111,6 @@ export function homeJsonLd(latest, lang = 'en') {
 				...(version ? { version } : {}),
 				author: { '@id': organizationId },
 				publisher: { '@id': organizationId }
-			},
-			{
-				'@type': 'FAQPage',
-				'@id': `${pageUrl}#faq`,
-				url: pageUrl,
-				inLanguage: lang,
-				isPartOf: { '@id': pageId },
-				mainEntity: faqKeys.map((key) => ({
-					'@type': 'Question',
-					name: t(`faq_${key}_q`),
-					acceptedAnswer: { '@type': 'Answer', text: t(`faq_${key}_a`) }
-				}))
 			}
 		]
 	};

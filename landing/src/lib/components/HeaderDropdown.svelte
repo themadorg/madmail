@@ -1,4 +1,5 @@
 <script>
+	import { carryAirmail } from '$lib/homeTemplate.js';
 	import { useSiteLanguage } from '$lib/siteLanguage.svelte.js';
 	const { t, setSiteLanguage, localize } = useSiteLanguage();
 	import { goto } from '$app/navigation';
@@ -23,7 +24,7 @@
 		if (item.current) return;
 		await Promise.allSettled(menu.getAnimations().map((animation) => animation.finished));
 		if (menu.matches(':popover-open')) return;
-		await goto(item.lang ? item.href : localize(item.href));
+		await goto(carryAirmail(item.lang ? item.href : localize(item.href), new URL(window.location.href)));
 	}
 </script>
 
@@ -48,7 +49,7 @@
 		justify-content: center;
 		height: 1.9rem;
 		padding: 0;
-		border-radius: 0;
+		border-radius: 0.5rem;
 		background: transparent;
 		color: var(--color-text-subtle);
 		cursor: pointer;
@@ -90,7 +91,7 @@
 		min-width: 10rem;
 		padding: 0.35rem;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.6rem;
 		background: var(--color-surface);
 		color: var(--color-text);
 		box-shadow: 0 8px 24px rgb(0 0 0 / 15%);
@@ -100,7 +101,7 @@
 		align-items: center;
 		gap: 0.6rem;
 		padding: 0.6rem 0.75rem;
-		border-radius: 0;
+		border-radius: 0.35rem;
 		color: inherit;
 		font-size: 0.85rem;
 		text-decoration: none;
@@ -132,4 +133,18 @@
 	.section-navigation a[aria-current='true'] {
 		background: var(--color-hover);
 	}
+
+	:global(html[data-airmail]) .section-toggle {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		height: 1.9rem;
+		padding: 0;
+		border-radius: 0;
+		background: transparent;
+		color: var(--color-text-subtle);
+		cursor: pointer;
+	}
+	:global(html[data-airmail]) .section-navigation { border-radius: 0; }
+	:global(html[data-airmail]) .section-navigation a { border-radius: 0; }
 </style>

@@ -1,5 +1,5 @@
 <script>
-	import Home from '$lib/components/airmail/Home.svelte';
+	import LandingHome from '$lib/components/LandingHome.svelte';
 </script>
 
-<Home />
+<LandingHome />

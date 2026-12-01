@@ -1,6 +1,6 @@
 <script>
 	import { onMount, untrack, tick, setContext } from 'svelte';
-	import { onNavigate } from '$app/navigation';
+	import { afterNavigate, goto, onNavigate } from '$app/navigation';
 	import { browser } from '$app/environment';
 	import { page } from '$app/state';
 	import { createSiteLanguage, languageContext } from '$lib/siteLanguage.svelte.js';
@@ -15,6 +15,7 @@
 	import { madMode } from '$lib/madMode.svelte.js';
 	import { theme, watchSystemTheme } from '$lib/theme.svelte.js';
 	import '$lib/styles/global.css';
+	import { airmailContext, restoreAirmailUrl, wantsAirmail } from '$lib/homeTemplate.js';
 	import { localizeSiteLinks } from '$lib/localizeSiteLinks.js';
 
 	let { children } = $props();
@@ -22,6 +23,41 @@
 	setContext(languageContext, scope);
 	const { siteLanguage, setSiteLanguage, localize, t } = scope;
 	const pathname = $derived(stripLanguagePrefix(page.url.pathname));
+	const preview = $derived(browser && wantsAirmail(page.url.searchParams));
+	/** @type {typeof import('$lib/airmailTemplate.js') | undefined} */
+	let airmail = $state();
+	setContext(airmailContext, { get current() { return preview ? airmail : undefined; } });
+
+	afterNavigate(({ to }) => {
+		const url = to?.url;
+		if (!url) return;
+		const restored = restoreAirmailUrl(url, window);
+		if (!restored) return;
+
+		// Wait for the current navigation to finish before normalizing its URL.
+		queueMicrotask(() => {
+			if (window.location.href !== url.href) return;
+			void goto(restored, { replaceState: true, noScroll: true, keepFocus: true });
+		});
+	});
+
+	$effect(() => {
+		if (!preview) return;
+		let cancelled = false;
+		import('$lib/airmailTemplate.js').then((template) => {
+			if (!cancelled) airmail = template;
+		}).catch((error) => {
+			if (!cancelled) console.error('Unable to load Airmail styles', error);
+		});
+		return () => { cancelled = true; };
+	});
+
+	$effect(() => {
+		if (!preview || !airmail) return;
+		document.documentElement.setAttribute('data-airmail', '');
+		return () => document.documentElement.removeAttribute('data-airmail');
+	});
+
 	onMount(watchSystemTheme);
 	onMount(loadPreference);
 
@@ -147,7 +183,7 @@
 	<link rel="stylesheet" href="/fonts/fonts.css" />
 </svelte:head>
 
-<div style="display: contents" use:localizeSiteLinks={{ localize, code: siteLanguage.code }}>
+<div style="display: contents" use:localizeSiteLinks={{ localize, code: siteLanguage.code, url: page.url }}>
 
 {#key page.url.pathname}
 	{@render children()}

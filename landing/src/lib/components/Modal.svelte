@@ -236,7 +236,7 @@
 		max-height: var(--modal-height);
 		overflow: hidden;
 		padding: 1.5rem;
-		border-radius: 0;
+		border-radius: 0.75rem;
 		background: var(--color-modal-bg);
 		box-shadow: 0 1rem 3rem var(--color-shadow);
 		color: var(--color-modal-text);
@@ -398,13 +398,13 @@
 	}
 
 	.body::-webkit-scrollbar-track {
-		border-radius: 0;
+		border-radius: 0.25rem;
 		background: var(--color-scrollbar-track);
 	}
 
 	.body::-webkit-scrollbar-thumb {
 		border: 2px solid var(--color-scrollbar-track);
-		border-radius: 0;
+		border-radius: 0.25rem;
 		background: var(--color-scrollbar-thumb);
 	}
 
@@ -456,4 +456,8 @@
 	.body :global(a:hover) {
 		text-decoration: none;
 	}
+
+	:global(html[data-airmail]) .modal { border-radius: 0; }
+	:global(html[data-airmail]) .body::-webkit-scrollbar-track { border-radius: 0; }
+	:global(html[data-airmail]) .body::-webkit-scrollbar-thumb { border-radius: 0; }
 </style>

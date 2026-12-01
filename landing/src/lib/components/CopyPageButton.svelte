@@ -133,7 +133,7 @@
 		display: flex;
 		align-items: stretch;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.5rem;
 		background: var(--color-surface);
 		overflow: hidden;
 	}
@@ -190,7 +190,7 @@
 		min-width: 10.5rem;
 		padding: 0.25rem;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.5rem;
 		background: var(--color-surface);
 		box-shadow: 0 8px 24px var(--color-shadow);
 	}
@@ -203,7 +203,7 @@
 		width: 100%;
 		padding: 0.5rem 0.65rem;
 		border: none;
-		border-radius: 0;
+		border-radius: 0.35rem;
 		background: transparent;
 		color: var(--color-text);
 		font: inherit;
@@ -213,4 +213,8 @@
 		text-decoration: none;
 		cursor: pointer;
 	}
+
+	:global(html[data-airmail]) .copy-page__button { border-radius: 0; }
+	:global(html[data-airmail]) .copy-page__menu { border-radius: 0; }
+	:global(html[data-airmail]) .copy-page__menu button, :global(html[data-airmail]) .copy-page__menu a { border-radius: 0; }
 </style>

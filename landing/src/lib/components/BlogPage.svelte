@@ -99,9 +99,11 @@
 	}
 	.page-cover {
 		min-height: clamp(9rem, 20vw, 15rem);
-		background: var(--paper-2);
-		border-block-end: 10px solid transparent;
-		border-image: var(--airmail) 0 0 10 / 0 0 10px round;
+		background: linear-gradient(
+			135deg,
+			color-mix(in srgb, var(--color-surface) 75%, #6b8afd),
+			color-mix(in srgb, var(--color-surface) 92%, #6b8afd)
+		);
 	}
 	.page-heading {
 		max-width: 48rem;
@@ -148,7 +150,7 @@
 		margin-bottom: 1rem;
 		padding: 1rem;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.75rem;
 		background: var(--color-surface);
 		transition: background-color 250ms ease, border-color 250ms ease;
 	}
@@ -156,9 +158,9 @@
 		background: var(--color-surface-raised);
 		border-color: var(--color-border-strong);
 	}
-	.post-card::after { content: ''; position: absolute; inset: 0; border-radius: 0; }
+	.post-card::after { content: ''; position: absolute; inset: 0; border-radius: 0.75rem; }
 	.language-tags { position: relative; display: flex; gap: 0.4rem; margin-top: 0.75rem; width: fit-content; }
-	.language-tags a { padding: 0.2rem 0.4rem; border: 1px solid var(--color-border); border-radius: 0; font-size: 0.7rem; text-decoration: none; }
+	.language-tags a { padding: 0.2rem 0.4rem; border: 1px solid var(--color-border); border-radius: 0.3rem; font-size: 0.7rem; text-decoration: none; }
 	.post-card {
 		display: block;
 		margin-bottom: 0;
@@ -203,7 +205,7 @@
 		margin: 1.5rem 0;
 		overflow-x: auto;
 		border: 1px solid var(--color-border);
-		border-radius: 0;
+		border-radius: 0.65rem;
 		background: var(--color-surface);
 	}
 	.notes :global(.table-scroll:focus-visible) {
@@ -234,13 +236,13 @@
 		overflow-x: auto;
 		padding: 1rem;
 		background: var(--color-surface-code);
-		border-radius: 0;
+		border-radius: 0.5rem;
 	}
 	.notes :global(code) {
 		font-size: 0.85em;
 		background: var(--color-surface-code);
 		padding: 0.15em 0.3em;
-		border-radius: 0;
+		border-radius: 0.2rem;
 	}
 	.notes :global(pre code) {
 		padding: 0;
@@ -263,4 +265,16 @@
 			padding: 2rem 1rem 0;
 		}
 	}
+
+	:global(html[data-airmail]) .page-cover {
+		background: var(--paper-2);
+		border-block-end: 10px solid transparent;
+		border-image: var(--airmail) 0 0 10 / 0 0 10px round;
+	}
+	:global(html[data-airmail]) .post-entry { border-radius: 0; }
+	:global(html[data-airmail]) .post-card::after { border-radius: 0; }
+	:global(html[data-airmail]) .language-tags a { border-radius: 0; }
+	:global(html[data-airmail]) .notes :global(.table-scroll) { border-radius: 0; }
+	:global(html[data-airmail]) .notes :global(pre) { border-radius: 0; }
+	:global(html[data-airmail]) .notes :global(code) { border-radius: 0; }
 </style>

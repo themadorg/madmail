@@ -1,6 +1,6 @@
 <script>
-	import { openCommandPalette } from '$lib/commandPalette.svelte.js';
 	import { homePath } from '$lib/i18n/index.js';
+	import { openCommandPalette } from '$lib/commandPalette.svelte.js';
 	import { useI18n } from '$lib/i18n/use.svelte.js';
 	import logo from '$lib/logoUrl.js';
 	import { repo } from '$lib/nav.js';

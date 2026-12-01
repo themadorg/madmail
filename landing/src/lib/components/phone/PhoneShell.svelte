@@ -107,13 +107,13 @@
 		text-decoration-thickness: 1.5px;
 	}
 
-	/* The red button is the app's one primary action; the site reuses it for Download. */
+	/* The red pill is the app's one primary action; the site reuses it for Download. */
 	.phone-shell :global(.pill) {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.6rem;
 		padding: 0.8rem 1.4rem;
-		border-radius: 0;
+		border-radius: 999px;
 		background: var(--pm-red);
 		color: #fff;
 		font-weight: 600;
@@ -216,4 +216,6 @@
 			margin-inline-start: auto;
 		}
 	}
+
+	:global(html[data-airmail]) .phone-shell :global(.pill) { border-radius: 0; }
 </style>
