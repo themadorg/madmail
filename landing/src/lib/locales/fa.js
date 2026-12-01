@@ -2,7 +2,7 @@ import phoneFa from './phone-fa.json' with { type: 'json' };
 
 export default {
 	...phoneFa,
-	"Give Your AI Agent an Inbox": "برای عامل هوش مصنوعی خود یک صندوق ورودی بسازید",
+	"Give Your AI Agent an Inbox": "برای عامل هوش مصنوعی خود یک ایمیل بسازید",
 	"Not available in this language": "ترجمهٔ این صفحه به این زبان هنوز آماده نیست.",
 	"Delta Chat works best with a chatmail relay like Madmail: instant push notifications, reliable calls, strong privacy defaults, and easy setup.": "دلتاچت با یک رلهٔ چتمیل مانند Madmail بهتر کار می‌کند: اعلان‌های آنی، تماس‌های پایدار، تنظیمات پیش‌فرض حافظ حریم خصوصی و راه‌اندازی آسان.",
 	", encrypted, federated, one binary.": ": رمزنگاری‌شده، فدراسیونی، تک‌باینری.",
