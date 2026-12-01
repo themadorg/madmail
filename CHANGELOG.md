@@ -1,3 +1,9 @@
+# [2.47.4](https://github.com/themadorg/madmail/compare/v2.47.3-unstable...v2.47.4-unstable) (2026-12-01)
+
+### Bug Fixes
+
+* **landing:** use email in the Persian agent button ([45058f7](https://github.com/themadorg/madmail/commit/45058f7ce2caa859525b18c9c62eeeb7a22981bd))
+
 # [2.47.3](https://github.com/themadorg/madmail/compare/v2.47.2-unstable...v2.47.3-unstable) (2026-12-01)
 
 ### Bug Fixes
