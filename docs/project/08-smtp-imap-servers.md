@@ -70,7 +70,8 @@ Similar pattern:
 From the integration tests and TDD:
 - CAPABILITY, ID, LOGIN / AUTHENTICATE (including XOAUTH2 path in some setups)
 - LIST, SELECT (with CONDSTORE support bits)
-- FETCH, STORE, EXPUNGE, CLOSE
+- FETCH matches the full requested sequence or UID set, including sparse UID ranges.
+- STORE, EXPUNGE, CLOSE
 - IDLE (the push mechanism — critical)
 - MOVE, APPEND
 - GETQUOTA / GETQUOTAROOT

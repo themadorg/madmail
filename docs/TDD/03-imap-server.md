@@ -472,7 +472,7 @@ Mirrors Madmail `go-imap-sql/delivery.go` and Delta Chat `context/core/src/imap/
 
 - `handle_idle`: `tokio::select!` — client `DONE` (biased first) or `EventBus` delivery for authenticated user.
 - `emit_idle_updates`: reload maildir (mtime-sorted sequence), send unsolicited EXISTS/RECENT when count grows.
-- `handle_fetch`: reload maildir on each FETCH; **sequence** `FETCH n` uses 1-based index; **`UID FETCH`** uses UID (was a common bug).
+- `handle_fetch`: reload maildir on each FETCH; **sequence** `FETCH n` uses 1-based index; **`UID FETCH`** uses UID. FETCH matches the complete set against the current mailbox, including sparse UID ranges, and writes responses one message at a time.
 - FETCH literals: close with `)\r\n` immediately after literal (go-imap compatible).
 
 **Tests:** `p5_ut01_test_capability_includes_chatmail_extensions` (pre-auth generic; post-auth includes chatmail tokens / `XDELTAPUSH` when enabled), `p6_ut01_test_idle_receives_delivery_event`, `p6_imap_idle_unsolicited_exists`, `imap_starttls_capability_and_login_gate`, `imap_starttls_upgrade_then_login` in `crates/chatmail-imap/src/session.rs`.

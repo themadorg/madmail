@@ -625,9 +625,8 @@ impl ImapSession {
 
     /// Serve a FETCH response, writing the result directly to the connection writer.
     ///
-    /// The response is assembled into a single `Vec<u8>` and written with one `write_all` +
-    /// `flush` (response-level batching). Message bodies and header sections are appended as raw
-    /// bytes — never routed through `str::from_utf8` — so PGP-encrypted / MIME binary payloads
+    /// Each message response is written before reading the next message. Bodies and header
+    /// sections are appended as raw bytes so PGP-encrypted / MIME binary payloads
     /// (images, videos, voice) reach the client byte-for-byte. RFC 3501 §6.4.5 literals are
     /// 8-bit clean, and the advertised `{N}` length must match exactly, so any UTF-8 lossy
     /// conversion here would corrupt media and desync the literal framing.
@@ -656,16 +655,16 @@ impl ImapSession {
             .to_string();
         self.messages = self.load_messages(user, &mailbox).await?;
 
-        let selected: Vec<_> = select_fetch_messages(&self.messages, args, by_uid);
+        let Some(selected) = select_fetch_messages(&self.messages, args, by_uid) else {
+            writer
+                .write_all(format!("{tag} BAD invalid FETCH sequence set\r\n").as_bytes())
+                .await?;
+            writer.flush().await?;
+            return Ok(());
+        };
 
         let mut out: Vec<u8> = Vec::new();
-        for m in selected {
-            let seq = self
-                .messages
-                .iter()
-                .position(|x| x.uid == m.uid)
-                .map(|i| (i + 1) as u32)
-                .unwrap_or(m.uid);
+        for (seq, m) in selected {
             if mode == FetchResponseMode::FullBody {
                 let mailbox = self.selected_mailbox.as_deref().unwrap_or("INBOX");
                 if let Some((offset, count)) = partial {
@@ -726,9 +725,12 @@ impl ImapSession {
                     .as_bytes(),
                 );
             }
+            writer.write_all(&out).await?;
+            out.clear();
         }
-        out.extend_from_slice(format!("{tag} OK FETCH completed\r\n").as_bytes());
-        writer.write_all(&out).await?;
+        writer
+            .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
+            .await?;
         writer.flush().await?;
         Ok(())
     }
@@ -1634,20 +1636,50 @@ fn select_fetch_messages<'a>(
     messages: &'a [MailMessage],
     args: &str,
     by_uid: bool,
-) -> Vec<&'a MailMessage> {
-    let Some(nums) = parse_num_set(args) else {
-        return messages.iter().collect();
-    };
-    if by_uid {
-        messages.iter().filter(|m| nums.contains(&m.uid)).collect()
+) -> Option<Vec<(u32, &'a MailMessage)>> {
+    let last = if by_uid {
+        messages
+            .iter()
+            .map(|message| message.uid)
+            .max()
+            .unwrap_or(0)
     } else {
-        nums.iter()
-            .filter_map(|seq| messages.get(seq.saturating_sub(1) as usize))
-            .collect()
+        messages.len() as u32
+    };
+    let parse_endpoint = |endpoint: &str| match endpoint {
+        "*" => Some(last),
+        number => number.parse::<u32>().ok().filter(|number| *number != 0),
+    };
+
+    let prefix = args.split('(').next()?.split_ascii_whitespace().next()?;
+    let mut ranges = Vec::new();
+    for part in prefix.split(',').map(str::trim) {
+        let (start, end) = match part.split_once(':') {
+            Some((start, end)) => (parse_endpoint(start)?, parse_endpoint(end)?),
+            None => {
+                let number = parse_endpoint(part)?;
+                (number, number)
+            }
+        };
+        ranges.push(start.min(end)..=start.max(end));
     }
+
+    Some(
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                let seq = (index + 1) as u32;
+                let number = if by_uid { message.uid } else { seq };
+                ranges
+                    .iter()
+                    .any(|range| range.contains(&number))
+                    .then_some((seq, message))
+            })
+            .collect(),
+    )
 }
 
-/// Parse `1`, `2,3`, or `1:*` from the sequence/UID prefix before `(` in FETCH args.
 /// True for `DONE` or tagged `a042 DONE` (RFC 2177 continuation).
 fn is_idle_done(line: &str) -> bool {
     let upper = line.trim().to_ascii_uppercase();
@@ -1661,6 +1693,7 @@ fn is_idle_done(line: &str) -> bool {
     matches!(parts.next(), Some(_tag)) && parts.any(|p| p == "DONE")
 }
 
+/// Expand a bounded set for mailbox mutation commands.
 fn parse_num_set(args: &str) -> Option<Vec<u32>> {
     let prefix = args.split('(').next()?.trim();
     if prefix.is_empty() {
@@ -1961,14 +1994,44 @@ mod tests {
                 flags: Default::default(),
             },
         ];
-        let by_seq = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", false);
+        let by_seq = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", false).unwrap();
         assert_eq!(by_seq.len(), 1);
-        assert_eq!(by_seq[0].id, "second");
-        let by_uid = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", true);
+        assert_eq!(by_seq[0].1.id, "second");
+        let by_uid = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", true).unwrap();
         assert!(by_uid.is_empty());
-        let by_uid2 = select_fetch_messages(&msgs, "200 (BODY.PEEK[])", true);
+        let by_uid2 = select_fetch_messages(&msgs, "200 (BODY.PEEK[])", true).unwrap();
         assert_eq!(by_uid2.len(), 1);
-        assert_eq!(by_uid2[0].id, "second");
+        assert_eq!(by_uid2[0].1.id, "second");
+    }
+
+    #[test]
+    fn fetch_large_sparse_uid_ranges() {
+        let messages: Vec<_> = [1, 257, 259, 1000, 1001]
+            .into_iter()
+            .map(|uid| MailMessage {
+                uid,
+                id: uid.to_string(),
+                filename: uid.to_string(),
+                size: 1,
+                internal_date: String::new(),
+                flags: Default::default(),
+            })
+            .collect();
+
+        for (args, expected) in [
+            ("1:1000 (UID FLAGS)", &[1, 257, 259, 1000][..]),
+            ("1:1000 FLAGS", &[1, 257, 259, 1000][..]),
+            ("1:* (UID FLAGS)", &[1, 257, 259, 1000, 1001][..]),
+            ("1000:1,259 (UID FLAGS)", &[1, 257, 259, 1000][..]),
+            ("2000:4294967295 (UID FLAGS)", &[][..]),
+        ] {
+            let actual: Vec<_> = select_fetch_messages(&messages, args, true)
+                .unwrap()
+                .into_iter()
+                .map(|(_, message)| message.uid)
+                .collect();
+            assert_eq!(actual, expected, "{args}");
+        }
     }
 
     #[test]
