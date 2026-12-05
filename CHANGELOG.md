@@ -1,3 +1,9 @@
+# [2.47.5](https://github.com/themadorg/madmail/compare/v2.47.4-unstable...v2.47.5-unstable) (2026-12-05)
+
+### Bug Fixes
+
+* **imap:** return all messages in FETCH ranges ([e91bfe9](https://github.com/themadorg/madmail/commit/e91bfe98f14f2756728514dabcd7d1e5b6688dd8)), [#262](https://github.com/themadorg/madmail/issues/262)
+
 # [2.47.4](https://github.com/themadorg/madmail/compare/v2.47.3-unstable...v2.47.4-unstable) (2026-12-01)
 
 ### Bug Fixes
