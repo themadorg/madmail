@@ -43,6 +43,7 @@ chatmail-iroh = { workspace = true }
 chatmail-shadowsocks = { workspace = true }
 chatmail-metrics = { workspace = true }
 chatmail-push = { workspace = true }
+chatmail-pgp = { workspace = true, features = ["crypto-rust"] }
 chatmail-tasks = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"

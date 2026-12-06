@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
@@ -27,11 +27,15 @@ use chatmail_auth::{
 };
 use chatmail_config::{build_dclogin_link, DcloginMailSettings};
 use chatmail_db::{
-    create_sharing_contact, get_bool_setting, get_sharing_contact, normalize_sharing_url,
-    passwords, registration_tokens, settings_keys, sharing_slug_exists, validate_slug,
+    create_sharing_contact, get_bool_setting, get_sharing_contact, list_autocrypt_peers_with_keydata,
+    normalize_addr, normalize_sharing_url, passwords, registration_tokens, settings_keys,
+    sharing_slug_exists, validate_slug,
 };
 use chatmail_delivery::DeliveryContext;
-use chatmail_pgp::{enforce_encryption, EnforceOptions};
+use chatmail_pgp::{
+    autocrypt_keydata_to_bytes, cert_from_public_key, enforce_encryption, wkd_local_hash,
+    EnforceOptions,
+};
 use chatmail_smtp::protocol::validate_submission_headers;
 use chatmail_types::{ChatmailError, MESSAGE_FILE_TOO_BIG};
 use rand::Rng;
@@ -676,6 +680,87 @@ pub async fn mail_autoconfig(State(st): State<WwwState>, headers: HeaderMap) -> 
         .body(Body::from(xml))
         .unwrap()
         .into_response()
+}
+
+/// WKD policy file (direct method). Public keys only — no private material.
+pub async fn wkd_policy() -> impl IntoResponse {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from("allow-unauth: true\n"))
+        .unwrap()
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct WkdHuQuery {
+    /// Optional local-part (`l=`) from the WKD client.
+    pub l: Option<String>,
+}
+
+/// WKD direct-method key lookup: `/.well-known/openpgpkey/hu/{hash}`.
+///
+/// Serves binary OpenPGP certificates from `autocrypt_peers` for local users on
+/// the primary mail domain.
+pub async fn wkd_hu(
+    State(st): State<WwwState>,
+    Path(hash): Path<String>,
+    Query(q): Query<WkdHuQuery>,
+) -> impl IntoResponse {
+    let hash = hash.trim().to_ascii_lowercase();
+    if hash.len() != 32 || !hash.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let domain = st.mail_domain.trim().to_ascii_lowercase();
+    if domain.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let Ok(peers) = list_autocrypt_peers_with_keydata(&st.pool).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let want_local = q
+        .l
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    for (addr, keydata, _) in peers {
+        let addr = normalize_addr(&addr);
+        let Some((local, peer_domain)) = addr.split_once('@') else {
+            continue;
+        };
+        if !peer_domain.eq_ignore_ascii_case(&domain) {
+            continue;
+        }
+        if wkd_local_hash(local) != hash {
+            continue;
+        }
+        if let Some(ref want) = want_local {
+            if local.to_ascii_lowercase() != *want {
+                continue;
+            }
+        }
+        let Ok(bytes) = autocrypt_keydata_to_bytes(&keydata) else {
+            continue;
+        };
+        // Reject garbage that is not a parseable public key.
+        if cert_from_public_key(&bytes).is_err() {
+            continue;
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(Body::from(bytes))
+            .unwrap()
+            .into_response();
+    }
+
+    StatusCode::NOT_FOUND.into_response()
 }
 
 pub async fn catch_all(

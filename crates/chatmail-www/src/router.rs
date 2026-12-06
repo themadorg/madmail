@@ -189,6 +189,14 @@ pub fn www_router(state: WwwState) -> Router {
             "/.well-known/autoconfig/mail/config-v1.1.xml",
             get(handlers::mail_autoconfig),
         )
+        .route(
+            "/.well-known/openpgpkey/policy",
+            get(handlers::wkd_policy),
+        )
+        .route(
+            "/.well-known/openpgpkey/hu/{hash}",
+            get(handlers::wkd_hu),
+        )
         .route("/", get(handlers::index))
         .route("/{*path}", get(handlers::catch_all))
         .with_state(state)

@@ -17,6 +17,7 @@ chatmail-push = { workspace = true }
 chatmail-state = { workspace = true }
 chatmail-storage = { workspace = true }
 chatmail-types = { workspace = true }
+chatmail-pgp = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
@@ -25,6 +26,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 subtle = "2"
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 uuid = { workspace = true }
 libc = "0.2"
 
@@ -32,3 +34,9 @@ libc = "0.2"
 chatmail-db = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+sequoia-openpgp = { version = "2.5", default-features = false, features = [
+    "crypto-rust",
+    "allow-experimental-crypto",
+    "allow-variable-time-crypto",
+    "__implicit-crypto-backend-for-tests",
+] }

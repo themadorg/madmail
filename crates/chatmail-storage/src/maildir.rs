@@ -138,12 +138,22 @@ impl MailboxStore {
     }
 
     /// Create Maildir tree for a mailbox if missing.
+    ///
+    /// When the process is running as root (typical for `madmail accounts create`
+    /// from an operator shell), newly created directories are chown'd to match
+    /// the ownership of `{state_dir}/mail` (or `state_dir` if `mail/` does not
+    /// exist yet). This keeps the madmail service user able to deliver into
+    /// CLI-provisioned mailboxes.
     pub async fn init_mailbox_dir(&self, user: &str, mailbox: &str) -> Result<MaildirPaths> {
         let paths = self.maildir_for_mailbox(user, mailbox);
         for dir in [&paths.root, &paths.cur, &paths.new, &paths.tmp] {
             tokio::fs::create_dir_all(dir)
                 .await
                 .map_err(ChatmailError::from)?;
+        }
+        #[cfg(unix)]
+        {
+            chown_new_mailbox_tree(&self.state_dir, user, mailbox)?;
         }
         Ok(paths)
     }
@@ -168,6 +178,70 @@ fn sanitize_user(user: &str) -> String {
 
 fn sanitize_mailbox(mailbox: &str) -> String {
     mailbox.replace(['/', '\\'], "_")
+}
+
+/// When euid is 0, chown the user's mail tree to match `{state_dir}/mail`.
+#[cfg(unix)]
+fn chown_new_mailbox_tree(state_dir: &Path, user: &str, mailbox: &str) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+
+    let mail_root = state_dir.join("mail");
+    let reference = if mail_root.exists() {
+        mail_root.as_path()
+    } else {
+        state_dir
+    };
+    let meta = std::fs::metadata(reference).map_err(ChatmailError::from)?;
+    use std::os::unix::fs::MetadataExt;
+    let uid = meta.uid();
+    let gid = meta.gid();
+
+    let user_root = mail_root.join(sanitize_user(user));
+    let mut targets: Vec<PathBuf> = vec![user_root.clone()];
+    if mailbox.eq_ignore_ascii_case("INBOX") {
+        let maildir = user_root.join("Maildir");
+        targets.push(maildir.clone());
+        targets.push(maildir.join("cur"));
+        targets.push(maildir.join("new"));
+        targets.push(maildir.join("tmp"));
+    } else {
+        let folders = user_root.join("folders");
+        let box_root = folders.join(sanitize_mailbox(mailbox));
+        let maildir = box_root.join("Maildir");
+        targets.push(folders);
+        targets.push(box_root);
+        targets.push(maildir.clone());
+        targets.push(maildir.join("cur"));
+        targets.push(maildir.join("new"));
+        targets.push(maildir.join("tmp"));
+    }
+
+    for path in targets {
+        if path.exists() {
+            chown_path(&path, uid, gid)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        ChatmailError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ))
+    })?;
+    // SAFETY: c_path is a valid C string; chown is the standard ownership call.
+    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+    if rc != 0 {
+        return Err(ChatmailError::from(std::io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 /// True if the mailbox has been initialized (Maildir root exists).

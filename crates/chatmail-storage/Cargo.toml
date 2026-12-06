@@ -16,3 +16,6 @@ uuid = { version = "1", features = ["v4"] }
 filetime = "0.2"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

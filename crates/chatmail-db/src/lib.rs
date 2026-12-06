@@ -16,6 +16,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 pub mod account_info;
+pub mod autocrypt;
 pub mod blocklist;
 pub mod endpoint_cache;
 pub mod federation_policy;
@@ -46,6 +47,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr;
 
 pub use account_info::{delete_quota_row, list_account_quota_info, AccountQuotaInfo};
+pub use autocrypt::{
+    delete_autocrypt_peer, get_autocrypt_keydata, list_autocrypt_peers,
+    list_autocrypt_peers_with_keydata, normalize_addr, upsert_autocrypt_peer,
+};
 pub use blocklist::{
     block_user, is_blocked, list_blocked_users, unblock_user, ADMIN_DELETE_REASON,
     BULK_DELETE_REASON, CLI_BAN_REASON, CLI_DELETE_REASON, MANUAL_BLOCK_REASON,

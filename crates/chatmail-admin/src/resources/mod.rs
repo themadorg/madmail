@@ -22,8 +22,10 @@ mod dns;
 mod exchangers;
 mod federation;
 mod federation_size;
+mod keys;
 mod message_size;
 mod notice;
+mod notice_keys;
 mod proxy;
 mod push;
 mod queue;
@@ -144,6 +146,7 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
         "/admin/exchangers" => exchangers::exchangers(st, method, body).await,
         "/admin/registration-token" => tokens::registration_token(st, method, body).await,
         "/admin/notice" => notice::notice(st, method, body).await,
+        "/admin/keys" => keys::keys(st, method, body).await,
         "/admin/queue" => queue::queue(st, method, body).await,
         "/admin/settings" => settings::all_settings(st, method).await,
         r if r.starts_with("/admin/settings/") => {
