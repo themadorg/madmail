@@ -24,6 +24,7 @@ mod federation;
 mod federation_size;
 mod message_size;
 mod notice;
+mod notice_keys;
 mod proxy;
 mod push;
 mod queue;

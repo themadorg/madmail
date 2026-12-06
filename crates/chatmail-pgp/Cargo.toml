@@ -7,5 +7,28 @@ license.workspace = true
 [dependencies]
 chatmail-types = { workspace = true }
 mail-parser = "0.11"
+base64 = "0.22"
+uuid = { workspace = true }
+# Intermediate crate: do not select a crypto backend (leaf `chatmail` does).
+sequoia-openpgp = { version = "2.5", default-features = false }
 
 [dev-dependencies]
+# Enable a portable backend so `cargo test -p chatmail-pgp` works alone.
+sequoia-openpgp = { version = "2.5", default-features = false, features = [
+    "crypto-rust",
+    "allow-experimental-crypto",
+    "allow-variable-time-crypto",
+    "__implicit-crypto-backend-for-tests",
+] }
+
+[features]
+default = ["crypto-rust"]
+# Forwarded from the leaf crate when building the madmail binary / workspace tests.
+crypto-rust = [
+    "sequoia-openpgp/crypto-rust",
+    "sequoia-openpgp/allow-experimental-crypto",
+    "sequoia-openpgp/allow-variable-time-crypto",
+]
+crypto-nettle = ["sequoia-openpgp/crypto-nettle"]
+crypto-openssl = ["sequoia-openpgp/crypto-openssl"]
+crypto-cng = ["sequoia-openpgp/crypto-cng"]

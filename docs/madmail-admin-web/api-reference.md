@@ -110,7 +110,7 @@ From `src/lib/pageRefresh.ts` — used for prefetch and header **Refresh**:
 | `/admin/queue` | POST | `{ "action": "purge_blobs" }` | Overview |
 | `/admin/queue` | POST | `{ "action": "purge_blobs_older", "retention" }` | Overview |
 | `/admin/queue` | POST | `{ "action": "purge_older", "retention" }` | **API client only** (`api.purgeOlder`) — not wired in UI |
-| `/admin/notice` | POST | `{ "subject", "body", "recipient"? }` | Notice |
+| `/admin/notice` | POST | `{ "subject", "body", "recipient"?, "recipient_key"?, "force_plaintext"? }` | Notice (PGP/MIME by default) |
 
 ### External (non-madmail)
 

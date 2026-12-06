@@ -138,19 +138,28 @@ Setting POST body: `{"action": "set", "value": "..."}` or `{"action": "reset"}`.
 
 `GET /admin/settings` adds `push_mode` and legacy `push_enabled` for admin-web.
 
-### `/admin/notice` (Madmail `resources/notice.go`)
+### `/admin/notice` (Madmail `resources/notice.go` → Rust `notice.rs`)
 
-Operator broadcast: deliver a **plain-text, unencrypted** RFC 5322 message into each recipient’s local maildir (same path as SMTP local delivery; no PGP / encryption enforcement).
+Operator broadcast: deliver a notice into each recipient’s local maildir (same path as SMTP local delivery).
+
+**Default delivery is PGP/MIME encrypted.** Delta Chat on chatmail ignores unencrypted inbound mail, so plaintext notices never appear in the client. Madmail resolves each recipient’s OpenPGP certificate from, in order:
+
+1. `recipient_key` (armored public key or Autocrypt `keydata` base64) — single-recipient only
+2. WKD (`/.well-known/openpgpkey/…`)
+3. Autocrypt headers harvested from recent local maildir messages
+
+If no key is found, that recipient fails unless `force_plaintext: true` (legacy / classic MUA; not visible in Delta Chat on chatmail).
 
 | Method | Body | Response |
 |--------|------|----------|
-| GET | — | `{ "total_users": N, "domain": "example.com" }` — `domain` from first account or recipient |
-| POST | `{ "subject", "body", "recipient" }` | `{ "sent", "failed", "errors"? }` |
+| GET | — | `{ "total_users": N, "domain": "example.com", "delivery": "encrypted", "note": "…" }` |
+| POST | `{ "subject", "body", "recipient"?, "recipient_key"?, "force_plaintext"? }` | `{ "sent", "failed", "encrypted", "plaintext", "errors"?, "warnings"? }` |
 
 - `recipient` empty → all accounts from `passwords` (excludes `__*` KV keys).
 - `recipient` set → single user; localpart-only values get `@domain` appended.
-- Sender: `Admin <admin@domain>`; per-recipient delivery (partial failures still HTTP 200 unless **all** fail → 500).
-- Reference: `context/madmail/internal/api/admin/resources/notice.go`, admin-web `sendNotice()` in `admin-web/src/lib/api.ts`.
+- Sender: `Admin <admin@domain>`; outer headers include `Chat-Version: 1.0`.
+- Per-recipient delivery (partial failures still HTTP 200 unless **all** fail → 500).
+- Reference: `crates/chatmail-admin/src/resources/notice.rs`, admin-web `sendNotice()`.
 
 ### `/admin/queue` (Madmail `resources/queue.go`)
 

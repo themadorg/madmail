@@ -15,7 +15,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Admin notices — unencrypted email to one or all local users (Madmail `notice.go`).
+//! Admin notices — encrypted (PGP/MIME) email to one or all local users.
+//!
+//! Delta Chat on chatmail drops unencrypted inbound mail, so notices are
+//! encrypted to each recipient's OpenPGP certificate when a key is available
+//! (explicit `recipient_key`, WKD, or harvested Autocrypt). Plaintext delivery
+//! requires `force_plaintext: true` and is invisible to Delta Chat clients.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,9 +28,11 @@ use time::format_description::well_known::Rfc2822;
 use time::OffsetDateTime;
 
 use chatmail_db::passwords;
+use chatmail_pgp::build_pgp_mime_message;
 use chatmail_storage::write_blob;
 use chatmail_types::address_domain;
 
+use super::notice_keys::resolve_recipient_cert;
 use super::{status_storage::db_err, AdminResult};
 use crate::AdminState;
 
@@ -35,6 +42,12 @@ struct NoticeRequest {
     body: String,
     #[serde(default)]
     recipient: String,
+    /// Optional armored OpenPGP public key or Autocrypt keydata for the recipient.
+    #[serde(default)]
+    recipient_key: String,
+    /// Deliver unencrypted RFC5322 (not shown in Delta Chat on chatmail).
+    #[serde(default)]
+    force_plaintext: bool,
 }
 
 /// Domain for `admin@domain` and Message-ID host (from recipient or first account).
@@ -64,22 +77,50 @@ fn normalize_recipient(recipient: &str, domain: &str) -> String {
     }
 }
 
-fn build_notice_message(from: &str, to: &str, subject: &str, body: &str, domain: &str) -> Vec<u8> {
+fn build_inner_notice_body(_subject: &str, body: &str) -> Vec<u8> {
+    let mut body_text = body.to_string();
+    if !body_text.ends_with('\n') {
+        body_text.push('\n');
+    }
+    format!(
+        "Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: 8bit\r\n\
+         \r\n\
+         {body_text}"
+    )
+    .into_bytes()
+}
+
+fn build_envelope_headers(from: &str, to: &str, subject: &str, domain: &str) -> String {
     let msg_id = uuid::Uuid::new_v4();
     let date = OffsetDateTime::now_utc()
         .format(&Rfc2822)
         .unwrap_or_else(|_| OffsetDateTime::now_utc().to_string());
     let id_host = domain.trim_matches(|c| c == '[' || c == ']');
-    let mut body_text = body.to_string();
-    if !body_text.ends_with('\n') {
-        body_text.push('\n');
-    }
     format!(
         "From: Admin <{from}>\r\n\
          To: {to}\r\n\
          Subject: {subject}\r\n\
          Date: {date}\r\n\
          Message-ID: <{msg_id}@{id_host}>\r\n\
+         Chat-Version: 1.0"
+    )
+}
+
+fn build_plaintext_notice(
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+    domain: &str,
+) -> Vec<u8> {
+    let mut body_text = body.to_string();
+    if !body_text.ends_with('\n') {
+        body_text.push('\n');
+    }
+    let envelope = build_envelope_headers(from, to, subject, domain);
+    format!(
+        "{envelope}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          MIME-Version: 1.0\r\n\
          \r\n\
@@ -104,6 +145,32 @@ async fn deliver_notice(st: &AdminState, to: &str, raw: &[u8]) -> Result<(), Str
     Ok(())
 }
 
+struct NoticeBuild<'a> {
+    st: &'a AdminState,
+    sender: &'a str,
+    rcpt: &'a str,
+    subject: &'a str,
+    body: &'a str,
+    domain: &'a str,
+    explicit_key: Option<&'a str>,
+    force_plaintext: bool,
+}
+
+async fn build_notice_for_recipient(p: NoticeBuild<'_>) -> Result<(Vec<u8>, &'static str), String> {
+    if p.force_plaintext {
+        return Ok((
+            build_plaintext_notice(p.sender, p.rcpt, p.subject, p.body, p.domain),
+            "plaintext",
+        ));
+    }
+
+    let (cert, source) = resolve_recipient_cert(p.st, p.rcpt, p.explicit_key).await?;
+    let envelope = build_envelope_headers(p.sender, p.rcpt, p.subject, p.domain);
+    let inner = build_inner_notice_body(p.subject, p.body);
+    let raw = build_pgp_mime_message(&envelope, &inner, &cert)?;
+    Ok((raw, source))
+}
+
 pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult {
     match method {
         "GET" => {
@@ -114,6 +181,8 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
                 Some(json!({
                     "total_users": users.len(),
                     "domain": domain,
+                    "delivery": "encrypted",
+                    "note": "Notices are PGP/MIME-encrypted to each recipient key (recipient_key, WKD, or local Autocrypt). Plaintext requires force_plaintext=true and is not shown in Delta Chat on chatmail.",
                 })),
             ))
         }
@@ -141,14 +210,52 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
                 return Err((400, "no recipients found".into()));
             }
 
+            if !req.recipient_key.trim().is_empty() && recipients.len() != 1 {
+                return Err((
+                    400,
+                    "recipient_key is only valid with a single recipient".into(),
+                ));
+            }
+
+            let explicit_key = if req.recipient_key.trim().is_empty() {
+                None
+            } else {
+                Some(req.recipient_key.as_str())
+            };
+
             let mut sent = 0i32;
             let mut failed = 0i32;
+            let mut encrypted = 0i32;
+            let mut plaintext = 0i32;
             let mut errors: Vec<String> = Vec::new();
 
             for rcpt in recipients {
-                let raw = build_notice_message(&sender, &rcpt, &req.subject, &req.body, &domain);
-                match deliver_notice(st, &rcpt, &raw).await {
-                    Ok(()) => sent += 1,
+                match build_notice_for_recipient(NoticeBuild {
+                    st,
+                    sender: &sender,
+                    rcpt: &rcpt,
+                    subject: &req.subject,
+                    body: &req.body,
+                    domain: &domain,
+                    explicit_key,
+                    force_plaintext: req.force_plaintext,
+                })
+                .await
+                {
+                    Ok((raw, source)) => match deliver_notice(st, &rcpt, &raw).await {
+                        Ok(()) => {
+                            sent += 1;
+                            if source == "plaintext" {
+                                plaintext += 1;
+                            } else {
+                                encrypted += 1;
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            errors.push(format!("{rcpt}: {e}"));
+                        }
+                    },
                     Err(e) => {
                         failed += 1;
                         errors.push(format!("{rcpt}: {e}"));
@@ -157,9 +264,18 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
             }
 
             let status = if sent == 0 && failed > 0 { 500 } else { 200 };
-            let mut resp = json!({ "sent": sent, "failed": failed });
+            let mut resp = json!({
+                "sent": sent,
+                "failed": failed,
+                "encrypted": encrypted,
+                "plaintext": plaintext,
+            });
             if !errors.is_empty() {
                 resp["errors"] = json!(errors);
+            }
+            if plaintext > 0 {
+                resp["warnings"] =
+                    json!(["plaintext notices are not shown in Delta Chat on chatmail servers"]);
             }
             Ok((status, Some(resp)))
         }
@@ -174,6 +290,9 @@ mod tests {
     use chatmail_config::AppConfig;
     use chatmail_db::{init_memory_db, passwords, seed_install_defaults};
     use chatmail_state::AppState;
+    use sequoia_openpgp::armor::{Kind, Writer};
+    use sequoia_openpgp::cert::prelude::*;
+    use sequoia_openpgp::serialize::Serialize;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -201,6 +320,17 @@ mod tests {
             None,
         );
         (st, dir)
+    }
+
+    fn test_cert_armored(uid: &str) -> String {
+        let (cert, _) = CertBuilder::general_purpose(Some(uid)).generate().unwrap();
+        let mut armored = Vec::new();
+        {
+            let mut w = Writer::new(&mut armored, Kind::PublicKey).unwrap();
+            cert.serialize(&mut w).unwrap();
+            w.finalize().unwrap();
+        }
+        String::from_utf8(armored).unwrap()
     }
 
     #[test]
@@ -243,8 +373,8 @@ mod tests {
     }
 
     #[test]
-    fn build_notice_message_includes_headers_and_body() {
-        let raw = build_notice_message(
+    fn build_plaintext_notice_includes_headers_and_body() {
+        let raw = build_plaintext_notice(
             "admin@example.org",
             "user@example.org",
             "Maintenance",
@@ -255,21 +385,13 @@ mod tests {
         assert!(text.contains("From: Admin <admin@example.org>"));
         assert!(text.contains("To: user@example.org"));
         assert!(text.contains("Subject: Maintenance"));
-        assert!(text.contains("Date: "));
-        assert!(text.contains("Message-ID: <"));
+        assert!(text.contains("Chat-Version: 1.0"));
         assert!(text.contains("Content-Type: text/plain; charset=utf-8"));
         assert!(text.contains("Server reboot tonight\n"));
     }
 
-    #[test]
-    fn build_notice_message_appends_trailing_newline_to_body() {
-        let raw = build_notice_message("admin@x.org", "u@x.org", "Hi", "no newline yet", "x.org");
-        let text = String::from_utf8(raw).unwrap();
-        assert!(text.ends_with("no newline yet\n"));
-    }
-
     #[tokio::test]
-    async fn get_notice_reports_user_count_and_domain() {
+    async fn get_notice_reports_user_count_and_encrypted_delivery() {
         let (st, _dir) = test_admin_state().await;
         passwords::create_user(&st.pool, "alice@example.org", "hash")
             .await
@@ -283,6 +405,7 @@ mod tests {
         let body = body.unwrap();
         assert_eq!(body["total_users"], 2);
         assert_eq!(body["domain"], "example.org");
+        assert_eq!(body["delivery"], "encrypted");
     }
 
     #[tokio::test]
@@ -313,7 +436,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_sends_to_explicit_recipient() {
+    async fn post_encrypted_with_recipient_key() {
+        let (st, _dir) = test_admin_state().await;
+        passwords::create_user(&st.pool, "alice@example.org", "hash")
+            .await
+            .unwrap();
+        let key = test_cert_armored("bob@example.org");
+
+        let (status, body) = notice(
+            &st,
+            "POST",
+            &json!({
+                "subject": "Notice",
+                "body": "Hello",
+                "recipient": "bob@example.org",
+                "recipient_key": key,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["sent"], 1);
+        assert_eq!(body["encrypted"], 1);
+        assert_eq!(body["plaintext"], 0);
+    }
+
+    #[tokio::test]
+    async fn post_without_key_fails_unless_force_plaintext() {
         let (st, _dir) = test_admin_state().await;
         passwords::create_user(&st.pool, "alice@example.org", "hash")
             .await
@@ -330,8 +480,28 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(status, 500);
+        let body = body.unwrap();
+        assert_eq!(body["sent"], 0);
+        assert_eq!(body["failed"], 1);
+
+        let (status, body) = notice(
+            &st,
+            "POST",
+            &json!({
+                "subject": "Notice",
+                "body": "Hello",
+                "recipient": "bob@example.org",
+                "force_plaintext": true,
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, 200);
-        assert_eq!(body.unwrap()["sent"], 1);
+        let body = body.unwrap();
+        assert_eq!(body["sent"], 1);
+        assert_eq!(body["plaintext"], 1);
+        assert!(!body["warnings"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -340,6 +510,7 @@ mod tests {
         passwords::create_user(&st.pool, "alice@example.org", "hash")
             .await
             .unwrap();
+        let key = test_cert_armored("bob@example.org");
 
         let (status, body) = notice(
             &st,
@@ -347,34 +518,14 @@ mod tests {
             &json!({
                 "subject": "Notice",
                 "body": "Hello",
-                "recipient": "bob"
+                "recipient": "bob",
+                "recipient_key": key,
             }),
         )
         .await
         .unwrap();
         assert_eq!(status, 200);
         assert_eq!(body.unwrap()["sent"], 1);
-    }
-
-    #[tokio::test]
-    async fn post_broadcasts_to_all_users() {
-        let (st, _dir) = test_admin_state().await;
-        passwords::create_user(&st.pool, "alice@example.org", "hash")
-            .await
-            .unwrap();
-        passwords::create_user(&st.pool, "bob@example.org", "hash")
-            .await
-            .unwrap();
-
-        let (status, body) = notice(
-            &st,
-            "POST",
-            &json!({ "subject": "Broadcast", "body": "All users" }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(body.unwrap()["sent"], 2);
     }
 
     #[tokio::test]

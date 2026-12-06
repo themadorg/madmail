@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Send an **admin notice email** to one user or all registered users. Messages are delivered as unencrypted mail to user inboxes (server-side `POST /admin/notice`).
+Send an **admin notice email** to one user or all registered users. Messages are delivered as **PGP/MIME-encrypted** mail when a recipient OpenPGP key is available (`recipient_key`, WKD, or local Autocrypt). Plaintext requires `force_plaintext` and is **not shown** in Delta Chat on chatmail servers.
 
 ## Data loaded
 
@@ -29,9 +29,11 @@ Uses `overview.users.registered` for broadcast recipient count.
 | Mode | API | Body |
 |------|-----|------|
 | Broadcast | `POST` | `/admin/notice` — `{ "subject", "body", "recipient": "" }` |
-| Single | `POST` | `/admin/notice` — `{ "subject", "body", "recipient": "user@domain" }` |
+| Single | `POST` | `/admin/notice` — `{ "subject", "body", "recipient": "user@domain", "recipient_key"?: "…" }` |
 
-**Response body:** `{ "sent": N, "failed": M, "errors"?: ["..."] }`
+**Response body:** `{ "sent": N, "failed": M, "encrypted": N, "plaintext": N, "errors"?: ["..."], "warnings"?: ["..."] }`
+
+When a recipient has no discoverable key, that address is counted in `failed` with an error explaining WKD / Autocrypt / `recipient_key`.
 
 Broadcast requires confirmation modal showing total user count.
 
