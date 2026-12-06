@@ -153,7 +153,7 @@ If no key is found, that recipient is counted in `failed` unless `force_plaintex
 
 | Method | Body | Response |
 |--------|------|----------|
-| GET | — | `{ "total_users": N, "domain": "example.com", "delivery": "encrypted", "note": "…" }` |
+| GET | — | `{ "total_users": N, "with_keys": N, "without_keys": N, "domain": "example.com", "delivery": "encrypted", "note": "…" }` |
 | POST | `{ "subject", "body", "recipient"?, "recipient_key"?, "force_plaintext"? }` | `{ "sent", "failed", "encrypted", "plaintext", "errors"?, "warnings"? }` |
 
 - `recipient` empty → all accounts from `passwords` (excludes `__*` KV keys).
@@ -161,6 +161,18 @@ If no key is found, that recipient is counted in `failed` unless `force_plaintex
 - Sender: `Admin <admin@domain>`; outer headers include `Chat-Version: 1.0`.
 - Per-recipient delivery (partial failures still HTTP 200 unless **all** fail → 500).
 - Reference: `crates/chatmail-admin/src/resources/notice.rs`, admin-web `sendNotice()`.
+
+### `/admin/keys`
+
+Public OpenPGP / Autocrypt peer management for encrypted notices (no private keys on the server).
+
+| Method | Body | Response |
+|--------|------|----------|
+| GET | — | `{ "total_users", "with_keys", "without_keys", "keys": [{ "addr", "updated_at" }], "invite_path"? }` |
+| POST | `{ "addr", "key" }` | Upsert into `autocrypt_peers` after validating armored pubkey / Autocrypt keydata |
+| DELETE | `{ "addr" }` | Remove peer (`404` if missing) |
+
+WKD direct method is also served publicly: `GET /.well-known/openpgpkey/policy` and `GET /.well-known/openpgpkey/hu/{hash}` (binary key from `autocrypt_peers` for the primary domain).
 
 ### `/admin/queue` (Madmail `resources/queue.go`)
 

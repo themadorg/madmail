@@ -892,7 +892,6 @@ dependencies = [
  "sequoia-openpgp",
  "serde",
  "serde_json",
- "sha1 0.10.6",
  "sqlx",
  "subtle",
  "tempfile",
@@ -1119,6 +1118,7 @@ dependencies = [
  "chatmail-types",
  "mail-parser",
  "sequoia-openpgp",
+ "sha1 0.10.6",
  "uuid",
 ]
 
@@ -1292,6 +1292,7 @@ dependencies = [
  "minijinja",
  "rand 0.9.4",
  "rust-embed",
+ "sequoia-openpgp",
  "serde",
  "serde_json",
  "sqlx",

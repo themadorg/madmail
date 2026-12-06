@@ -26,8 +26,7 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 subtle = "2"
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-sha1 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 uuid = { workspace = true }
 libc = "0.2"
 

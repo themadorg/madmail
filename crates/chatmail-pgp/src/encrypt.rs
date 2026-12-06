@@ -27,12 +27,17 @@ use sequoia_openpgp::serialize::stream::{Encryptor, LiteralWriter, Message};
 use sequoia_openpgp::types::KeyFlags;
 use sequoia_openpgp::Cert;
 
+/// Decode Autocrypt `keydata` (standard base64, possibly with spaces) to binary OpenPGP bytes.
+pub fn autocrypt_keydata_to_bytes(keydata: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = keydata.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|e| format!("invalid Autocrypt keydata base64: {e}"))
+}
+
 /// Parse an Autocrypt `keydata=` value (standard base64, possibly with spaces) into a [`Cert`].
 pub fn cert_from_autocrypt_keydata(keydata: &str) -> Result<Cert, String> {
-    let cleaned: String = keydata.chars().filter(|c| !c.is_whitespace()).collect();
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
-        .map_err(|e| format!("invalid Autocrypt keydata base64: {e}"))?;
+    let raw = autocrypt_keydata_to_bytes(keydata)?;
     Cert::from_bytes(&raw).map_err(|e| format!("invalid Autocrypt OpenPGP cert: {e}"))
 }
 

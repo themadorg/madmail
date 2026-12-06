@@ -1593,3 +1593,64 @@ fn the_colour_mode_bootstrap_sets_both_classes() {
         );
     }
 }
+
+#[tokio::test]
+async fn wkd_serves_policy_and_hu_key_for_local_peer() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use sequoia_openpgp::cert::prelude::*;
+    use sequoia_openpgp::serialize::Serialize;
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.mail_domain = Some("example.org".into());
+
+    let (cert, _) = CertBuilder::general_purpose(Some("alice@example.org"))
+        .generate()
+        .unwrap();
+    let mut binary = Vec::new();
+    cert.serialize(&mut binary).unwrap();
+    let keydata = chatmail_pgp::cert_to_autocrypt_keydata(&cert).unwrap();
+    chatmail_db::upsert_autocrypt_peer(&pool, "alice@example.org", &keydata)
+        .await
+        .unwrap();
+
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    let app = crate::www_router(crate::WwwState::new(pool, app_state, cfg, dir.path()));
+
+    let policy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/openpgpkey/policy")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy.status(), StatusCode::OK);
+    let policy_body = to_bytes(policy.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&policy_body).contains("allow-unauth"));
+
+    let hu = chatmail_pgp::wkd_local_hash("alice");
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/.well-known/openpgpkey/hu/{hu}?l=alice"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), binary.as_slice());
+}

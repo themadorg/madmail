@@ -21,42 +21,12 @@ use std::path::{Path, PathBuf};
 
 use chatmail_pgp::{
     cert_from_autocrypt_keydata, cert_from_public_key, cert_to_autocrypt_keydata,
-    find_autocrypt_cert_in_headers, Cert,
+    find_autocrypt_cert_in_headers, wkd_local_hash, Cert,
 };
-use sha1::{Digest, Sha1};
 
 use crate::AdminState;
 
-const ZBASE32_ALPHABET: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
-
-/// Local-part SHA-1, z-base32 encoded (WKD `hu` label). 20-byte digest → 32 chars.
-pub fn wkd_local_hash(local_part: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(local_part.to_ascii_lowercase().as_bytes());
-    zbase32_encode(&hasher.finalize())
-}
-
-fn zbase32_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
-    let mut buffer: u64 = 0;
-    let mut bits_left: u32 = 0;
-    for &byte in data {
-        buffer = (buffer << 8) | u64::from(byte);
-        bits_left += 8;
-        while bits_left >= 5 {
-            bits_left -= 5;
-            let idx = ((buffer >> bits_left) & 31) as usize;
-            out.push(ZBASE32_ALPHABET[idx] as char);
-        }
-    }
-    if bits_left > 0 {
-        let idx = ((buffer << (5 - bits_left)) & 31) as usize;
-        out.push(ZBASE32_ALPHABET[idx] as char);
-    }
-    out
-}
-
-/// Candidate WKD URLs for `addr` (advanced method, then direct method).
+/// Candidate WKD URLs for `addr` (direct method, then advanced method).
 pub fn wkd_urls(addr: &str) -> Vec<String> {
     let Some((local, domain)) = addr.split_once('@') else {
         return Vec::new();
@@ -120,8 +90,9 @@ pub async fn resolve_recipient_cert(
 
     Err(format!(
         "no OpenPGP key for {addr} (tried recipient_key, stored Autocrypt, WKD, maildir). \
-         Delta Chat on chatmail ignores plaintext notices; the user must send any message \
-         once (so Autocrypt is stored), publish WKD, or pass recipient_key"
+         Delta Chat on chatmail sends multipart/encrypted without a cleartext Autocrypt header, \
+         so ordinary user-to-user mail does not store keys on the server. \
+         Pass recipient_key (public key), publish WKD, or register the key in autocrypt_peers"
     ))
 }
 
@@ -263,22 +234,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wkd_hash_is_32_char_zbase32() {
-        let h = wkd_local_hash("Joe.Doe");
-        assert_eq!(h.len(), 32);
-        assert_eq!(h, wkd_local_hash("joe.doe"));
-        assert!(h.chars().all(|c| ZBASE32_ALPHABET.contains(&(c as u8))));
-        // Stable vector for joe.doe (SHA-1 → z-base32).
-        assert_eq!(h, "iy9q119eutrkn8s1mk4r39qejnbu3n5q");
-    }
-
-    #[test]
-    fn wkd_urls_include_advanced_and_direct() {
+    fn wkd_urls_include_direct_and_advanced() {
         let urls = wkd_urls("alice@example.org");
         assert_eq!(urls.len(), 2);
         assert!(urls[0].starts_with("https://example.org/.well-known/openpgpkey/hu/"));
         assert!(urls[1]
             .starts_with("https://openpgpkey.example.org/.well-known/openpgpkey/example.org/hu/"));
         assert!(urls[0].contains("?l=alice"));
+        assert!(urls[0].contains(&wkd_local_hash("alice")));
     }
 }

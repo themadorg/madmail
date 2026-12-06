@@ -8,6 +8,7 @@ license.workspace = true
 chatmail-types = { workspace = true }
 mail-parser = "0.11"
 base64 = "0.22"
+sha1 = "0.10"
 uuid = { workspace = true }
 # Intermediate crate: do not select a crypto backend (leaf `chatmail` does).
 sequoia-openpgp = { version = "2.5", default-features = false }

@@ -68,6 +68,38 @@ pub async fn get_autocrypt_keydata(pool: &DbPool, addr: &str) -> Result<Option<S
     .map(|row| row.map(|(k,)| k))
 }
 
+/// List stored Autocrypt peers as `(addr, updated_at)` (no keydata).
+pub async fn list_autocrypt_peers(pool: &DbPool) -> Result<Vec<(String, i64)>> {
+    crate::db_fetch_all!(
+        pool,
+        (String, i64),
+        "SELECT addr, updated_at FROM autocrypt_peers ORDER BY addr"
+    )
+}
+
+/// List stored Autocrypt peers including keydata: `(addr, keydata, updated_at)`.
+pub async fn list_autocrypt_peers_with_keydata(pool: &DbPool) -> Result<Vec<(String, String, i64)>> {
+    crate::db_fetch_all!(
+        pool,
+        (String, String, i64),
+        "SELECT addr, keydata, updated_at FROM autocrypt_peers ORDER BY addr"
+    )
+}
+
+/// Remove a stored Autocrypt peer. Returns `true` if a row existed.
+pub async fn delete_autocrypt_peer(pool: &DbPool, addr: &str) -> Result<bool> {
+    let addr = normalize_addr(addr);
+    if addr.is_empty() {
+        return Ok(false);
+    }
+    let existed = get_autocrypt_keydata(pool, &addr).await?.is_some();
+    if !existed {
+        return Ok(false);
+    }
+    crate::db_execute!(pool, "DELETE FROM autocrypt_peers WHERE addr = ?", addr)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +128,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, "ZGVjZg==");
+    }
+
+    #[tokio::test]
+    async fn autocrypt_peer_list_and_delete() {
+        let pool = init_memory_db().await.unwrap();
+        upsert_autocrypt_peer(&pool, "a@test", "YWJjZA==")
+            .await
+            .unwrap();
+        upsert_autocrypt_peer(&pool, "b@test", "ZGVjZg==")
+            .await
+            .unwrap();
+        let listed = list_autocrypt_peers(&pool).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].0, "a@test");
+        assert!(delete_autocrypt_peer(&pool, "A@Test").await.unwrap());
+        assert!(!delete_autocrypt_peer(&pool, "a@test").await.unwrap());
+        let listed = list_autocrypt_peers(&pool).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "b@test");
     }
 }

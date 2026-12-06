@@ -15,12 +15,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Admin notices — encrypted (PGP/MIME) email to one or all local users.
+//! Admin notices — prefer native Delta Chat send via `notices@`, else PGP/MIME.
 //!
-//! Delta Chat on chatmail drops unencrypted inbound mail, so notices are
-//! encrypted to each recipient's OpenPGP certificate when a key is available
-//! (explicit `recipient_key`, WKD, or harvested Autocrypt). Plaintext delivery
-//! requires `force_plaintext: true` and is invisible to Delta Chat clients.
+//! When `MADMAIL_NOTICES_DC_URL` points at the local notices-dc HTTP API
+//! (e.g. `http://127.0.0.1:17925`), POST delivers through the running
+//! `notices@` account so encryption matches SecureJoin contacts. Fallback is
+//! PGP/MIME into maildir (`recipient_key` / Autocrypt / WKD). Plaintext via
+//! `force_plaintext` is invisible in Delta Chat on chatmail.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,9 +33,73 @@ use chatmail_pgp::build_pgp_mime_message;
 use chatmail_storage::write_blob;
 use chatmail_types::address_domain;
 
+use super::keys::key_coverage;
 use super::notice_keys::resolve_recipient_cert;
 use super::{status_storage::db_err, AdminResult};
 use crate::AdminState;
+
+/// Base URL for the notices@ Delta Chat helper (`madmail-notices-dc.service`).
+fn notices_dc_base_url() -> Option<String> {
+    let u = std::env::var("MADMAIL_NOTICES_DC_URL").unwrap_or_default();
+    let u = u.trim().trim_end_matches('/').to_string();
+    if u.is_empty() {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+async fn notices_dc_get_status(base: &str) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(format!("{base}/v1/status"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("notices-dc status json: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "notices-dc status HTTP {status}: {body}"
+        ));
+    }
+    Ok(body)
+}
+
+async fn notices_dc_send(base: &str, subject: &str, body: &str, recipient: &str) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut payload = json!({
+        "subject": subject,
+        "body": body,
+    });
+    if !recipient.trim().is_empty() {
+        payload["recipient"] = json!(recipient.trim());
+    }
+    let resp = client
+        .post(format!("{base}/v1/send"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("notices-dc send json: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("notices-dc send HTTP {status}: {body}"));
+    }
+    Ok(body)
+}
 
 #[derive(Deserialize)]
 struct NoticeRequest {
@@ -176,13 +241,56 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
         "GET" => {
             let users = passwords::list_users(&st.pool).await.map_err(db_err)?;
             let domain = resolve_mail_domain("", &users);
+            let (total_users, with_keys, without_keys) = key_coverage(st).await?;
+            let notices_addr = format!("notices@{domain}");
+            let from = if passwords::user_exists(&st.pool, &notices_addr)
+                .await
+                .unwrap_or(false)
+            {
+                notices_addr
+            } else {
+                format!("admin@{domain}")
+            };
+
+            if let Some(base) = notices_dc_base_url() {
+                match notices_dc_get_status(&base).await {
+                    Ok(dc) => {
+                        let ready = dc
+                            .get("contacts_ready")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        return Ok((
+                            200,
+                            Some(json!({
+                                "total_users": total_users,
+                                "with_keys": with_keys,
+                                "without_keys": without_keys,
+                                "contacts_ready": ready,
+                                "domain": domain,
+                                "from": dc.get("from").cloned().unwrap_or(json!(from)),
+                                "delivery": "deltachat",
+                                "invite_page": "/notices.html",
+                                "note": "Notices are sent by the notices@ Delta Chat account (native e2e). Empty recipient = all SecureJoined contacts. Users must open /notices.html once. PGP/MIME fallback remains when MADMAIL_NOTICES_DC_URL is unset or recipient_key/force_plaintext is set.",
+                            })),
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "notices-dc status unavailable; reporting PGP mode");
+                    }
+                }
+            }
+
             Ok((
                 200,
                 Some(json!({
-                    "total_users": users.len(),
+                    "total_users": total_users,
+                    "with_keys": with_keys,
+                    "without_keys": without_keys,
                     "domain": domain,
+                    "from": from,
                     "delivery": "encrypted",
-                    "note": "Notices are PGP/MIME-encrypted to each recipient key (recipient_key, WKD, or local Autocrypt). Plaintext requires force_plaintext=true and is not shown in Delta Chat on chatmail.",
+                    "invite_page": "/notices.html",
+                    "note": "Notices are PGP/MIME-encrypted to each recipient public key. Users without a stored key should open /notices.html once and SecureJoin the official notices contact so their public key can be stored. Manage keys via /admin/keys or WKD. Plaintext requires force_plaintext=true and is not shown in Delta Chat on chatmail.",
                 })),
             ))
         }
@@ -198,7 +306,52 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
 
             let all_users = passwords::list_users(&st.pool).await.map_err(db_err)?;
             let domain = resolve_mail_domain(&req.recipient, &all_users);
-            let sender = format!("admin@{domain}");
+
+            // Preferred path: native send via notices@ Delta Chat account.
+            let use_dc = notices_dc_base_url().is_some()
+                && req.recipient_key.trim().is_empty()
+                && !req.force_plaintext;
+            if let Some(base) = notices_dc_base_url().filter(|_| use_dc) {
+                let rcpt = if req.recipient.trim().is_empty() {
+                    String::new()
+                } else {
+                    normalize_recipient(&req.recipient, &domain)
+                };
+                match notices_dc_send(&base, &req.subject, &req.body, &rcpt).await {
+                    Ok(mut resp) => {
+                        if resp.get("delivery").is_none() {
+                            resp["delivery"] = json!("deltachat");
+                        }
+                        return Ok((200, Some(resp)));
+                    }
+                    Err(e) => {
+                        return Ok((
+                            200,
+                            Some(json!({
+                                "sent": 0,
+                                "failed": 1,
+                                "encrypted": 0,
+                                "plaintext": 0,
+                                "delivery": "deltachat",
+                                "errors": [e],
+                            })),
+                        ));
+                    }
+                }
+            }
+
+            // Prefer notices@ when that mailbox exists so SecureJoin with the
+            // official notice identity lands admin broadcasts in the same chat.
+            // Fall back to reserved admin@ From header (not a login account).
+            let notices_addr = format!("notices@{domain}");
+            let sender = if passwords::user_exists(&st.pool, &notices_addr)
+                .await
+                .unwrap_or(false)
+            {
+                notices_addr
+            } else {
+                format!("admin@{domain}")
+            };
 
             let recipients: Vec<String> = if req.recipient.trim().is_empty() {
                 all_users
@@ -271,6 +424,7 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
                 "failed": failed,
                 "encrypted": encrypted,
                 "plaintext": plaintext,
+                "delivery": if plaintext > 0 { "plaintext" } else { "encrypted" },
             });
             if !errors.is_empty() {
                 resp["errors"] = json!(errors);
@@ -401,11 +555,24 @@ mod tests {
         passwords::create_user(&st.pool, "bob@example.org", "hash")
             .await
             .unwrap();
+        let key = test_cert_armored("alice@example.org");
+        chatmail_db::upsert_autocrypt_peer(
+            &st.pool,
+            "alice@example.org",
+            &chatmail_pgp::cert_to_autocrypt_keydata(
+                &chatmail_pgp::cert_from_public_key(key.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
 
         let (status, body) = notice(&st, "GET", &json!({})).await.unwrap();
         assert_eq!(status, 200);
         let body = body.unwrap();
         assert_eq!(body["total_users"], 2);
+        assert_eq!(body["with_keys"], 1);
+        assert_eq!(body["without_keys"], 1);
         assert_eq!(body["domain"], "example.org");
         assert_eq!(body["delivery"], "encrypted");
     }
