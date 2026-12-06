@@ -90,3 +90,4 @@ sd-notify = "0.4"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 tower = "0.5"
+sequoia-openpgp = { version = "2.5", default-features = false }
