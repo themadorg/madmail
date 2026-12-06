@@ -145,10 +145,11 @@ Operator broadcast: deliver a notice into each recipient’s local maildir (same
 **Default delivery is PGP/MIME encrypted.** Delta Chat on chatmail ignores unencrypted inbound mail, so plaintext notices never appear in the client. Madmail resolves each recipient’s OpenPGP certificate from, in order:
 
 1. `recipient_key` (armored public key or Autocrypt `keydata` base64) — single-recipient only
-2. WKD (`/.well-known/openpgpkey/…`)
-3. Autocrypt headers harvested from recent local maildir messages
+2. Stored Autocrypt peers (`autocrypt_peers` table, filled from SMTP/WebSMTP submission and inbound delivery)
+3. WKD (`/.well-known/openpgpkey/…`)
+4. Autocrypt headers harvested from recent local maildir messages (then cached in `autocrypt_peers`)
 
-If no key is found, that recipient fails unless `force_plaintext: true` (legacy / classic MUA; not visible in Delta Chat on chatmail).
+If no key is found, that recipient is counted in `failed` unless `force_plaintext: true` (legacy / classic MUA; not visible in Delta Chat on chatmail). The HTTP status stays 200 so the admin panel can display `sent` / `failed` counts.
 
 | Method | Body | Response |
 |--------|------|----------|

@@ -85,6 +85,15 @@ impl DeliveryContext {
         address_is_local(rcpt, &self.local_domains)
     }
 
+    /// Persist Autocrypt keydata from message headers (best-effort; never fails delivery).
+    async fn remember_autocrypt_peers(&self, data: &[u8]) {
+        for (addr, keydata) in chatmail_pgp::autocrypt_peers_from_raw(data) {
+            if let Err(e) = chatmail_db::upsert_autocrypt_peer(&self.pool, &addr, &keydata).await {
+                debug!(addr = %addr, error = %e, "autocrypt peer upsert failed");
+            }
+        }
+    }
+
     pub async fn enqueue_remote(
         &self,
         mail_from: String,
@@ -144,6 +153,10 @@ impl DeliveryContext {
         path: &'static str,
     ) -> Result<()> {
         self.state.check_message_size(data.len())?;
+
+        // Remember Autocrypt pubkeys from this submission so admin notices can
+        // encrypt to the sender later without an explicit recipient_key.
+        self.remember_autocrypt_peers(data).await;
 
         let ingest_start = std::time::Instant::now();
         let total_rcpts = recipients.len();
@@ -264,6 +277,7 @@ impl DeliveryContext {
         data: &[u8],
     ) -> Result<()> {
         self.state.check_message_size(data.len())?;
+        self.remember_autocrypt_peers(data).await;
         let mut by_domain: HashMap<String, Vec<String>> = HashMap::new();
         for r in recipients {
             if let Some(d) = rcpt_domain(r) {

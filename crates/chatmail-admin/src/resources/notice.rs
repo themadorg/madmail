@@ -263,7 +263,9 @@ pub async fn notice(st: &AdminState, method: &str, body: &Value) -> AdminResult 
                 }
             }
 
-            let status = if sent == 0 && failed > 0 { 500 } else { 200 };
+            // Always 200 with counts so hosted admin.madmail.chat can show
+            // sent/failed without treating a total miss as a transport error.
+            let status = 200;
             let mut resp = json!({
                 "sent": sent,
                 "failed": failed,
@@ -480,7 +482,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(status, 500);
+        assert_eq!(status, 200);
         let body = body.unwrap();
         assert_eq!(body["sent"], 0);
         assert_eq!(body["failed"], 1);

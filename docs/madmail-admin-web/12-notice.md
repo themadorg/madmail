@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Send an **admin notice email** to one user or all registered users. Messages are delivered as **PGP/MIME-encrypted** mail when a recipient OpenPGP key is available (`recipient_key`, WKD, or local Autocrypt). Plaintext requires `force_plaintext` and is **not shown** in Delta Chat on chatmail servers.
+Send an **admin notice email** to one user or all registered users. Messages are delivered as **PGP/MIME-encrypted** mail when a recipient OpenPGP key is available (`recipient_key`, stored Autocrypt from prior SMTP, WKD, or maildir harvest). Plaintext requires `force_plaintext` and is **not shown** in Delta Chat on chatmail servers.
 
 ## Data loaded
 

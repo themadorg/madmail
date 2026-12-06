@@ -47,6 +47,7 @@ pub const COPY_TABLES: &[&str] = &[
     "exchangers",
     "federation_silent_dismiss",
     "mailbox_modseq",
+    "autocrypt_peers",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -279,6 +280,7 @@ async fn copy_one(src: &DbPool, dst: &mut PgConnection, table: &str, source: &st
         "exchangers" => copy_exchangers(src, dst).await,
         "federation_silent_dismiss" => copy_silent_dismiss(src, dst).await,
         "mailbox_modseq" => copy_mailbox_modseq(src, dst).await,
+        "autocrypt_peers" => copy_autocrypt_peers(src, dst).await,
         _ => Ok(0),
     }
 }
@@ -708,6 +710,29 @@ async fn copy_mailbox_modseq(src: &DbPool, dst: &mut PgConnection) -> Result<u64
         )
         .bind(u)
         .bind(m)
+        .execute(&mut *dst)
+        .await
+        .map_err(ChatmailError::from)?;
+    }
+    Ok(n)
+}
+
+async fn copy_autocrypt_peers(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
+    let rows: Vec<(String, String, i64)> = crate::db_fetch_all!(
+        src,
+        (String, String, i64),
+        "SELECT addr, keydata, updated_at FROM autocrypt_peers"
+    )?;
+    let n = rows.len() as u64;
+    for (addr, keydata, updated_at) in rows {
+        sqlx::query(
+            "INSERT INTO autocrypt_peers (addr, keydata, updated_at) VALUES ($1,$2,$3) \
+             ON CONFLICT (addr) DO UPDATE SET keydata = EXCLUDED.keydata, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(addr)
+        .bind(keydata)
+        .bind(updated_at)
         .execute(&mut *dst)
         .await
         .map_err(ChatmailError::from)?;

@@ -71,16 +71,24 @@ pub fn parse_autocrypt_header_body(header_body: &str) -> Option<(String, Cert)> 
 /// Scan RFC5322 header block (before the blank line) for Autocrypt headers matching `want_addr`.
 pub fn find_autocrypt_cert_in_headers(headers: &str, want_addr: &str) -> Option<Cert> {
     let want = want_addr.trim().to_ascii_lowercase();
+    for (addr, keydata) in collect_autocrypt_keydata(headers) {
+        if addr == want {
+            return cert_from_autocrypt_keydata(&keydata).ok();
+        }
+    }
+    None
+}
+
+/// Collect every Autocrypt `(addr, keydata)` pair from a header block (folded headers joined).
+pub fn collect_autocrypt_keydata(headers: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     let mut current: Option<String> = None;
-    let flush = |buf: &mut Option<String>| -> Option<Cert> {
+    let mut flush = |buf: &mut Option<String>| {
         if let Some(body) = buf.take() {
-            if let Some((addr, cert)) = parse_autocrypt_header_body(&body) {
-                if addr == want {
-                    return Some(cert);
-                }
+            if let Some((addr, keydata)) = autocrypt_addr_keydata(&body) {
+                out.push((addr, keydata));
             }
         }
-        None
     };
 
     for line in headers.lines() {
@@ -91,16 +99,47 @@ pub fn find_autocrypt_cert_in_headers(headers: &str, want_addr: &str) -> Option<
             }
             continue;
         }
-        if let Some(cert) = flush(&mut current) {
-            return Some(cert);
-        }
+        flush(&mut current);
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("autocrypt:") {
             let rest = line.split_once(':').map(|(_, v)| v).unwrap_or("").trim();
             current = Some(rest.to_string());
         }
     }
-    flush(&mut current)
+    flush(&mut current);
+    out
+}
+
+fn autocrypt_addr_keydata(header_body: &str) -> Option<(String, String)> {
+    let mut addr = None;
+    let mut keydata = None;
+    for part in header_body.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => continue,
+        };
+        if k.eq_ignore_ascii_case("addr") {
+            addr = Some(v.to_ascii_lowercase());
+        } else if k.eq_ignore_ascii_case("keydata") {
+            keydata = Some(v.split_whitespace().collect::<String>());
+        }
+    }
+    Some((addr?, keydata?))
+}
+
+/// Parse Autocrypt headers from a raw RFC5322 message and return `(addr, keydata)` pairs.
+pub fn autocrypt_peers_from_raw(raw: &[u8]) -> Vec<(String, String)> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    let Some((headers, _)) = split_headers_body(text) else {
+        return Vec::new();
+    };
+    collect_autocrypt_keydata(headers)
 }
 
 /// Split raw message into header block and body.
@@ -195,14 +234,19 @@ pub fn build_pgp_mime_message(
     Ok(out.into_bytes())
 }
 
-/// Serialize a cert to binary (for tests / Autocrypt round-trip).
-#[cfg(test)]
+/// Serialize a cert to binary OpenPGP packets.
 pub fn cert_to_bytes(cert: &Cert) -> Result<Vec<u8>, String> {
     use sequoia_openpgp::serialize::Serialize;
     let mut buf = Vec::new();
     cert.serialize(&mut buf)
         .map_err(|e| format!("serialize cert: {e}"))?;
     Ok(buf)
+}
+
+/// Encode a cert as Autocrypt `keydata` (standard base64 of binary OpenPGP cert).
+pub fn cert_to_autocrypt_keydata(cert: &Cert) -> Result<String, String> {
+    let raw = cert_to_bytes(cert)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(raw))
 }
 
 #[cfg(test)]

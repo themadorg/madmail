@@ -20,7 +20,8 @@ pub mod encrypt;
 pub use sequoia_openpgp::Cert;
 
 pub use encrypt::{
-    build_pgp_mime_message, cert_from_autocrypt_keydata, cert_from_public_key,
+    autocrypt_peers_from_raw, build_pgp_mime_message, cert_from_autocrypt_keydata,
+    cert_from_public_key, cert_to_autocrypt_keydata, cert_to_bytes, collect_autocrypt_keydata,
     find_autocrypt_cert_in_headers, parse_autocrypt_header_body,
 };
 

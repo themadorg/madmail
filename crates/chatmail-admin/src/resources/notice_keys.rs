@@ -20,7 +20,8 @@
 use std::path::{Path, PathBuf};
 
 use chatmail_pgp::{
-    cert_from_autocrypt_keydata, cert_from_public_key, find_autocrypt_cert_in_headers, Cert,
+    cert_from_autocrypt_keydata, cert_from_public_key, cert_to_autocrypt_keydata,
+    find_autocrypt_cert_in_headers, Cert,
 };
 use sha1::{Digest, Sha1};
 
@@ -86,7 +87,7 @@ fn urlencoding_minimal(s: &str) -> String {
     out
 }
 
-/// Resolve a recipient certificate from an explicit key, WKD, or local Autocrypt harvest.
+/// Resolve a recipient certificate from an explicit key, stored Autocrypt, WKD, or maildir harvest.
 pub async fn resolve_recipient_cert(
     st: &AdminState,
     addr: &str,
@@ -99,18 +100,28 @@ pub async fn resolve_recipient_cert(
         return Ok((cert, "recipient_key"));
     }
 
+    if let Ok(Some(keydata)) = chatmail_db::get_autocrypt_keydata(&st.pool, addr).await {
+        if let Ok(cert) = cert_from_autocrypt_keydata(&keydata) {
+            return Ok((cert, "autocrypt_db"));
+        }
+    }
+
     if let Some(cert) = fetch_wkd_cert(addr).await {
         return Ok((cert, "wkd"));
     }
 
     if let Some(cert) = harvest_autocrypt_from_mail(st, addr).await {
+        // Cache for the next notice so we do not re-scan maildir.
+        if let Ok(keydata) = cert_to_autocrypt_keydata(&cert) {
+            let _ = chatmail_db::upsert_autocrypt_peer(&st.pool, addr, &keydata).await;
+        }
         return Ok((cert, "autocrypt"));
     }
 
     Err(format!(
-        "no OpenPGP key for {addr} (tried recipient_key, WKD, local Autocrypt). \
-         Delta Chat on chatmail ignores plaintext notices; have the user message a local \
-         account once, publish WKD, or pass recipient_key"
+        "no OpenPGP key for {addr} (tried recipient_key, stored Autocrypt, WKD, maildir). \
+         Delta Chat on chatmail ignores plaintext notices; the user must send any message \
+         once (so Autocrypt is stored), publish WKD, or pass recipient_key"
     ))
 }
 
