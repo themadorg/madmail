@@ -1,3 +1,14 @@
+# [2.47.7](https://github.com/themadorg/madmail/compare/v2.47.6-unstable...v2.47.7-unstable) (2026-12-07)
+
+### Bug Fixes
+
+* **storage:** fix maildir listing cache race and Windows staged fsync ([a19caa2](https://github.com/themadorg/madmail/commit/a19caa2386bae1b07c535ce865274e324d2c7a38)), [#115](https://github.com/themadorg/madmail/issues/115)
+
+### Performance Improvements
+
+* **smtp,imap,pgp,storage:** stream large attachments with constant 64 KiB memory ([05ac61e](https://github.com/themadorg/madmail/commit/05ac61eda24aa3dbc7ceda24f5e74e8f9bea1a1a))
+* **storage,imap,smtp:** optimize large-group fan-out, fsync batching, body caching, and SMTP pipelining ([81b8411](https://github.com/themadorg/madmail/commit/81b841150438d64ba404862e2d73131dd5c1e971)), [#115](https://github.com/themadorg/madmail/issues/115), [#233](https://github.com/themadorg/madmail/issues/233)
+
 # [2.47.6](https://github.com/themadorg/madmail/compare/v2.47.5-unstable...v2.47.6-unstable) (2026-12-07)
 
 ### Bug Fixes
