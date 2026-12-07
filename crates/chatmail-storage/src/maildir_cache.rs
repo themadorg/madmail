@@ -52,6 +52,13 @@ impl DirMtime {
             nanos: dur.subsec_nanos(),
         }
     }
+
+    pub(crate) fn from_std_path(path: &Path) -> Option<Self> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(Self::from_system_time)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -97,14 +104,112 @@ impl MaildirListCache {
     }
 
     pub(crate) async fn dir_mtime(path: &Path) -> Option<DirMtime> {
-        if !path.exists() {
-            return None;
-        }
-        tokio::fs::metadata(path)
+        let p = path.to_path_buf();
+        tokio::task::spawn_blocking(move || DirMtime::from_std_path(&p))
             .await
             .ok()
-            .and_then(|m| m.modified().ok())
-            .map(DirMtime::from_system_time)
+            .flatten()
+    }
+
+    pub(crate) async fn dir_mtime_pair(
+        new_dir: &Path,
+        cur_dir: &Path,
+    ) -> (Option<DirMtime>, Option<DirMtime>) {
+        let n = new_dir.to_path_buf();
+        let c = cur_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            (DirMtime::from_std_path(&n), DirMtime::from_std_path(&c))
+        })
+        .await
+        .unwrap_or((None, None))
+    }
+
+    /// Incrementally append a newly delivered message to the cached listing when the cache
+    /// already holds a fresh snapshot matching `prev_new_mtime`. Always bumps `generation`
+    /// so any concurrent `uidlist::sync` still cannot re-poison the cache (#115).
+    /// Falls back to full invalidation on cold cache or mtime mismatch.
+    pub(crate) fn record_delivered(
+        &self,
+        user: &str,
+        mailbox: &str,
+        prev_new_mtime: Option<DirMtime>,
+        new_mtime_after: Option<DirMtime>,
+        msg: StoredMessage,
+        uid_next: u32,
+    ) {
+        let key = Self::key(user, mailbox);
+        let new_gen = self
+            .generations
+            .entry(key.clone())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let updated = if let Some(mut entry) = self.entries.get_mut(&key) {
+            if entry.new_mtime == prev_new_mtime && new_mtime_after.is_some() {
+                entry.generation = new_gen;
+                entry.new_mtime = new_mtime_after;
+                if !entry.messages.iter().any(|m| m.base_id == msg.base_id) {
+                    entry.messages.push(msg);
+                    if entry.messages.len() >= 2
+                        && entry.messages[entry.messages.len() - 2].uid
+                            > entry.messages[entry.messages.len() - 1].uid
+                    {
+                        entry.messages.sort_by_key(|m| m.uid);
+                    }
+                }
+                if uid_next > entry.uid_next {
+                    entry.uid_next = uid_next;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !updated {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Incrementally remove deleted messages from the cached listing when mtimes match.
+    /// Always bumps `generation` and falls back to invalidation on mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_deleted(
+        &self,
+        user: &str,
+        mailbox: &str,
+        prev_new_mtime: Option<DirMtime>,
+        prev_cur_mtime: Option<DirMtime>,
+        new_mtime_after: Option<DirMtime>,
+        cur_mtime_after: Option<DirMtime>,
+        removed_base_ids: &[&str],
+    ) {
+        let key = Self::key(user, mailbox);
+        let new_gen = self
+            .generations
+            .entry(key.clone())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let updated = if let Some(mut entry) = self.entries.get_mut(&key) {
+            if entry.new_mtime == prev_new_mtime && entry.cur_mtime == prev_cur_mtime {
+                entry.generation = new_gen;
+                entry.new_mtime = new_mtime_after;
+                entry.cur_mtime = cur_mtime_after;
+                entry
+                    .messages
+                    .retain(|m| !removed_base_ids.contains(&m.base_id.as_str()));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !updated {
+            self.entries.remove(&key);
+        }
     }
 
     pub async fn get_if_fresh(
@@ -114,9 +219,8 @@ impl MaildirListCache {
         new_dir: &Path,
         cur_dir: &Path,
     ) -> Option<MailboxListing> {
-        // Read mtimes before locking the shard: never hold a DashMap guard across `.await`.
-        let new_mtime = Self::dir_mtime(new_dir).await;
-        let cur_mtime = Self::dir_mtime(cur_dir).await;
+        // Read mtimes in one blocking syscall pair before locking the shard.
+        let (new_mtime, cur_mtime) = Self::dir_mtime_pair(new_dir, cur_dir).await;
         let gen = self.generation(user, mailbox);
         let key = Self::key(user, mailbox);
         let cached = self.entries.get(&key)?;

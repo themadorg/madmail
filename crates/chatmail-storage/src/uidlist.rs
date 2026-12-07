@@ -37,14 +37,14 @@
 //!   (a write) or after a restart (cold cache).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use chatmail_types::{ChatmailError, Result};
 use dashmap::DashMap;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::maildir::MaildirPaths;
@@ -59,6 +59,8 @@ const UIDLIST_TMP: &str = ".chatmail-uidlist.tmp";
 const UIDLIST_VERSION: u32 = 1;
 /// Constant UIDVALIDITY: UIDs are globally stable, so validity never needs to change.
 const UID_VALIDITY: u32 = 1;
+/// Compact the append-only uidlist after this many delete tombstones accumulate.
+const TOMBSTONE_COMPACT_THRESHOLD: usize = 32;
 
 /// One persisted record: a stable UID plus cached metadata so re-listing can skip `stat`.
 #[derive(Debug, Clone)]
@@ -101,6 +103,21 @@ struct PresentFile {
 struct UidListEntry {
     data: Option<UidListData>,
     persisted: bool,
+    tombstones: usize,
+}
+
+enum UidWriteOp {
+    Append {
+        path: PathBuf,
+        tmp_dir: PathBuf,
+        line: String,
+        fallback_full: String,
+    },
+    Rewrite {
+        path: PathBuf,
+        tmp_dir: PathBuf,
+        content: String,
+    },
 }
 
 /// Serializes uidlist read-modify-write per mailbox with an in-memory cache + O(1) append path.
@@ -132,11 +149,13 @@ impl UidListStore {
         let UidListEntry {
             data: slot,
             persisted,
+            tombstones,
         } = &mut *entry;
         if slot.is_none() {
             let exists = uidlist_path.exists();
             *slot = Some(read_uidlist(&uidlist_path).await?);
             *persisted = exists;
+            *tombstones = 0;
         }
         let data = slot.as_mut().expect("uidlist initialized");
 
@@ -219,6 +238,7 @@ impl UidListStore {
         if dirty {
             write_uidlist(&uidlist_path, &paths.tmp, data).await?;
             *persisted = true;
+            *tombstones = 0;
         }
 
         let next_uid = data.next_uid;
@@ -269,6 +289,31 @@ impl UidListStore {
         internal_secs: u64,
         fsync_mode: FsyncMode,
     ) -> Result<u32> {
+        let (uid, _) = self
+            .pre_register_with_next(
+                user,
+                mailbox,
+                paths,
+                base_id,
+                size,
+                internal_secs,
+                fsync_mode,
+            )
+            .await?;
+        Ok(uid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn pre_register_with_next(
+        &self,
+        user: &str,
+        mailbox: &str,
+        paths: &MaildirPaths,
+        base_id: &str,
+        size: u64,
+        internal_secs: u64,
+        fsync_mode: FsyncMode,
+    ) -> Result<(u32, u32)> {
         let lock = self.entry_for(user, mailbox);
         let mut entry = lock.lock().await;
 
@@ -276,20 +321,23 @@ impl UidListStore {
         let UidListEntry {
             data: slot,
             persisted,
+            tombstones,
         } = &mut *entry;
         if slot.is_none() {
             let exists = uidlist_path.exists();
             *slot = Some(read_uidlist(&uidlist_path).await?);
             *persisted = exists;
+            *tombstones = 0;
         }
         let data = slot.as_mut().expect("uidlist initialized");
 
         if let Some(rec) = data.records.get(base_id) {
-            return Ok(rec.uid);
+            return Ok((rec.uid, data.next_uid));
         }
 
         let uid = data.next_uid;
         data.next_uid = data.next_uid.saturating_add(1);
+        let next_uid = data.next_uid;
         data.records.insert(
             base_id.to_string(),
             UidRecord {
@@ -300,34 +348,118 @@ impl UidListStore {
         );
 
         if fsync_mode == FsyncMode::Never {
-            return Ok(uid);
+            return Ok((uid, next_uid));
         }
 
-        // O(1) append-only persistence (avoids O(N^2) full-file rewrite under fan-in bursts).
-        if *persisted {
-            let line = format!("{uid} S{size} T{internal_secs} :{base_id}\n");
-            match fs::OpenOptions::new()
-                .append(true)
-                .open(&uidlist_path)
-                .await
-            {
-                Ok(mut f) => {
-                    f.write_all(line.as_bytes()).await?;
-                    return Ok(uid);
+        // O(1) append-only persistence in one blocking hop (avoids O(N^2) rewrite & 3 tokio::fs hops).
+        let op = if *persisted {
+            UidWriteOp::Append {
+                path: uidlist_path,
+                tmp_dir: paths.tmp.clone(),
+                line: format!("{uid} S{size} T{internal_secs} :{base_id}\n"),
+                fallback_full: serialize_uidlist(data),
+            }
+        } else {
+            *persisted = true;
+            *tombstones = 0;
+            UidWriteOp::Rewrite {
+                path: uidlist_path,
+                tmp_dir: paths.tmp.clone(),
+                content: serialize_uidlist(data),
+            }
+        };
+        tokio::task::spawn_blocking(move || apply_uid_write_op(&op))
+            .await
+            .map_err(|e| ChatmailError::storage(format!("uidlist write join: {e}")))??;
+        Ok((uid, next_uid))
+    }
+
+    /// Batch-register `K` multi-recipient deliveries and flush all uidlist updates in ONE
+    /// `spawn_blocking` call (eliminating `3*K` tokio::fs thread-pool round-trips on large groups).
+    pub(crate) async fn pre_register_batch(
+        &self,
+        mailbox: &str,
+        items: &[(String, MaildirPaths, String, u64, u64)],
+        fsync_mode: FsyncMode,
+    ) -> Vec<Option<(u32, u32)>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut results: Vec<Option<(u32, u32)>> = vec![None; items.len()];
+        let mut ops: Vec<UidWriteOp> = Vec::with_capacity(items.len());
+
+        for (idx, (user, paths, base_id, size, internal_secs)) in items.iter().enumerate() {
+            let lock = self.entry_for(user, mailbox);
+            let mut entry = lock.lock().await;
+            let uidlist_path = paths.root.join(UIDLIST_FILE);
+            let UidListEntry {
+                data: slot,
+                persisted,
+                tombstones,
+            } = &mut *entry;
+            if slot.is_none() {
+                let exists = uidlist_path.exists();
+                match read_uidlist(&uidlist_path).await {
+                    Ok(loaded) => {
+                        *slot = Some(loaded);
+                        *persisted = exists;
+                        *tombstones = 0;
+                    }
+                    Err(_) => continue,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    *persisted = false;
-                }
-                Err(e) => return Err(ChatmailError::from(e)),
+            }
+            let data = slot.as_mut().expect("uidlist initialized");
+            if let Some(rec) = data.records.get(base_id) {
+                results[idx] = Some((rec.uid, data.next_uid));
+                continue;
+            }
+            let uid = data.next_uid;
+            data.next_uid = data.next_uid.saturating_add(1);
+            let next_uid = data.next_uid;
+            data.records.insert(
+                base_id.clone(),
+                UidRecord {
+                    uid,
+                    size: *size,
+                    internal_secs: *internal_secs,
+                },
+            );
+            results[idx] = Some((uid, next_uid));
+            if fsync_mode == FsyncMode::Never {
+                continue;
+            }
+            if *persisted {
+                ops.push(UidWriteOp::Append {
+                    path: uidlist_path,
+                    tmp_dir: paths.tmp.clone(),
+                    line: format!("{uid} S{size} T{internal_secs} :{base_id}\n"),
+                    fallback_full: serialize_uidlist(data),
+                });
+            } else {
+                *persisted = true;
+                *tombstones = 0;
+                ops.push(UidWriteOp::Rewrite {
+                    path: uidlist_path,
+                    tmp_dir: paths.tmp.clone(),
+                    content: serialize_uidlist(data),
+                });
             }
         }
 
-        write_uidlist(&uidlist_path, &paths.tmp, data).await?;
-        *persisted = true;
-        Ok(uid)
+        if !ops.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for op in &ops {
+                    let _ = apply_uid_write_op(op);
+                }
+            })
+            .await;
+        }
+        results
     }
 
-    /// Remove a batch of expunged base_ids from the in-memory index and compact the file once.
+    /// Remove a batch of expunged base_ids from the in-memory index.
+    /// Uses O(1) append-only delete tombstones (`- <uid> :<base_id>`) between compactions
+    /// so steady-state IMAP `STORE \Deleted` avoids tmp-file creation and `rename()` overhead.
     pub(crate) async fn remove_batch(
         &self,
         user: &str,
@@ -344,6 +476,7 @@ impl UidListStore {
         let UidListEntry {
             data: slot,
             persisted,
+            tombstones,
         } = &mut *entry;
         if slot.is_none() {
             let exists = uidlist_path.exists();
@@ -352,19 +485,92 @@ impl UidListStore {
             }
             *slot = Some(read_uidlist(&uidlist_path).await?);
             *persisted = true;
+            *tombstones = 0;
         }
         let data = slot.as_mut().expect("uidlist initialized");
-        let mut removed_any = false;
+        let mut removed: Vec<(u32, String)> = Vec::new();
         for id in base_ids {
-            if data.records.remove(*id).is_some() {
-                removed_any = true;
+            if let Some(rec) = data.records.remove(*id) {
+                removed.push((rec.uid, (*id).to_string()));
             }
         }
-        if removed_any && *persisted {
-            write_uidlist(&uidlist_path, &paths.tmp, data).await?;
+        if removed.is_empty() || !*persisted {
+            return Ok(());
         }
+        *tombstones += removed.len();
+        let op = if *tombstones >= TOMBSTONE_COMPACT_THRESHOLD {
+            *tombstones = 0;
+            UidWriteOp::Rewrite {
+                path: uidlist_path,
+                tmp_dir: paths.tmp.clone(),
+                content: serialize_uidlist(data),
+            }
+        } else {
+            let mut lines = String::with_capacity(removed.len() * 48);
+            for (uid, id) in &removed {
+                lines.push_str(&format!("- {uid} :{id}\n"));
+            }
+            UidWriteOp::Append {
+                path: uidlist_path,
+                tmp_dir: paths.tmp.clone(),
+                line: lines,
+                fallback_full: serialize_uidlist(data),
+            }
+        };
+        tokio::task::spawn_blocking(move || apply_uid_write_op(&op))
+            .await
+            .map_err(|e| ChatmailError::storage(format!("uidlist remove join: {e}")))??;
         Ok(())
     }
+}
+
+fn serialize_uidlist(data: &UidListData) -> String {
+    let mut buf = format!(
+        "{} V{} N{}\n",
+        UIDLIST_VERSION, data.uid_validity, data.next_uid
+    );
+    let mut by_id: Vec<(&String, &UidRecord)> = data.records.iter().collect();
+    by_id.sort_by_key(|(_, r)| r.uid);
+    for (base_id, r) in by_id {
+        buf.push_str(&format!(
+            "{} S{} T{} :{}\n",
+            r.uid, r.size, r.internal_secs, base_id
+        ));
+    }
+    buf
+}
+
+fn apply_uid_write_op(op: &UidWriteOp) -> Result<()> {
+    match op {
+        UidWriteOp::Append {
+            path,
+            tmp_dir,
+            line,
+            fallback_full,
+        } => match std::fs::OpenOptions::new().append(true).open(path) {
+            Ok(mut f) => {
+                f.write_all(line.as_bytes())?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                write_uidlist_blocking(path, tmp_dir, fallback_full)
+            }
+            Err(e) => Err(ChatmailError::from(e)),
+        },
+        UidWriteOp::Rewrite {
+            path,
+            tmp_dir,
+            content,
+        } => write_uidlist_blocking(path, tmp_dir, content),
+    }
+}
+
+fn write_uidlist_blocking(path: &Path, tmp_dir: &Path, content: &str) -> Result<()> {
+    let _ = std::fs::create_dir_all(tmp_dir);
+    let tmp = tmp_dir.join(UIDLIST_TMP);
+    std::fs::write(&tmp, content.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 async fn read_uidlist(path: &Path) -> Result<UidListData> {
@@ -375,6 +581,7 @@ async fn read_uidlist(path: &Path) -> Result<UidListData> {
     };
 
     let mut data = UidListData::default();
+    let mut max_seen_uid = 0u32;
     let mut lines = content.lines();
     if let Some(header) = lines.next() {
         for tok in header.split_whitespace() {
@@ -390,6 +597,16 @@ async fn read_uidlist(path: &Path) -> Result<UidListData> {
         }
     }
     for line in lines {
+        // Tombstone line: `- <uid> :<base_id>`
+        if let Some(rest) = line.strip_prefix("- ") {
+            if let Some((uid_str, base_id)) = rest.split_once(" :") {
+                if let Ok(uid) = uid_str.trim().parse::<u32>() {
+                    max_seen_uid = max_seen_uid.max(uid);
+                }
+                data.records.remove(base_id);
+            }
+            continue;
+        }
         // `<uid> S<size> T<secs> :<base_id>` — `:` separator keeps base ids with spaces intact.
         let Some((meta, base_id)) = line.split_once(" :") else {
             continue;
@@ -398,6 +615,7 @@ async fn read_uidlist(path: &Path) -> Result<UidListData> {
         let Some(uid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
+        max_seen_uid = max_seen_uid.max(uid);
         let mut size = 0u64;
         let mut internal_secs = 0u64;
         for tok in parts {
@@ -416,8 +634,9 @@ async fn read_uidlist(path: &Path) -> Result<UidListData> {
             },
         );
     }
-    // Guard against a corrupt/empty header handing out a UID below an existing record.
-    let max_uid = data.records.values().map(|r| r.uid).max().unwrap_or(0);
+    // Guard against a corrupt/empty header or tombstoned tail handing out a UID <= any prior UID.
+    let max_live = data.records.values().map(|r| r.uid).max().unwrap_or(0);
+    let max_uid = max_seen_uid.max(max_live);
     if data.next_uid <= max_uid {
         data.next_uid = max_uid + 1;
     }
@@ -428,24 +647,12 @@ async fn read_uidlist(path: &Path) -> Result<UidListData> {
 }
 
 async fn write_uidlist(path: &Path, tmp_dir: &Path, data: &UidListData) -> Result<()> {
-    let mut buf = format!(
-        "{} V{} N{}\n",
-        UIDLIST_VERSION, data.uid_validity, data.next_uid
-    );
-    let mut by_id: Vec<(&String, &UidRecord)> = data.records.iter().collect();
-    by_id.sort_by_key(|(_, r)| r.uid);
-    for (base_id, r) in by_id {
-        buf.push_str(&format!(
-            "{} S{} T{} :{}\n",
-            r.uid, r.size, r.internal_secs, base_id
-        ));
-    }
-
-    fs::create_dir_all(tmp_dir).await.ok();
-    let tmp = tmp_dir.join(UIDLIST_TMP);
-    fs::write(&tmp, buf.as_bytes()).await?;
-    fs::rename(&tmp, path).await?;
-    Ok(())
+    let content = serialize_uidlist(data);
+    let p = path.to_path_buf();
+    let t = tmp_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || write_uidlist_blocking(&p, &t, &content))
+        .await
+        .map_err(|e| ChatmailError::storage(format!("uidlist write join: {e}")))?
 }
 
 #[cfg(test)]
@@ -698,5 +905,55 @@ mod tests {
         let after = read_uidlist(&paths.root.join(UIDLIST_FILE)).await.unwrap();
         assert!(after.records.is_empty());
         assert_eq!(after.next_uid, 51);
+    }
+
+    /// Regression: delete tombstones below the compaction threshold preserve monotonic UIDNEXT
+    /// across a cold restart without requiring a full tmp+rename rewrite on every delete.
+    #[tokio::test]
+    async fn uidlist_delete_tombstones_survive_cold_restart_below_compaction_threshold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MailboxStore::new(tmp.path());
+        let paths = store.init_mailbox_dir("u@test", "INBOX").await.unwrap();
+        let uidlist = UidListStore::default();
+
+        for i in 1..=5 {
+            let id = format!("tomb-{i}");
+            touch(&paths.new, &id).await;
+            uidlist
+                .pre_register(
+                    "u@test",
+                    "INBOX",
+                    &paths,
+                    &id,
+                    4,
+                    1_700_000_000,
+                    FsyncMode::Optimized,
+                )
+                .await
+                .unwrap();
+        }
+        // Delete all 5 (below TOMBSTONE_COMPACT_THRESHOLD=32 -> writes append-only `- <uid> :<id>` tombstones)
+        for i in 1..=5 {
+            let id = format!("tomb-{i}");
+            fs::remove_file(paths.new.join(&id)).await.unwrap();
+            uidlist
+                .remove_batch("u@test", "INBOX", &paths, &[id.as_str()])
+                .await
+                .unwrap();
+        }
+        let raw = fs::read_to_string(paths.root.join(UIDLIST_FILE))
+            .await
+            .unwrap();
+        assert!(
+            raw.contains("- 5 :tomb-5"),
+            "expected tombstone line: {raw}"
+        );
+
+        let cold = read_uidlist(&paths.root.join(UIDLIST_FILE)).await.unwrap();
+        assert!(cold.records.is_empty());
+        assert_eq!(
+            cold.next_uid, 6,
+            "cold restart must keep next_uid strictly above tombstoned max UID"
+        );
     }
 }

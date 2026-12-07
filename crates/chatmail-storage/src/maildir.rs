@@ -21,6 +21,7 @@ use std::sync::Arc;
 use chatmail_types::{ChatmailError, Result};
 use dashmap::DashSet;
 
+use crate::body_cache::BodyCache;
 use crate::cas::ContentStore;
 use crate::fsync_batch::FsyncCoordinator;
 use crate::maildir_cache::MaildirListCache;
@@ -40,6 +41,7 @@ pub struct MaildirPaths {
 struct MailboxStoreInner {
     policy: StoragePolicy,
     list_cache: MaildirListCache,
+    body_cache: BodyCache,
     uidlist: UidListStore,
     fsync: FsyncCoordinator,
     content_store: ContentStore,
@@ -66,6 +68,7 @@ impl MailboxStore {
             inner: Arc::new(MailboxStoreInner {
                 policy,
                 list_cache: MaildirListCache::default(),
+                body_cache: BodyCache::default(),
                 uidlist: UidListStore::default(),
                 fsync: FsyncCoordinator::new(fsync_mode),
                 content_store: ContentStore::new(&state_dir),
@@ -84,6 +87,10 @@ impl MailboxStore {
 
     pub(crate) fn list_cache(&self) -> &MaildirListCache {
         &self.inner.list_cache
+    }
+
+    pub fn body_cache(&self) -> &BodyCache {
+        &self.inner.body_cache
     }
 
     pub(crate) fn uidlist(&self) -> &UidListStore {
@@ -161,6 +168,18 @@ impl MailboxStore {
         self.inner
             .initialized_dirs
             .remove(&(user.to_string(), mailbox.to_string()));
+    }
+
+    pub(crate) fn is_dir_initialized(&self, user: &str, mailbox: &str) -> bool {
+        self.inner
+            .initialized_dirs
+            .contains(&(user.to_string(), mailbox.to_string()))
+    }
+
+    pub(crate) fn mark_dir_initialized(&self, user: &str, mailbox: &str) {
+        self.inner
+            .initialized_dirs
+            .insert((user.to_string(), mailbox.to_string()));
     }
 
     /// Sum file sizes under `cur/` and `new/` for quota hydration.
