@@ -189,6 +189,99 @@ async fn locate_message(
     )))
 }
 
+/// Fast O(1) path for applying flags when the caller already holds the cached maildir filename.
+/// Falls back to [`locate_message`] only if the file was renamed concurrently.
+pub async fn store_add_flags_known(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    base_id: &str,
+    filename: &str,
+    add_seen: bool,
+    add_deleted: bool,
+) -> Result<MaildirFlags> {
+    let paths = store.maildir_for_mailbox(user, mailbox);
+    for (in_cur, dir) in [(false, &paths.new), (true, &paths.cur)] {
+        let path = dir.join(filename);
+        let (_, mut flags) = split_maildir_filename(filename);
+        if in_cur {
+            flags.seen = true;
+        }
+        if add_seen {
+            flags.seen = true;
+        }
+        if add_deleted {
+            match fs::remove_file(&path).await {
+                Ok(()) => {
+                    flags.deleted = true;
+                    store.invalidate_mailbox_listing(user, mailbox);
+                    return Ok(flags);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+        if fs::metadata(&path).await.is_ok() {
+            let new_name = maildir_filename(base_id, &flags);
+            let target_dir = if flags.seen { &paths.cur } else { &paths.new };
+            fs::create_dir_all(target_dir).await?;
+            let target = target_dir.join(&new_name);
+            if path != target {
+                fs::rename(&path, &target).await?;
+            }
+            store.invalidate_mailbox_listing(user, mailbox);
+            return Ok(flags);
+        }
+    }
+    store_add_flags(store, user, mailbox, base_id, add_seen, add_deleted).await
+}
+
+/// Fast O(N) batch deletion for `UID STORE <range> +FLAGS (\Deleted)`: unlinks each known file
+/// directly, invalidates the listing cache once, and compacts the uidlist index once.
+pub async fn delete_known_messages(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    items: &[(String, String)], // (base_id, filename)
+) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let paths = store.maildir_for_mailbox(user, mailbox);
+    let mut removed_ids: Vec<&str> = Vec::with_capacity(items.len());
+    for (base_id, filename) in items {
+        let mut deleted = false;
+        for dir in [&paths.new, &paths.cur] {
+            match fs::remove_file(dir.join(filename)).await {
+                Ok(()) => {
+                    deleted = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+        if !deleted {
+            if let Ok((p, _, _)) = locate_message(store, user, mailbox, base_id).await {
+                if fs::remove_file(&p).await.is_ok() {
+                    deleted = true;
+                }
+            }
+        }
+        if deleted {
+            removed_ids.push(base_id.as_str());
+        }
+    }
+    if !removed_ids.is_empty() {
+        let _ = store
+            .uidlist()
+            .remove_batch(user, mailbox, &paths, &removed_ids)
+            .await;
+        store.invalidate_mailbox_listing(user, mailbox);
+    }
+    Ok(removed_ids.len())
+}
+
 /// Apply `+FLAGS (\Seen)` / `+FLAGS (\Deleted)` (Delta Chat core paths).
 ///
 /// Chatmail is a **relay**, not a classical mailbox: messages land in INBOX briefly,
@@ -653,5 +746,55 @@ mod tests {
             .unwrap();
         assert!(cached.messages.is_empty());
         assert_eq!(cached.uid_next, 4);
+    }
+
+    /// Regression: `store_add_flags_known` and `delete_known_messages` avoid O(N^2) directory
+    /// scans across both `new/` and `cur/` while keeping UIDNEXT monotonic.
+    #[tokio::test]
+    async fn known_flag_and_batch_delete_handle_new_and_cur() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MailboxStore::new(tmp.path());
+        for id in ["k1", "k2", "k3"] {
+            write_blob(&store, "u@test", id, b"body").await.unwrap();
+        }
+        let listed = list_mailbox_messages(&store, "u@test", "INBOX")
+            .await
+            .unwrap();
+        assert_eq!(listed.messages.len(), 3);
+
+        // Mark k1 as \Seen -> moves from new/ to cur/
+        let flags = store_add_flags_known(
+            &store,
+            "u@test",
+            "INBOX",
+            "k1",
+            &listed.messages[0].filename,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(flags.seen);
+        assert!(!flags.deleted);
+
+        let after_seen = list_mailbox_messages(&store, "u@test", "INBOX")
+            .await
+            .unwrap();
+        assert_eq!(after_seen.messages.len(), 3);
+        let items: Vec<(String, String)> = after_seen
+            .messages
+            .iter()
+            .map(|m| (m.base_id.clone(), m.filename.clone()))
+            .collect();
+        let deleted = delete_known_messages(&store, "u@test", "INBOX", &items)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 3);
+
+        let emptied = list_mailbox_messages(&store, "u@test", "INBOX")
+            .await
+            .unwrap();
+        assert!(emptied.messages.is_empty());
+        assert_eq!(emptied.uid_next, 4);
     }
 }

@@ -21,9 +21,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FsyncMode {
     /// `sync_data` + directory fsync on every write (safest, slowest under concurrency).
-    #[default]
     Always,
-    /// Content fsync per file; directory fsyncs coalesced across concurrent writes.
+    /// Content fsync per file; directory fsyncs coalesced across concurrent writes (Dovecot default).
+    #[default]
     Optimized,
     /// Skip fsync entirely (relay throughput; clients hold local copies).
     Never,
@@ -65,7 +65,7 @@ pub struct StoragePolicy {
 impl Default for StoragePolicy {
     fn default() -> Self {
         Self {
-            fsync_mode: FsyncMode::Always,
+            fsync_mode: FsyncMode::Optimized,
             cas_enabled: true,
             stream_threshold: 64 * 1024,
         }
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn p11_ut02_storage_policy_from_config() {
         let default = StoragePolicy::default();
-        assert_eq!(default.fsync_mode, FsyncMode::Always);
+        assert_eq!(default.fsync_mode, FsyncMode::Optimized);
         assert!(default.cas_enabled);
         assert_eq!(default.stream_threshold, 64 * 1024);
 

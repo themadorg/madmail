@@ -249,18 +249,15 @@ async fn connect_sqlite(db_path: &Path) -> Result<DbPool> {
     let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path.display()))?
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(30))
+        .pragma("cache_size", "-16000")
+        .pragma("temp_store", "MEMORY");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(64)
         .connect_with(options)
-        .await?;
-
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&pool)
-        .await?;
-    sqlx::query("PRAGMA busy_timeout = 30000")
-        .execute(&pool)
         .await?;
 
     Ok(DbPool::Sqlite(pool))
