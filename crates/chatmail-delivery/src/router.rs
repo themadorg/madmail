@@ -256,6 +256,123 @@ impl DeliveryContext {
         Ok(())
     }
 
+    /// Constant-memory authenticated submission from an already-staged SMTP spool file on disk.
+    pub async fn submit_authenticated_staged(
+        &self,
+        mail_from: &str,
+        recipients: &[String],
+        stage_path: &std::path::Path,
+        size: u64,
+    ) -> Result<()> {
+        self.submit_authenticated_staged_from(
+            mail_from,
+            recipients,
+            stage_path,
+            size,
+            "smtp.submission",
+        )
+        .await
+    }
+
+    /// Shared staged-file delivery policy: local recipients receive zero-copy renames/hard-links
+    /// without ever loading multi-megabyte attachments into RAM.
+    pub async fn submit_authenticated_staged_from(
+        &self,
+        mail_from: &str,
+        recipients: &[String],
+        stage_path: &std::path::Path,
+        size: u64,
+        path: &'static str,
+    ) -> Result<()> {
+        self.state
+            .check_message_size(usize::try_from(size).unwrap_or(usize::MAX))?;
+
+        let ingest_start = std::time::Instant::now();
+        let total_rcpts = recipients.len();
+        let mut local_deliveries: Vec<(String, String)> = Vec::new();
+        let mut remote_rcpts: Vec<String> = Vec::new();
+
+        for raw_rcpt in recipients {
+            let rcpt = normalize_username(raw_rcpt)?;
+            self.state.check_quota(&rcpt, size, path)?;
+
+            if self.is_local(&rcpt) {
+                local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
+                continue;
+            }
+
+            let domain = address_domain(&rcpt).unwrap_or_default();
+            let mode = self.state.federation_policy.global_mode();
+            if !domain.is_empty() && !self.state.federation_policy.check_policy(&domain, mode) {
+                return Err(ChatmailError::FederationRejected(domain));
+            }
+            if self
+                .state
+                .federation_silent_dismiss
+                .is_dismissed(&rcpt, &self.local_domains)
+            {
+                debug!(rcpt = %rcpt, "silently dismissed outbound federation message");
+                continue;
+            }
+            remote_rcpts.push(rcpt);
+        }
+
+        let remote_enqueued = remote_rcpts.len();
+        if !remote_rcpts.is_empty() {
+            let raw = tokio::fs::read(stage_path).await?;
+            self.enqueue_remote_batch(mail_from, &remote_rcpts, &raw)
+                .await?;
+        }
+
+        let rcpt_phase = ingest_start.elapsed();
+        if !local_deliveries.is_empty() {
+            let local_n = local_deliveries.len();
+            let deliver_start = std::time::Instant::now();
+            let outcome = chatmail_storage::deliver_local_messages_from_staged_file(
+                &self.state.mailbox_store,
+                stage_path,
+                size,
+                &local_deliveries,
+            )
+            .await?;
+            let deliver_ms = deliver_start.elapsed();
+            let notify_start = std::time::Instant::now();
+            let push_enabled = self.state.is_push_enabled(&self.pool).await;
+            for (rcpt, msg_id) in &outcome.delivered {
+                self.state.quota.record_write(rcpt, size);
+                self.state.events.notify_new_message(rcpt, msg_id);
+                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.state.push.notify_inbound(rcpt);
+                }
+            }
+            if !outcome.failed.is_empty() {
+                for (rcpt, _msg_id, err) in &outcome.failed {
+                    warn!(rcpt = %rcpt, error = %err, "local staged delivery failed for recipient");
+                }
+                return Err(ChatmailError::storage(format!(
+                    "local delivery failed for {} of {} recipient(s)",
+                    outcome.failed.len(),
+                    local_n
+                )));
+            }
+            info!(
+                total_rcpts,
+                local_n,
+                remote_enqueued,
+                size_bytes = size,
+                delivered = outcome.delivered.len(),
+                rcpt_phase_ms = rcpt_phase.as_millis(),
+                deliver_ms = deliver_ms.as_millis(),
+                notify_ms = notify_start.elapsed().as_millis(),
+                ingest_ms = ingest_start.elapsed().as_millis(),
+                "authenticated staged submission fan-out timing"
+            );
+        } else {
+            let _ = tokio::fs::remove_file(stage_path).await;
+        }
+        Ok(())
+    }
+
     /// Inbound / mixed routing (unauthenticated paths, tests). Prefer
     /// [`Self::submit_authenticated`] for SMTP AUTH and WebSMTP.
     pub async fn route_message(

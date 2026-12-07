@@ -34,9 +34,10 @@ pub use inbox::{list_inbox, InboxEntry};
 
 pub use blob::{
     commit_mailbox_blob_from_tmp, delete_blob, deliver_local_messages,
-    never_delivery_batcher_coordinator_count, read_blob, read_blob_known, read_blob_range_known,
+    deliver_local_messages_from_staged_file, never_delivery_batcher_coordinator_count,
+    open_blob_for_stream, read_blob, read_blob_headers, read_blob_known, read_blob_range_known,
     read_blob_shared, stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob,
-    write_blob_mailbox, write_blob_mailbox_stream, DeliveryOutcome,
+    write_blob_mailbox, write_blob_mailbox_stream, BlobSource, DeliveryOutcome,
 };
 pub use cas::{hash_bytes, ContentStore};
 pub use maildir::{mailbox_exists, MailboxStore, MaildirPaths};

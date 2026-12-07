@@ -15,8 +15,17 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
 use chatmail_types::{ChatmailError, Result};
 use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
+
+/// Files below this size are parsed in-memory via `mail_parser`; larger files use the
+/// constant-memory (~64 KiB) streaming RFC 3156 / bounce validator.
+const STREAM_VALIDATE_THRESHOLD: u64 = 512 * 1024;
+/// Maximum bytes buffered for root headers or a single MIME part header block.
+const MAX_HEADER_BLOCK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct EnforceOptions {
@@ -63,6 +72,203 @@ pub fn enforce_encryption(raw: &[u8], opts: &EnforceOptions) -> Result<()> {
     Err(ChatmailError::EncryptionNeeded(
         "Invalid Unencrypted Mail".into(),
     ))
+}
+
+/// Constant-memory (~64 KiB) streaming PGP-only policy gate for staged files on disk.
+///
+/// Enforces the exact same rules as [`enforce_encryption`] without buffering multi-megabyte
+/// attachments in RAM:
+/// - Files `<= 512 KiB` delegate directly to [`enforce_encryption`].
+/// - Larger files parse only the root headers, verify allowed `mailer-daemon` `multipart/report`
+///   bounces, or stream RFC 3156 `multipart/encrypted` boundaries across the full file to ensure
+///   **exact** two-part structure (`application/pgp-encrypted` + `application/octet-stream`) with
+///   no plaintext second part and no smuggled third part anywhere before EOF.
+pub fn enforce_encryption_file(path: &Path, opts: &EnforceOptions) -> Result<()> {
+    let meta = std::fs::metadata(path).map_err(ChatmailError::from)?;
+    if meta.len() <= STREAM_VALIDATE_THRESHOLD {
+        let raw = std::fs::read(path).map_err(ChatmailError::from)?;
+        return enforce_encryption(&raw, opts);
+    }
+
+    let file = std::fs::File::open(path).map_err(ChatmailError::from)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+
+    // 1. Read root RFC 5322 headers up to the first blank line.
+    let root_headers = read_header_block(&mut reader, &mut line_buf, MAX_HEADER_BLOCK_BYTES)?;
+    let Some(root_msg) = MessageParser::default().parse(&root_headers) else {
+        return Err(ChatmailError::EncryptionNeeded(
+            "unparseable message".into(),
+        ));
+    };
+
+    // Allowed bounce reports (mailer-daemon + multipart/report root).
+    if is_allowed_bounce(&root_msg, &opts.mail_from) {
+        return Ok(());
+    }
+
+    // Large non-multipart/encrypted messages can still be checked for Secure-Join prefix.
+    if !is_multipart_encrypted_root(&root_msg) {
+        let mut head_sample = root_headers;
+        let mut body_head = vec![0u8; 4096];
+        let n = std::io::Read::read(&mut reader, &mut body_head).map_err(ChatmailError::from)?;
+        head_sample.extend_from_slice(&body_head[..n]);
+        if let Some(sample_msg) = MessageParser::default().parse(&head_sample) {
+            if validate_secure_join_mime(&sample_msg, &head_sample) {
+                return Ok(());
+            }
+        }
+        return Err(ChatmailError::EncryptionNeeded(
+            "Invalid Unencrypted Mail".into(),
+        ));
+    }
+
+    // 2. Extract exact MIME boundary parameter from root Content-Type.
+    let Some(boundary) = root_msg
+        .content_type()
+        .and_then(|ct| ct.attribute("boundary"))
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| b.to_string())
+    else {
+        return Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        ));
+    };
+
+    let dash_boundary = format!("--{boundary}").into_bytes();
+    let close_boundary = format!("--{boundary}--").into_bytes();
+
+    // 3. Scan preamble until the first `--boundary` (reject if closing or EOF first).
+    match scan_to_boundary(&mut reader, &mut line_buf, &dash_boundary, &close_boundary)? {
+        BoundaryHit::Part => {}
+        BoundaryHit::Close | BoundaryHit::Eof => {
+            return Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            ));
+        }
+    }
+
+    // 4. Part 1: must be `application/pgp-encrypted`.
+    let part1_headers = read_header_block(&mut reader, &mut line_buf, 32 * 1024)?;
+    let part1_ok = MessageParser::default()
+        .parse(&part1_headers)
+        .is_some_and(|m| m.is_content_type("application", "pgp-encrypted"));
+    if !part1_ok {
+        return Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        ));
+    }
+
+    // Advance past Part 1 body to Part 2 boundary (reject lone control part).
+    match scan_to_boundary(&mut reader, &mut line_buf, &dash_boundary, &close_boundary)? {
+        BoundaryHit::Part => {}
+        BoundaryHit::Close | BoundaryHit::Eof => {
+            return Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            ));
+        }
+    }
+
+    // 5. Part 2: must be `application/octet-stream`.
+    let part2_headers = read_header_block(&mut reader, &mut line_buf, 32 * 1024)?;
+    let part2_ok = MessageParser::default()
+        .parse(&part2_headers)
+        .is_some_and(|m| m.is_content_type("application", "octet-stream"));
+    if !part2_ok {
+        return Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        ));
+    }
+
+    // 6. Stream Part 2 body to EOF / closing boundary, rejecting any smuggled 3rd part.
+    match scan_to_boundary(&mut reader, &mut line_buf, &dash_boundary, &close_boundary)? {
+        BoundaryHit::Part => Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        )),
+        BoundaryHit::Close | BoundaryHit::Eof => Ok(()),
+    }
+}
+
+enum BoundaryHit {
+    Part,
+    Close,
+    Eof,
+}
+
+fn read_header_block<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(1024);
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', line_buf)
+            .map_err(ChatmailError::from)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = trim_crlf(line_buf);
+        if out.len().saturating_add(line_buf.len()) > max_bytes {
+            return Err(ChatmailError::EncryptionNeeded(
+                "oversized MIME header block".into(),
+            ));
+        }
+        out.extend_from_slice(line_buf);
+        if trimmed.is_empty() {
+            break;
+        }
+    }
+    if !out.ends_with(b"\r\n\r\n") && !out.ends_with(b"\n\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    Ok(out)
+}
+
+fn scan_to_boundary<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    dash_boundary: &[u8],
+    close_boundary: &[u8],
+) -> Result<BoundaryHit> {
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', line_buf)
+            .map_err(ChatmailError::from)?;
+        if n == 0 {
+            return Ok(BoundaryHit::Eof);
+        }
+        // Fast reject 99.9999% of base64 payload lines on first two bytes (`--`).
+        if line_buf.len() < dash_boundary.len() || line_buf[0] != b'-' || line_buf[1] != b'-' {
+            continue;
+        }
+        let trimmed = trim_trailing_lwsp(trim_crlf(line_buf));
+        if trimmed == close_boundary {
+            return Ok(BoundaryHit::Close);
+        }
+        if trimmed == dash_boundary {
+            return Ok(BoundaryHit::Part);
+        }
+    }
+}
+
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn trim_trailing_lwsp(mut line: &[u8]) -> &[u8] {
+    while let Some(&last) = line.last() {
+        if last == b' ' || last == b'\t' {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    line
 }
 
 /// Root Content-Type is `multipart/encrypted`.
@@ -649,5 +855,68 @@ Content-Type: multipart/encrypted; boundary=\"o\"\r\n\r\n\
     #[test]
     fn test_still_accept_real_pgp_mime_after_flaw_cases() {
         assert!(enforce_encryption(PGP_MIME, &EnforceOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn streaming_file_validator_accepts_large_valid_pgp_mime_and_rejects_smuggled_parts() {
+        let dir = std::env::temp_dir().join(format!("pgp-stream-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Valid >512 KiB PGP/MIME file (exercises the streaming path, not in-memory fallback).
+        let big_body =
+            "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n".repeat(10_000); // ~660 KiB
+        let valid_path = dir.join("valid.eml");
+        let valid = format!(
+            "From: a@b.test\r\nTo: c@d.test\r\n\
+Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"bnd42\"\r\n\r\n\
+--bnd42\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+--bnd42\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n{big_body}-----END PGP MESSAGE-----\r\n\
+--bnd42--\r\n"
+        );
+        std::fs::write(&valid_path, &valid).unwrap();
+        assert!(enforce_encryption_file(&valid_path, &EnforceOptions::default()).is_ok());
+
+        // 2. Smuggled plaintext 3rd part appended after 660 KiB encrypted body must be REJECTED.
+        let smuggled_path = dir.join("smuggled.eml");
+        let smuggled = format!(
+            "From: a@b.test\r\nTo: c@d.test\r\n\
+Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"bnd42\"\r\n\r\n\
+--bnd42\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+--bnd42\r\nContent-Type: application/octet-stream\r\n\r\n{big_body}\
+--bnd42\r\nContent-Type: text/plain\r\n\r\nsmuggled plaintext\r\n\
+--bnd42--\r\n"
+        );
+        std::fs::write(&smuggled_path, &smuggled).unwrap();
+        assert!(matches!(
+            enforce_encryption_file(&smuggled_path, &EnforceOptions::default()),
+            Err(ChatmailError::EncryptionNeeded(_))
+        ));
+
+        // 3. Large plaintext file with marker in body must be REJECTED.
+        let plain_path = dir.join("plain.eml");
+        let plain = format!(
+            "From: a@b.test\r\nTo: c@d.test\r\nContent-Type: text/plain\r\n\r\n{MARKER}\r\n{big_body}"
+        );
+        std::fs::write(&plain_path, &plain).unwrap();
+        assert!(matches!(
+            enforce_encryption_file(&plain_path, &EnforceOptions::default()),
+            Err(ChatmailError::EncryptionNeeded(_))
+        ));
+
+        // 4. Large plaintext 2nd part in multipart/encrypted must be REJECTED.
+        let bad2_path = dir.join("bad2.eml");
+        let bad2 = format!(
+            "From: a@b.test\r\nTo: c@d.test\r\n\
+Content-Type: multipart/encrypted; boundary=\"bnd42\"\r\n\r\n\
+--bnd42\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+--bnd42\r\nContent-Type: text/plain\r\n\r\n{big_body}--bnd42--\r\n"
+        );
+        std::fs::write(&bad2_path, &bad2).unwrap();
+        assert!(matches!(
+            enforce_encryption_file(&bad2_path, &EnforceOptions::default()),
+            Err(ChatmailError::EncryptionNeeded(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

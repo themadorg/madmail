@@ -162,7 +162,7 @@ pub async fn list_mailbox_messages(
     Ok(listing)
 }
 
-async fn locate_message(
+pub(crate) async fn locate_message(
     store: &MailboxStore,
     user: &str,
     mailbox: &str,

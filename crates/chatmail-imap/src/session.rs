@@ -25,10 +25,10 @@ use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::{AppState, NewMessageEvent};
 use chatmail_storage::{
     commit_mailbox_blob_from_tmp, copy_message, delete_known_messages, expunge_deleted,
-    list_mailbox_messages, mailbox_exists, move_message, read_blob, read_blob_range_known,
-    read_blob_shared, storage_policy::FsyncMode, store_add_flags_known,
-    stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob_mailbox, MaildirFlags,
-    StoredMessage,
+    list_mailbox_messages, mailbox_exists, move_message, open_blob_for_stream, read_blob,
+    read_blob_headers, read_blob_range_known, storage_policy::FsyncMode, store_add_flags_known,
+    stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob_mailbox, BlobSource,
+    MaildirFlags, StoredMessage,
 };
 use chatmail_turn::TurnDiscovery;
 use chatmail_types::{ChatmailError, Result};
@@ -582,23 +582,58 @@ impl ImapSession {
         }
     }
 
-    /// Zero-copy shared body read (hits bounded fan-out `BodyCache` on hot deliveries).
-    async fn read_message_body_shared(
+    /// Stream a full message body either zero-copy from `BodyCache` (<= 4 MiB) or directly
+    /// from disk in constant 64 KiB chunks (preventing multi-GB RAM spikes when many clients
+    /// concurrently download 20–100 MB attachments).
+    async fn stream_message_body<W>(
         &self,
         user: &str,
         mailbox: &str,
+        seq: u32,
         m: &MailMessage,
-    ) -> Result<Arc<[u8]>> {
-        if !m.filename.is_empty() {
-            if let Some(bytes) =
-                read_blob_shared(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename).await?
-            {
-                return Ok(bytes);
+        writer: &mut W,
+    ) -> Result<()>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
+        match open_blob_for_stream(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename)
+            .await?
+        {
+            BlobSource::Cached(body) => {
+                let header = format!(
+                    "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                    m.uid,
+                    m.size,
+                    body.len()
+                );
+                writer.write_all(header.as_bytes()).await?;
+                writer.write_all(&body).await?;
+                writer.write_all(b")\r\n").await?;
+                Ok(())
+            }
+            BlobSource::File { mut file, len } => {
+                let header = format!(
+                    "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{len}}}\r\n",
+                    m.uid, m.size
+                );
+                writer.write_all(header.as_bytes()).await?;
+                let mut remaining = len;
+                let mut buf = vec![0u8; 64 * 1024];
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    let n = file.read(&mut buf[..want]).await?;
+                    if n == 0 {
+                        return Err(ChatmailError::storage(
+                            "unexpected EOF while streaming message body",
+                        ));
+                    }
+                    writer.write_all(&buf[..n]).await?;
+                    remaining -= n as u64;
+                }
+                writer.write_all(b")\r\n").await?;
+                Ok(())
             }
         }
-        Ok(Arc::from(
-            read_blob(&self.ctx.mailbox_store, user, mailbox, &m.id).await?,
-        ))
     }
 
     /// Read a byte range of a message body (for `BODY[]<offset.count>` partial fetches), preferring
@@ -707,23 +742,16 @@ impl ImapSession {
                     out.extend_from_slice(&chunk);
                     out.extend_from_slice(b")\r\n");
                 } else {
-                    let body = self.read_message_body_shared(user, mailbox, m).await?;
-                    // Stream header + shared Arc<[u8]> payload + trailer without copying large bodies.
-                    let header = format!(
-                        "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{}}}\r\n",
-                        m.uid,
-                        m.size,
-                        body.len()
-                    );
-                    writer.write_all(header.as_bytes()).await?;
-                    writer.write_all(&body).await?;
-                    writer.write_all(b")\r\n").await?;
+                    self.stream_message_body(user, mailbox, seq, m, writer)
+                        .await?;
                     continue;
                 }
             } else if mode == FetchResponseMode::Headers {
                 let mailbox = self.selected_mailbox.as_deref().unwrap_or("INBOX");
-                let body = self.read_message_body_shared(user, mailbox, m).await?;
-                let headers = filter_header_fields(&body, header_field_names(args));
+                let raw_headers =
+                    read_blob_headers(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename)
+                        .await?;
+                let headers = filter_header_fields(&raw_headers, header_field_names(args));
                 let section = body_section_for_fetch(args);
                 let mut attrs = format!("UID {} RFC822.SIZE {}", m.uid, m.size);
                 if args.contains("INTERNALDATE") {
