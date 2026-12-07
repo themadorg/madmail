@@ -31,7 +31,6 @@
 //! still matches, so a listing that raced with delivery never becomes the cached view.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use dashmap::DashMap;
@@ -73,12 +72,26 @@ struct CachedListing {
     uid_next: u32,
 }
 
+#[derive(Debug, Default)]
+struct MailboxSlot {
+    /// Monotonic per-mailbox epoch; bumped on every `invalidate`, `record_delivered`,
+    /// and `record_deleted`.
+    generation: u64,
+    /// Monotonic epoch bumped on `invalidate` and `record_deleted` (not `record_delivered`).
+    /// Prevents an in-flight delivery callback from re-inserting a message that was already
+    /// deleted within the same filesystem mtime tick.
+    mutation_epoch: u64,
+    cached: Option<CachedListing>,
+}
+
 /// Per-mailbox listing cache invalidated when `new/` or `cur/` change (or on explicit bump).
+///
+/// Storing `generation`, `mutation_epoch`, and `cached` inside one `DashMap` slot protects
+/// all generation checks and cache updates under a single shard lock, eliminating TOCTOU
+/// races between concurrent `store`, `invalidate`, `record_delivered`, and `record_deleted`.
 #[derive(Debug, Default)]
 pub struct MaildirListCache {
-    entries: DashMap<(String, String), CachedListing>,
-    /// Monotonic per-mailbox epoch; bumped on every [`Self::invalidate`].
-    generations: DashMap<(String, String), AtomicU64>,
+    slots: DashMap<(String, String), MailboxSlot>,
 }
 
 impl MaildirListCache {
@@ -86,23 +99,31 @@ impl MaildirListCache {
         (user.to_string(), mailbox.to_string())
     }
 
-    /// Current generation for `(user, mailbox)` (0 if never invalidated).
+    /// Current generation for `(user, mailbox)` (0 if never mutated).
     pub fn generation(&self, user: &str, mailbox: &str) -> u64 {
-        self.generations
+        self.slots
             .get(&Self::key(user, mailbox))
-            .map(|g| g.load(Ordering::Acquire))
+            .map(|s| s.generation)
+            .unwrap_or(0)
+    }
+
+    /// Current non-delivery mutation epoch for `(user, mailbox)` (0 if never deleted/invalidated).
+    pub(crate) fn mutation_epoch(&self, user: &str, mailbox: &str) -> u64 {
+        self.slots
+            .get(&Self::key(user, mailbox))
+            .map(|s| s.mutation_epoch)
             .unwrap_or(0)
     }
 
     pub fn invalidate(&self, user: &str, mailbox: &str) {
         let key = Self::key(user, mailbox);
-        self.generations
-            .entry(key.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel);
-        self.entries.remove(&key);
+        let mut slot = self.slots.entry(key).or_default();
+        slot.generation += 1;
+        slot.mutation_epoch += 1;
+        slot.cached = None;
     }
 
+    #[cfg(test)]
     pub(crate) async fn dir_mtime(path: &Path) -> Option<DirMtime> {
         let p = path.to_path_buf();
         tokio::task::spawn_blocking(move || DirMtime::from_std_path(&p))
@@ -125,55 +146,51 @@ impl MaildirListCache {
     }
 
     /// Incrementally append a newly delivered message to the cached listing when the cache
-    /// already holds a fresh snapshot matching `prev_new_mtime`. Always bumps `generation`
-    /// so any concurrent `uidlist::sync` still cannot re-poison the cache (#115).
-    /// Falls back to full invalidation on cold cache or mtime mismatch.
+    /// already holds a fresh snapshot matching `prev_new_mtime` and no concurrent delete or
+    /// invalidation changed `mutation_epoch`. Always bumps `generation` so any concurrent
+    /// `uidlist::sync` still cannot re-poison the cache (#115).
+    /// Falls back to full invalidation on cold cache, epoch mismatch, or mtime mismatch.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_delivered(
         &self,
         user: &str,
         mailbox: &str,
+        expected_mutation_epoch: u64,
         prev_new_mtime: Option<DirMtime>,
         new_mtime_after: Option<DirMtime>,
         msg: StoredMessage,
         uid_next: u32,
     ) {
         let key = Self::key(user, mailbox);
-        let new_gen = self
-            .generations
-            .entry(key.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        let updated = if let Some(mut entry) = self.entries.get_mut(&key) {
-            if entry.new_mtime == prev_new_mtime && new_mtime_after.is_some() {
-                entry.generation = new_gen;
-                entry.new_mtime = new_mtime_after;
-                if !entry.messages.iter().any(|m| m.base_id == msg.base_id) {
-                    entry.messages.push(msg);
-                    if entry.messages.len() >= 2
-                        && entry.messages[entry.messages.len() - 2].uid
-                            > entry.messages[entry.messages.len() - 1].uid
-                    {
-                        entry.messages.sort_by_key(|m| m.uid);
+        let mut slot = self.slots.entry(key).or_default();
+        slot.generation += 1;
+        let new_gen = slot.generation;
+        if slot.mutation_epoch == expected_mutation_epoch && new_mtime_after.is_some() {
+            if let Some(entry) = slot.cached.as_mut() {
+                if entry.new_mtime == prev_new_mtime {
+                    entry.generation = new_gen;
+                    entry.new_mtime = new_mtime_after;
+                    if !entry.messages.iter().any(|m| m.base_id == msg.base_id) {
+                        entry.messages.push(msg);
+                        if entry.messages.len() >= 2
+                            && entry.messages[entry.messages.len() - 2].uid
+                                > entry.messages[entry.messages.len() - 1].uid
+                        {
+                            entry.messages.sort_by_key(|m| m.uid);
+                        }
                     }
+                    if uid_next > entry.uid_next {
+                        entry.uid_next = uid_next;
+                    }
+                    return;
                 }
-                if uid_next > entry.uid_next {
-                    entry.uid_next = uid_next;
-                }
-                true
-            } else {
-                false
             }
-        } else {
-            false
-        };
-        if !updated {
-            self.entries.remove(&key);
         }
+        slot.cached = None;
     }
 
     /// Incrementally remove deleted messages from the cached listing when mtimes match.
-    /// Always bumps `generation` and falls back to invalidation on mismatch.
+    /// Always bumps `generation` and `mutation_epoch`, falling back to invalidation on mismatch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_deleted(
         &self,
@@ -186,13 +203,11 @@ impl MaildirListCache {
         removed_base_ids: &[&str],
     ) {
         let key = Self::key(user, mailbox);
-        let new_gen = self
-            .generations
-            .entry(key.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        let updated = if let Some(mut entry) = self.entries.get_mut(&key) {
+        let mut slot = self.slots.entry(key).or_default();
+        slot.generation += 1;
+        slot.mutation_epoch += 1;
+        let new_gen = slot.generation;
+        if let Some(entry) = slot.cached.as_mut() {
             if entry.new_mtime == prev_new_mtime && entry.cur_mtime == prev_cur_mtime {
                 entry.generation = new_gen;
                 entry.new_mtime = new_mtime_after;
@@ -200,16 +215,10 @@ impl MaildirListCache {
                 entry
                     .messages
                     .retain(|m| !removed_base_ids.contains(&m.base_id.as_str()));
-                true
-            } else {
-                false
+                return;
             }
-        } else {
-            false
-        };
-        if !updated {
-            self.entries.remove(&key);
         }
+        slot.cached = None;
     }
 
     pub async fn get_if_fresh(
@@ -221,10 +230,10 @@ impl MaildirListCache {
     ) -> Option<MailboxListing> {
         // Read mtimes in one blocking syscall pair before locking the shard.
         let (new_mtime, cur_mtime) = Self::dir_mtime_pair(new_dir, cur_dir).await;
-        let gen = self.generation(user, mailbox);
         let key = Self::key(user, mailbox);
-        let cached = self.entries.get(&key)?;
-        if cached.generation == gen
+        let slot = self.slots.get(&key)?;
+        let cached = slot.cached.as_ref()?;
+        if cached.generation == slot.generation
             && cached.new_mtime == new_mtime
             && cached.cur_mtime == cur_mtime
         {
@@ -249,19 +258,18 @@ impl MaildirListCache {
         cur_mtime: Option<DirMtime>,
         listing: MailboxListing,
     ) {
-        if self.generation(user, mailbox) != expected_generation {
+        let key = Self::key(user, mailbox);
+        let mut slot = self.slots.entry(key).or_default();
+        if slot.generation != expected_generation {
             return;
         }
-        self.entries.insert(
-            Self::key(user, mailbox),
-            CachedListing {
-                generation: expected_generation,
-                new_mtime,
-                cur_mtime,
-                messages: listing.messages,
-                uid_next: listing.uid_next,
-            },
-        );
+        slot.cached = Some(CachedListing {
+            generation: expected_generation,
+            new_mtime,
+            cur_mtime,
+            messages: listing.messages,
+            uid_next: listing.uid_next,
+        });
     }
 }
 
@@ -384,8 +392,9 @@ mod tests {
         );
         assert!(
             cache
-                .entries
+                .slots
                 .get(&("u@test".into(), "INBOX".into()))
+                .and_then(|s| s.cached.as_ref().map(|_| ()))
                 .is_none(),
             "store with stale generation must not insert"
         );
@@ -532,8 +541,49 @@ mod tests {
         );
         cache.invalidate("u@test", "INBOX");
         assert!(cache
-            .entries
+            .slots
             .get(&("u@test".into(), "INBOX".into()))
+            .and_then(|s| s.cached.as_ref().map(|_| ()))
             .is_none());
+    }
+
+    /// Late `record_delivered` after a concurrent `record_deleted` on the same mtime tick
+    /// must invalidate instead of resurrecting the deleted message.
+    #[tokio::test]
+    async fn late_record_delivered_after_delete_does_not_resurrect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_dir = tmp.path().join("new");
+        let cur_dir = tmp.path().join("cur");
+        tokio::fs::create_dir_all(&new_dir).await.unwrap();
+        tokio::fs::create_dir_all(&cur_dir).await.unwrap();
+
+        let cache = MaildirListCache::default();
+        let m_new = MaildirListCache::dir_mtime(&new_dir).await;
+        let m_cur = MaildirListCache::dir_mtime(&cur_dir).await;
+        let gen = cache.generation("u@test", "INBOX");
+        let mut msg = sample_msg("m1");
+        msg.uid = 1;
+        cache.store(
+            "u@test",
+            "INBOX",
+            gen,
+            m_new,
+            m_cur,
+            listed(vec![msg.clone()], 2),
+        );
+
+        let epoch_before_delete = cache.mutation_epoch("u@test", "INBOX");
+        cache.record_deleted("u@test", "INBOX", m_new, m_cur, m_new, m_cur, &["m1"]);
+
+        // Delayed delivery callback arrives with stale mutation_epoch and same coarse mtime.
+        cache.record_delivered("u@test", "INBOX", epoch_before_delete, m_new, m_new, msg, 2);
+
+        assert!(
+            cache
+                .get_if_fresh("u@test", "INBOX", &new_dir, &cur_dir)
+                .await
+                .is_none(),
+            "stale record_delivered must invalidate instead of re-inserting deleted msg"
+        );
     }
 }

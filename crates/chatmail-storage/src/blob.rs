@@ -123,12 +123,14 @@ pub async fn deliver_local_messages(
         msg_id: String,
         paths: MaildirPaths,
         known_init: bool,
+        mutation_epoch: u64,
     }
     struct FanoutLinkOk {
         user: String,
         msg_id: String,
         paths: MaildirPaths,
         newly_init: bool,
+        mutation_epoch: u64,
         prev_new_mtime: Option<DirMtime>,
         after_new_mtime: Option<DirMtime>,
     }
@@ -140,6 +142,7 @@ pub async fn deliver_local_messages(
             msg_id: msg_id.clone(),
             paths: store.maildir_for_mailbox(user, "INBOX"),
             known_init: store.is_dir_initialized(user, "INBOX"),
+            mutation_epoch: store.list_cache().mutation_epoch(user, "INBOX"),
         })
         .collect();
 
@@ -198,6 +201,7 @@ pub async fn deliver_local_messages(
                         msg_id: t.msg_id,
                         paths: t.paths,
                         newly_init,
+                        mutation_epoch: t.mutation_epoch,
                         prev_new_mtime,
                         after_new_mtime,
                     });
@@ -264,6 +268,7 @@ pub async fn deliver_local_messages(
             store.list_cache().record_delivered(
                 &item.user,
                 "INBOX",
+                item.mutation_epoch,
                 item.prev_new_mtime,
                 item.after_new_mtime,
                 StoredMessage {
@@ -312,12 +317,14 @@ pub async fn deliver_local_messages_from_staged_file(
         msg_id: String,
         paths: MaildirPaths,
         known_init: bool,
+        mutation_epoch: u64,
     }
     struct StagedLinkOk {
         user: String,
         msg_id: String,
         paths: MaildirPaths,
         newly_init: bool,
+        mutation_epoch: u64,
         prev_new_mtime: Option<DirMtime>,
         after_new_mtime: Option<DirMtime>,
     }
@@ -333,6 +340,7 @@ pub async fn deliver_local_messages_from_staged_file(
             msg_id: msg_id.clone(),
             paths: store.maildir_for_mailbox(user, "INBOX"),
             known_init: store.is_dir_initialized(user, "INBOX"),
+            mutation_epoch: store.list_cache().mutation_epoch(user, "INBOX"),
         })
         .collect();
 
@@ -343,8 +351,9 @@ pub async fn deliver_local_messages_from_staged_file(
         linked_ok,
         linked_err,
     } = tokio::task::spawn_blocking(move || -> Result<StagedBatchResult> {
-        {
-            let f = std::fs::File::open(&stage_owned)?;
+        if fsync.mode().sync_file_data() {
+            // Windows FlushFileBuffers requires a writable handle, even when only syncing.
+            let f = std::fs::OpenOptions::new().write(true).open(&stage_owned)?;
             fsync.sync_file_data_std(&f)?;
         }
 
@@ -408,6 +417,7 @@ pub async fn deliver_local_messages_from_staged_file(
                         msg_id: t.msg_id,
                         paths: t.paths,
                         newly_init,
+                        mutation_epoch: t.mutation_epoch,
                         prev_new_mtime,
                         after_new_mtime,
                     });
@@ -465,6 +475,7 @@ pub async fn deliver_local_messages_from_staged_file(
             store.list_cache().record_delivered(
                 &item.user,
                 "INBOX",
+                item.mutation_epoch,
                 item.prev_new_mtime,
                 item.after_new_mtime,
                 StoredMessage {
@@ -494,6 +505,7 @@ async fn write_direct_maildir_blob(
 ) -> Result<PathBuf> {
     let paths = store.maildir_for_mailbox(user, mailbox);
     let known_init = store.is_dir_initialized(user, mailbox);
+    let mutation_epoch = store.list_cache().mutation_epoch(user, mailbox);
     let shared_body: Arc<[u8]> = Arc::from(body);
     let size = shared_body.len() as u64;
     let internal_secs = SystemTime::now()
@@ -559,6 +571,7 @@ async fn write_direct_maildir_blob(
             store.list_cache().record_delivered(
                 user,
                 mailbox,
+                mutation_epoch,
                 prev_new_mtime,
                 after_new_mtime,
                 StoredMessage {
