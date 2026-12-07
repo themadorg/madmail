@@ -44,6 +44,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use chatmail_types::{ChatmailError, Result};
 use dashmap::DashMap;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::maildir::MaildirPaths;
@@ -96,39 +97,48 @@ struct PresentFile {
     is_new: bool,
 }
 
-/// Serializes uidlist read-modify-write per mailbox so concurrent sessions can't race the index.
+#[derive(Debug, Default)]
+struct UidListEntry {
+    data: Option<UidListData>,
+    persisted: bool,
+}
+
+/// Serializes uidlist read-modify-write per mailbox with an in-memory cache + O(1) append path.
 #[derive(Debug, Default)]
 pub struct UidListStore {
-    locks: DashMap<(String, String), Arc<Mutex<()>>>,
+    entries: DashMap<(String, String), Arc<Mutex<UidListEntry>>>,
 }
 
 impl UidListStore {
-    fn lock_for(&self, user: &str, mailbox: &str) -> Arc<Mutex<()>> {
-        self.locks
+    fn entry_for(&self, user: &str, mailbox: &str) -> Arc<Mutex<UidListEntry>> {
+        self.entries
             .entry((user.to_string(), mailbox.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(Mutex::new(UidListEntry::default())))
             .clone()
     }
 
     /// Reconcile the persisted index with the maildir and return the listing with stable UIDs
     /// plus the next UID to assign.
-    ///
-    /// Reads `chatmail-uidlist`, `readdir`s `new/`+`cur/`, assigns fresh UIDs to never-seen files
-    /// (statting only those), drops records for expunged files, and rewrites the index atomically
-    /// when anything changed. The returned messages are sorted by UID (i.e. arrival order).
-    /// The next-UID counter is never lowered when files are expunged, so IMAP `UIDNEXT` does
-    /// not go backwards after deletions.
     pub(crate) async fn sync(
         &self,
         user: &str,
         mailbox: &str,
         paths: &MaildirPaths,
     ) -> Result<(Vec<StoredMessage>, u32)> {
-        let lock = self.lock_for(user, mailbox);
-        let _guard = lock.lock().await;
+        let lock = self.entry_for(user, mailbox);
+        let mut entry = lock.lock().await;
 
         let uidlist_path = paths.root.join(UIDLIST_FILE);
-        let mut data = read_uidlist(&uidlist_path).await?;
+        let UidListEntry {
+            data: slot,
+            persisted,
+        } = &mut *entry;
+        if slot.is_none() {
+            let exists = uidlist_path.exists();
+            *slot = Some(read_uidlist(&uidlist_path).await?);
+            *persisted = exists;
+        }
+        let data = slot.as_mut().expect("uidlist initialized");
 
         let mut present: Vec<PresentFile> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -207,9 +217,11 @@ impl UidListStore {
         }
 
         if dirty {
-            write_uidlist(&uidlist_path, &paths.tmp, &data).await?;
+            write_uidlist(&uidlist_path, &paths.tmp, data).await?;
+            *persisted = true;
         }
 
+        let next_uid = data.next_uid;
         let mut out: Vec<StoredMessage> = present
             .into_iter()
             .filter_map(|p| {
@@ -225,7 +237,7 @@ impl UidListStore {
             })
             .collect();
         out.sort_by_key(|m| m.uid);
-        Ok((out, data.next_uid))
+        Ok((out, next_uid))
     }
 
     /// The mailbox UIDVALIDITY (constant for chatmail; UIDs are globally stable).
@@ -257,49 +269,20 @@ impl UidListStore {
         internal_secs: u64,
         fsync_mode: FsyncMode,
     ) -> Result<u32> {
-        let lock = self.lock_for(user, mailbox);
-        let _guard = lock.lock().await;
+        let lock = self.entry_for(user, mailbox);
+        let mut entry = lock.lock().await;
 
-        if fsync_mode == FsyncMode::Never {
-            // Ultra-fast path for benchmark / relay "never" mode.
-            // Just hand out the next UID under the lock. Discovery on first
-            // listing will still work (sync will see the file on disk and
-            // can reconcile). We accept that the on-disk uidlist may be
-            // slightly behind until a listing happens.
-            // For a true production Never deployment one would want a
-            // more sophisticated in-memory + periodic flush strategy.
-            // For now this gives the maximum speed the user is measuring.
-            // We still need a shared next_uid. We keep it simple: read once
-            // if we don't have it, then just increment a local atomic or
-            // keep using the on-disk read as the source of next_uid.
-            //
-            // Simpler approach for this experiment: still do the minimal
-            // read + bump + in-memory only. To keep code small we fall back
-            // to the normal path but skip the write.
-            let uidlist_path = paths.root.join(UIDLIST_FILE);
-            let mut data = read_uidlist(&uidlist_path).await?;
-
-            if let Some(rec) = data.records.get(base_id) {
-                return Ok(rec.uid);
-            }
-
-            let uid = data.next_uid;
-            data.next_uid = data.next_uid.saturating_add(1);
-            data.records.insert(
-                base_id.to_string(),
-                UidRecord {
-                    uid,
-                    size,
-                    internal_secs,
-                },
-            );
-            // Deliberately do NOT call write_uidlist under Never.
-            return Ok(uid);
-        }
-
-        // Normal durable path (Always / Optimized)
         let uidlist_path = paths.root.join(UIDLIST_FILE);
-        let mut data = read_uidlist(&uidlist_path).await?;
+        let UidListEntry {
+            data: slot,
+            persisted,
+        } = &mut *entry;
+        if slot.is_none() {
+            let exists = uidlist_path.exists();
+            *slot = Some(read_uidlist(&uidlist_path).await?);
+            *persisted = exists;
+        }
+        let data = slot.as_mut().expect("uidlist initialized");
 
         if let Some(rec) = data.records.get(base_id) {
             return Ok(rec.uid);
@@ -316,8 +299,71 @@ impl UidListStore {
             },
         );
 
-        write_uidlist(&uidlist_path, &paths.tmp, &data).await?;
+        if fsync_mode == FsyncMode::Never {
+            return Ok(uid);
+        }
+
+        // O(1) append-only persistence (avoids O(N^2) full-file rewrite under fan-in bursts).
+        if *persisted {
+            let line = format!("{uid} S{size} T{internal_secs} :{base_id}\n");
+            match fs::OpenOptions::new()
+                .append(true)
+                .open(&uidlist_path)
+                .await
+            {
+                Ok(mut f) => {
+                    f.write_all(line.as_bytes()).await?;
+                    return Ok(uid);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    *persisted = false;
+                }
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+
+        write_uidlist(&uidlist_path, &paths.tmp, data).await?;
+        *persisted = true;
         Ok(uid)
+    }
+
+    /// Remove a batch of expunged base_ids from the in-memory index and compact the file once.
+    pub(crate) async fn remove_batch(
+        &self,
+        user: &str,
+        mailbox: &str,
+        paths: &MaildirPaths,
+        base_ids: &[&str],
+    ) -> Result<()> {
+        if base_ids.is_empty() {
+            return Ok(());
+        }
+        let lock = self.entry_for(user, mailbox);
+        let mut entry = lock.lock().await;
+        let uidlist_path = paths.root.join(UIDLIST_FILE);
+        let UidListEntry {
+            data: slot,
+            persisted,
+        } = &mut *entry;
+        if slot.is_none() {
+            let exists = uidlist_path.exists();
+            if !exists {
+                return Ok(());
+            }
+            *slot = Some(read_uidlist(&uidlist_path).await?);
+            *persisted = true;
+        }
+        let data = slot.as_mut().expect("uidlist initialized");
+        let mut removed_any = false;
+        for id in base_ids {
+            if data.records.remove(*id).is_some() {
+                removed_any = true;
+            }
+        }
+        if removed_any && *persisted {
+            write_uidlist(&uidlist_path, &paths.tmp, data).await?;
+        }
+        Ok(())
     }
 }
 
@@ -602,5 +648,55 @@ mod tests {
             .unwrap();
         assert_eq!(data.next_uid, 1);
         assert!(data.records.is_empty());
+    }
+
+    /// Regression: append-only `pre_register` and single-pass `remove_batch` preserve
+    /// monotonic UIDs and UIDNEXT across cold restarts.
+    #[tokio::test]
+    async fn uidlist_append_pre_register_and_remove_batch_survive_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MailboxStore::new(tmp.path());
+        let paths = store.init_mailbox_dir("u@test", "INBOX").await.unwrap();
+        let uidlist = UidListStore::default();
+
+        let ids: Vec<String> = (1..=50).map(|i| format!("msg-{i:03}")).collect();
+        for (idx, id) in ids.iter().enumerate() {
+            touch(&paths.new, id).await;
+            let uid = uidlist
+                .pre_register(
+                    "u@test",
+                    "INBOX",
+                    &paths,
+                    id,
+                    4,
+                    1_700_000_000,
+                    FsyncMode::Optimized,
+                )
+                .await
+                .unwrap();
+            assert_eq!(uid, (idx + 1) as u32);
+        }
+
+        // Cold read from disk must recover all 50 appended UIDs and next_uid == 51
+        let cold = UidListStore::default();
+        let (reloaded, next_uid) = cold.sync("u@test", "INBOX", &paths).await.unwrap();
+        assert_eq!(reloaded.len(), 50);
+        assert_eq!(next_uid, 51);
+        assert_eq!(reloaded.last().unwrap().uid, 50);
+
+        // Batch-remove all 50 files + compact uidlist once
+        for id in &ids {
+            fs::remove_file(paths.new.join(id)).await.unwrap();
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        uidlist
+            .remove_batch("u@test", "INBOX", &paths, &refs)
+            .await
+            .unwrap();
+
+        // Cold read after full compaction must see 0 messages and UIDNEXT still 51
+        let after = read_uidlist(&paths.root.join(UIDLIST_FILE)).await.unwrap();
+        assert!(after.records.is_empty());
+        assert_eq!(after.next_uid, 51);
     }
 }

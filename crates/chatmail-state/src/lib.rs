@@ -91,6 +91,8 @@ pub struct AppState {
     pub shared_port: Arc<SharedPortFlags>,
     /// Per-user mutexes so concurrent JIT logins coalesce on one DB create.
     pub jit_flights: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    /// Short-TTL cache for `push_runtime_enabled` so hot SMTP fan-out avoids N SQLite reads.
+    pub push_enabled_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
 }
 
 impl AppState {
@@ -144,6 +146,7 @@ impl AppState {
             webhooks: webhooks::OperatorWebhooks::new(pool),
             listener_ports: Arc::new(ListenerPortsStore::new()),
             jit_flights: Arc::new(DashMap::new()),
+            push_enabled_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -181,9 +184,28 @@ impl AppState {
 
     /// Queue XDELTAPUSH device notifications after inbound mail (skips self-sent).
     pub async fn notify_inbound_push(&self, pool: &DbPool, mail_from: &str, rcpt: &str) {
-        if push_runtime_enabled(pool).await.unwrap_or(false)
-            && !mail_from.eq_ignore_ascii_case(rcpt)
-        {
+        if mail_from.eq_ignore_ascii_case(rcpt) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let cached = self
+            .push_enabled_cache
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(2))
+            .map(|(_, v)| v);
+        let enabled = match cached {
+            Some(v) => v,
+            None => {
+                let v = push_runtime_enabled(pool).await.unwrap_or(false);
+                if let Ok(mut g) = self.push_enabled_cache.lock() {
+                    *g = Some((now, v));
+                }
+                v
+            }
+        };
+        if enabled {
             self.push.notify_inbound(rcpt);
         }
     }
@@ -242,7 +264,10 @@ mod tests {
         assert!(!policy.cas_enabled);
 
         let default = AppState::new("/tmp/chatmail-default", pool);
-        assert_eq!(default.mailbox_store.policy().fsync_mode, FsyncMode::Always);
+        assert_eq!(
+            default.mailbox_store.policy().fsync_mode,
+            FsyncMode::Optimized
+        );
         assert!(default.mailbox_store.policy().cas_enabled);
     }
 }

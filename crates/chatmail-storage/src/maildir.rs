@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chatmail_types::{ChatmailError, Result};
+use dashmap::DashSet;
 
 use crate::cas::ContentStore;
 use crate::fsync_batch::FsyncCoordinator;
@@ -42,6 +43,7 @@ struct MailboxStoreInner {
     uidlist: UidListStore,
     fsync: FsyncCoordinator,
     content_store: ContentStore,
+    initialized_dirs: DashSet<(String, String)>,
 }
 
 /// On-disk maildir access with listing cache, fsync policy, and optional CAS dedup.
@@ -67,6 +69,7 @@ impl MailboxStore {
                 uidlist: UidListStore::default(),
                 fsync: FsyncCoordinator::new(fsync_mode),
                 content_store: ContentStore::new(&state_dir),
+                initialized_dirs: DashSet::new(),
             }),
         }
     }
@@ -137,15 +140,27 @@ impl MailboxStore {
         self.init_mailbox_dir(user, "INBOX").await
     }
 
-    /// Create Maildir tree for a mailbox if missing.
+    /// Create Maildir tree for a mailbox if missing (cached in memory after first init).
     pub async fn init_mailbox_dir(&self, user: &str, mailbox: &str) -> Result<MaildirPaths> {
         let paths = self.maildir_for_mailbox(user, mailbox);
+        let key = (user.to_string(), mailbox.to_string());
+        if self.inner.initialized_dirs.contains(&key) {
+            return Ok(paths);
+        }
         for dir in [&paths.root, &paths.cur, &paths.new, &paths.tmp] {
             tokio::fs::create_dir_all(dir)
                 .await
                 .map_err(ChatmailError::from)?;
         }
+        self.inner.initialized_dirs.insert(key);
         Ok(paths)
+    }
+
+    /// Evict a mailbox from the initialized-dir cache (e.g. after external purge).
+    pub fn evict_initialized_dir(&self, user: &str, mailbox: &str) {
+        self.inner
+            .initialized_dirs
+            .remove(&(user.to_string(), mailbox.to_string()));
     }
 
     /// Sum file sizes under `cur/` and `new/` for quota hydration.

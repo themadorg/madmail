@@ -24,10 +24,11 @@ use chatmail_iroh::IrohDiscovery;
 use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::{AppState, NewMessageEvent};
 use chatmail_storage::{
-    commit_mailbox_blob_from_tmp, copy_message, expunge_deleted, list_mailbox_messages,
-    mailbox_exists, move_message, read_blob, read_blob_known, read_blob_range_known,
-    storage_policy::FsyncMode, store_add_flags, stream_append_direct_final_no_hash,
-    stream_append_to_tmp, write_blob_mailbox, StoredMessage,
+    commit_mailbox_blob_from_tmp, copy_message, delete_known_messages, expunge_deleted,
+    list_mailbox_messages, mailbox_exists, move_message, read_blob, read_blob_known,
+    read_blob_range_known, storage_policy::FsyncMode, store_add_flags_known,
+    stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob_mailbox, MaildirFlags,
+    StoredMessage,
 };
 use chatmail_turn::TurnDiscovery;
 use chatmail_types::{ChatmailError, Result};
@@ -747,12 +748,14 @@ impl ImapSession {
             .clone()
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
         let mailbox = mailbox.as_str();
-        let (uid_set, mode, flags) = parse_store_args(args)?;
+        let (set_str, mode, silent, flags) = parse_store_spec(args)?;
         if mode != StoreMode::Add {
             return Ok(format!("{tag} BAD unsupported STORE mode\r\n"));
         }
-        let uids = uid_set;
-        if uids.is_empty() {
+        let Some(matched_refs) = select_fetch_messages(&self.messages, set_str, by_uid) else {
+            return Ok(format!("{tag} OK STORE completed\r\n"));
+        };
+        if matched_refs.is_empty() {
             return Ok(format!("{tag} OK STORE completed\r\n"));
         }
 
@@ -764,43 +767,69 @@ impl ImapSession {
             self.selected_folder_needs_expunge = true;
         }
 
+        let matched: Vec<(u32, u32, String, String, MaildirFlags)> = matched_refs
+            .into_iter()
+            .map(|(seq, m)| {
+                (
+                    seq,
+                    m.uid,
+                    m.id.clone(),
+                    m.filename.clone(),
+                    m.flags.clone(),
+                )
+            })
+            .collect();
+
         let mut out = String::new();
-        let mut deleted_count = 0usize;
-        for uid in uids {
-            let Some(msg) = self.messages.iter().find(|m| m.uid == uid) else {
-                continue;
-            };
-            let new_flags = store_add_flags(
-                &self.ctx.mailbox_store,
-                user,
-                mailbox,
-                &msg.id,
-                add_seen,
-                add_deleted,
-            )
-            .await?;
-            if add_deleted {
-                deleted_count += 1;
-            }
-            let seq = self
-                .messages
+        let deleted_count;
+        if add_deleted {
+            let items: Vec<(String, String)> = matched
                 .iter()
-                .position(|x| x.uid == uid)
-                .map(|i| (i + 1) as u32)
-                .unwrap_or(uid);
-            out.push_str(&format!(
-                "* {seq} FETCH (UID {uid}{})\r\n",
-                format_fetch_flags(&new_flags),
-            ));
+                .map(|(_, _, id, filename, _)| (id.clone(), filename.clone()))
+                .collect();
+            deleted_count =
+                delete_known_messages(&self.ctx.mailbox_store, user, mailbox, &items).await?;
+            if !silent {
+                for (seq, uid, _, _, orig_flags) in &matched {
+                    let mut cur_flags = orig_flags.clone();
+                    if add_seen {
+                        cur_flags.seen = true;
+                    }
+                    cur_flags.deleted = true;
+                    out.push_str(&format!(
+                        "* {seq} FETCH (UID {uid}{})\r\n",
+                        format_fetch_flags(&cur_flags),
+                    ));
+                }
+            }
+            let deleted_uids: std::collections::HashSet<u32> =
+                matched.iter().map(|(_, uid, _, _, _)| *uid).collect();
+            self.messages.retain(|m| !deleted_uids.contains(&m.uid));
+            self.announced_exists = self.announced_exists.saturating_sub(deleted_count);
+            self.bump_inbox(user, mailbox);
+        } else {
+            for (seq, uid, id, filename, _) in &matched {
+                let new_flags = store_add_flags_known(
+                    &self.ctx.mailbox_store,
+                    user,
+                    mailbox,
+                    id,
+                    filename,
+                    add_seen,
+                    false,
+                )
+                .await?;
+                if !silent {
+                    out.push_str(&format!(
+                        "* {seq} FETCH (UID {uid}{})\r\n",
+                        format_fetch_flags(&new_flags),
+                    ));
+                }
+            }
+            self.bump_inbox(user, mailbox);
+            self.messages = self.load_messages(user, mailbox).await?;
         }
 
-        // The client is removing `deleted_count` messages it already knew about; lower the
-        // announced baseline by that many (NOT to the new total) so a message that arrived during
-        // the FETCH→STORE window is still strictly greater than the baseline and gets its EXISTS.
-        self.announced_exists = self.announced_exists.saturating_sub(deleted_count);
-        // STORE changed flags / deletion state on disk → invalidate the cached listing.
-        self.bump_inbox(user, mailbox);
-        self.messages = self.load_messages(user, mailbox).await?;
         out.push_str(&format!(
             "{tag} OK {} completed\r\n",
             if by_uid { "UID STORE" } else { "STORE" }
@@ -814,11 +843,11 @@ impl ImapSession {
             .clone()
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
         let from = from.as_str();
-        let (uid_set, dest) = parse_uid_set_and_mailbox(args)?;
-        let uids: Vec<u32> = if uid_set.is_empty() { vec![] } else { uid_set };
-        let msgs: Vec<_> = uids
-            .iter()
-            .filter_map(|uid| self.messages.iter().find(|m| m.uid == *uid))
+        let (set_str, dest) = parse_set_and_mailbox(args)?;
+        let msgs: Vec<MailMessage> = select_fetch_messages(&self.messages, &set_str, true)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, m)| m.clone())
             .collect();
         if msgs.is_empty() {
             return Ok(format!("{tag} NO [TRYCREATE] No such messages\r\n"));
@@ -844,10 +873,11 @@ impl ImapSession {
             .selected_mailbox
             .as_deref()
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
-        let (uid_set, dest) = parse_uid_set_and_mailbox(args)?;
-        let msgs: Vec<_> = uid_set
-            .iter()
-            .filter_map(|uid| self.messages.iter().find(|m| m.uid == *uid))
+        let (set_str, dest) = parse_set_and_mailbox(args)?;
+        let msgs: Vec<MailMessage> = select_fetch_messages(&self.messages, &set_str, true)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, m)| m.clone())
             .collect();
         if msgs.is_empty() {
             return Ok(format!("{tag} NO [TRYCREATE] No such messages\r\n"));
@@ -1338,7 +1368,7 @@ enum StoreMode {
     Replace,
 }
 
-fn parse_store_args(args: &str) -> Result<(Vec<u32>, StoreMode, Vec<String>)> {
+fn parse_store_spec(args: &str) -> Result<(&str, StoreMode, bool, Vec<String>)> {
     let args = args.trim();
     let (uid_part, rest) = args
         .split_once('+')
@@ -1346,12 +1376,13 @@ fn parse_store_args(args: &str) -> Result<(Vec<u32>, StoreMode, Vec<String>)> {
         .or_else(|| args.split_once("FLAGS"))
         .ok_or_else(|| ChatmailError::protocol("invalid STORE args"))?;
     let uid_part = uid_part.trim();
-    let uids = parse_num_set(&format!("{uid_part} ()")).unwrap_or_default();
+    let upper = args.to_ascii_uppercase();
+    let silent = upper.contains(".SILENT");
 
-    let mode = if rest.starts_with("FLAGS") || args.contains("-FLAGS") {
-        if args.contains("+FLAGS") {
+    let mode = if rest.to_ascii_uppercase().starts_with("FLAGS") || upper.contains("-FLAGS") {
+        if upper.contains("+FLAGS") {
             StoreMode::Add
-        } else if args.contains("-FLAGS") {
+        } else if upper.contains("-FLAGS") {
             StoreMode::Remove
         } else {
             StoreMode::Replace
@@ -1365,6 +1396,13 @@ fn parse_store_args(args: &str) -> Result<(Vec<u32>, StoreMode, Vec<String>)> {
     };
 
     let flags = parse_flag_list(args);
+    Ok((uid_part, mode, silent, flags))
+}
+
+#[cfg(test)]
+fn parse_store_args(args: &str) -> Result<(Vec<u32>, StoreMode, Vec<String>)> {
+    let (uid_part, mode, _silent, flags) = parse_store_spec(args)?;
+    let uids = parse_num_set(&format!("{uid_part} ()")).unwrap_or_default();
     Ok((uids, mode, flags))
 }
 
@@ -1382,7 +1420,7 @@ fn parse_flag_list(args: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_uid_set_and_mailbox(args: &str) -> Result<(Vec<u32>, String)> {
+fn parse_set_and_mailbox(args: &str) -> Result<(String, String)> {
     let args = args.trim();
     let mailbox = if args.contains('"') {
         parse_mailbox_name(args)
@@ -1402,6 +1440,12 @@ fn parse_uid_set_and_mailbox(args: &str) -> Result<(Vec<u32>, String)> {
         }
         parts[..parts.len() - 1].join(" ")
     };
+    Ok((uid_part, mailbox))
+}
+
+#[cfg(test)]
+fn parse_uid_set_and_mailbox(args: &str) -> Result<(Vec<u32>, String)> {
+    let (uid_part, mailbox) = parse_set_and_mailbox(args)?;
     let uids = parse_num_set(&format!("{uid_part} ()")).unwrap_or_default();
     Ok((uids, mailbox))
 }
@@ -1694,6 +1738,7 @@ fn is_idle_done(line: &str) -> bool {
 }
 
 /// Expand a bounded set for mailbox mutation commands.
+#[cfg(test)]
 fn parse_num_set(args: &str) -> Option<Vec<u32>> {
     let prefix = args.split('(').next()?.trim();
     if prefix.is_empty() {
@@ -3703,6 +3748,101 @@ mod integration_tests {
         assert!(
             greeting.contains("* OK imap.test IMAP4rev1 ready"),
             "greeting: {greeting}"
+        );
+    }
+
+    /// Regression: UID STORE / UID MOVE ranges larger than 256 must process every
+    /// matching message (no 256-message truncation leak) and honor `.SILENT`.
+    #[tokio::test]
+    async fn imap_store_and_move_ranges_above_256_complete_without_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("pw").unwrap();
+        chatmail_db::passwords::create_user(&pool, "u@test", &hash)
+            .await
+            .unwrap();
+
+        let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
+        for i in 1..=300 {
+            write_blob(
+                &ctx.mailbox_store,
+                "u@test",
+                &format!("msg-{i:04}"),
+                b"Subject: bulk\r\n\r\nhi",
+            )
+            .await
+            .unwrap();
+        }
+
+        let resp = imap_dialog(
+            pool.clone(),
+            Arc::clone(&ctx),
+            &[
+                "a001 LOGIN u@test pw",
+                "a002 SELECT INBOX",
+                "a003 UID STORE 1:* +FLAGS.SILENT (\\Deleted)",
+                "a004 SELECT INBOX",
+                "a005 STATUS INBOX (MESSAGES UIDNEXT)",
+                "a006 LOGOUT",
+            ],
+        )
+        .await;
+        assert!(resp.contains("* 300 EXISTS"), "initial select: {resp}");
+        let store_block = resp
+            .split("a002 OK")
+            .nth(1)
+            .and_then(|s| s.split("a003 OK").next())
+            .expect("store block");
+        assert!(
+            !store_block.contains("FETCH ("),
+            ".SILENT must suppress untagged FETCH responses: {store_block}"
+        );
+        let after_store = resp.split("a003 OK").nth(1).expect("after store");
+        assert!(
+            after_store.contains("* 0 EXISTS"),
+            "all 300 messages must be deleted: {after_store}"
+        );
+        assert!(
+            after_store.contains("MESSAGES 0 UIDNEXT 301"),
+            "uidnext must stay monotonic after bulk delete: {after_store}"
+        );
+
+        // Also verify UID MOVE handles >256 messages without truncation.
+        for i in 1..=280 {
+            write_blob(
+                &ctx.mailbox_store,
+                "u@test",
+                &format!("move-{i:04}"),
+                b"Subject: move\r\n\r\nhi",
+            )
+            .await
+            .unwrap();
+        }
+        let move_resp = imap_dialog(
+            pool,
+            ctx,
+            &[
+                "b001 LOGIN u@test pw",
+                "b002 CREATE Archive",
+                "b003 SELECT INBOX",
+                "b004 UID MOVE 1:* Archive",
+                "b005 STATUS INBOX (MESSAGES)",
+                "b006 STATUS Archive (MESSAGES)",
+                "b007 LOGOUT",
+            ],
+        )
+        .await;
+        assert!(
+            move_resp.contains("b004 OK UID MOVE completed"),
+            "move ok: {move_resp}"
+        );
+        assert!(
+            move_resp.contains("* STATUS \"INBOX\" (MESSAGES 0"),
+            "inbox empty after move: {move_resp}"
+        );
+        assert!(
+            move_resp.contains("* STATUS \"Archive\" (MESSAGES 280"),
+            "archive has all 280 moved messages: {move_resp}"
         );
     }
 }
