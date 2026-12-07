@@ -17,8 +17,50 @@
 
 //! SMTP DATA size limits (streaming read, dot-stuffing).
 
+use std::path::{Path, PathBuf};
+
 use chatmail_types::{ChatmailError, Result};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufWriter};
+
+/// Payloads larger than this threshold stream directly to an ephemeral spool file on disk
+/// instead of growing multi-megabyte `Vec<u8>` buffers in RAM.
+pub const SMTP_SPOOL_THRESHOLD: u64 = 256 * 1024;
+/// Maximum header prefix retained in RAM for spooled uploads (used for `From` validation).
+const MAX_SPOOLED_HEADER_PREFIX: usize = 64 * 1024;
+
+/// RAII handle for an ephemeral staged SMTP DATA file; automatically unlinks on drop
+/// unless consumed by local delivery, guaranteeing zero orphan staging files on any error.
+pub struct StagedSmtpFile {
+    path: PathBuf,
+    size: u64,
+    header_prefix: Vec<u8>,
+}
+
+impl StagedSmtpFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn header_prefix(&self) -> &[u8] {
+        &self.header_prefix
+    }
+}
+
+impl Drop for StagedSmtpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Incoming SMTP DATA payload: small messages stay in RAM; large attachments spool to disk.
+pub enum SmtpPayload {
+    InMemory(Vec<u8>),
+    Staged(StagedSmtpFile),
+}
 
 /// RFC 5321 dot-stuffing: a leading `.` on a DATA line is removed.
 pub fn unstuff_smtp_data_line(line: &str) -> &str {
@@ -144,6 +186,139 @@ where
         return Err(ChatmailError::message_too_large());
     }
     Ok(data)
+}
+
+/// Constant-memory SMTP DATA reader: keeps messages `<= SMTP_SPOOL_THRESHOLD` (256 KiB) in
+/// memory for lowest latency, and seamlessly spills larger uploads directly to an ephemeral
+/// staging file under `stage_dir` using a 64 KiB `BufWriter`.
+pub async fn read_smtp_data_spooled<R>(
+    reader: &mut R,
+    max_bytes: u64,
+    size_hint: Option<u64>,
+    stage_dir: &Path,
+) -> Result<SmtpPayload>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let start_spooled = size_hint.is_some_and(|s| s > SMTP_SPOOL_THRESHOLD);
+    let initial_cap = if start_spooled {
+        0
+    } else {
+        size_hint
+            .map(|s| s.min(max_bytes).min(SMTP_SPOOL_THRESHOLD) as usize)
+            .unwrap_or(0)
+    };
+
+    let mut in_mem: Vec<u8> = Vec::with_capacity(initial_cap);
+    let mut header_prefix: Vec<u8> = Vec::new();
+    let mut spooled_path: Option<PathBuf> = None;
+    let mut spooled_writer: Option<BufWriter<tokio::fs::File>> = None;
+    let mut total_bytes: u64 = 0;
+    let mut over_limit = false;
+    let mut line_buf = Vec::with_capacity(256);
+
+    if start_spooled {
+        tokio::fs::create_dir_all(stage_dir).await?;
+        let p = stage_dir.join(format!("smtp-{}.tmp", uuid::Uuid::new_v4()));
+        let f = tokio::fs::File::create(&p).await?;
+        spooled_path = Some(p);
+        spooled_writer = Some(BufWriter::with_capacity(64 * 1024, f));
+    }
+
+    let read_res: Result<()> = async {
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf).await?;
+            if n == 0 {
+                break;
+            }
+            let mut line = line_buf.as_slice();
+            if line.ends_with(b"\n") {
+                line = &line[..line.len() - 1];
+            }
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            if line == b"." {
+                break;
+            }
+            if over_limit {
+                continue;
+            }
+            let unstuffed = unstuff_smtp_data_bytes(line);
+            let add = u64::try_from(unstuffed.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(2);
+            if total_bytes.saturating_add(add) > max_bytes {
+                over_limit = true;
+                continue;
+            }
+
+            if spooled_writer.is_none() && total_bytes.saturating_add(add) > SMTP_SPOOL_THRESHOLD {
+                // Spill existing in-memory bytes to an ephemeral staging file.
+                tokio::fs::create_dir_all(stage_dir).await?;
+                let p = stage_dir.join(format!("smtp-{}.tmp", uuid::Uuid::new_v4()));
+                let f = tokio::fs::File::create(&p).await?;
+                let mut w = BufWriter::with_capacity(64 * 1024, f);
+                if !in_mem.is_empty() {
+                    let keep = in_mem.len().min(MAX_SPOOLED_HEADER_PREFIX);
+                    header_prefix.extend_from_slice(&in_mem[..keep]);
+                    w.write_all(&in_mem).await?;
+                    in_mem.clear();
+                    in_mem.shrink_to_fit();
+                }
+                spooled_path = Some(p);
+                spooled_writer = Some(w);
+            }
+
+            if let Some(w) = spooled_writer.as_mut() {
+                if header_prefix.len() < MAX_SPOOLED_HEADER_PREFIX {
+                    let rem = MAX_SPOOLED_HEADER_PREFIX - header_prefix.len();
+                    let take = unstuffed.len().min(rem);
+                    header_prefix.extend_from_slice(&unstuffed[..take]);
+                    if header_prefix.len() + 2 <= MAX_SPOOLED_HEADER_PREFIX {
+                        header_prefix.extend_from_slice(b"\r\n");
+                    }
+                }
+                w.write_all(unstuffed).await?;
+                w.write_all(b"\r\n").await?;
+            } else {
+                in_mem.extend_from_slice(unstuffed);
+                in_mem.extend_from_slice(b"\r\n");
+            }
+            total_bytes = total_bytes.saturating_add(add);
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = read_res {
+        drop(spooled_writer);
+        if let Some(p) = spooled_path {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+        return Err(e);
+    }
+
+    if over_limit {
+        drop(spooled_writer);
+        if let Some(p) = spooled_path {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+        return Err(ChatmailError::message_too_large());
+    }
+
+    if let (Some(path), Some(mut writer)) = (spooled_path, spooled_writer) {
+        writer.flush().await?;
+        drop(writer);
+        Ok(SmtpPayload::Staged(StagedSmtpFile {
+            path,
+            size: total_bytes,
+            header_prefix,
+        }))
+    } else {
+        Ok(SmtpPayload::InMemory(in_mem))
+    }
 }
 
 #[cfg(test)]

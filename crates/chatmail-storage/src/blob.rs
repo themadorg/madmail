@@ -284,6 +284,207 @@ pub async fn deliver_local_messages(
     Ok(outcome)
 }
 
+/// Zero-copy local delivery from an already-written ephemeral staging file on disk
+/// (used for large SMTP `DATA` uploads > 256 KiB so multi-megabyte files never sit in RAM).
+///
+/// Syncs the staging file once, renames directly on 1:1 or hard-links into all `K` recipients'
+/// `new/` directories inside ONE `spawn_blocking`, unlinks the staging path, and batches
+/// `commit_directories`, `uidlist.pre_register_batch`, and incremental `MaildirListCache` updates.
+pub async fn deliver_local_messages_from_staged_file(
+    store: &MailboxStore,
+    stage_path: &Path,
+    size: u64,
+    deliveries: &[(String, String)],
+) -> Result<DeliveryOutcome> {
+    let mut outcome = DeliveryOutcome::default();
+    if deliveries.is_empty() {
+        let _ = tokio::fs::remove_file(stage_path).await;
+        return Ok(outcome);
+    }
+
+    let internal_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    struct StagedTarget {
+        user: String,
+        msg_id: String,
+        paths: MaildirPaths,
+        known_init: bool,
+    }
+    struct StagedLinkOk {
+        user: String,
+        msg_id: String,
+        paths: MaildirPaths,
+        newly_init: bool,
+        prev_new_mtime: Option<DirMtime>,
+        after_new_mtime: Option<DirMtime>,
+    }
+    struct StagedBatchResult {
+        linked_ok: Vec<StagedLinkOk>,
+        linked_err: Vec<(String, String, String)>,
+    }
+
+    let targets: Vec<StagedTarget> = deliveries
+        .iter()
+        .map(|(user, msg_id)| StagedTarget {
+            user: user.clone(),
+            msg_id: msg_id.clone(),
+            paths: store.maildir_for_mailbox(user, "INBOX"),
+            known_init: store.is_dir_initialized(user, "INBOX"),
+        })
+        .collect();
+
+    let fsync = store.fsync().clone();
+    let stage_owned = stage_path.to_path_buf();
+    let is_single = targets.len() == 1;
+    let StagedBatchResult {
+        linked_ok,
+        linked_err,
+    } = tokio::task::spawn_blocking(move || -> Result<StagedBatchResult> {
+        {
+            let f = std::fs::File::open(&stage_owned)?;
+            fsync.sync_file_data_std(&f)?;
+        }
+
+        let mut ok_list = Vec::with_capacity(targets.len());
+        let mut err_list = Vec::new();
+        let mut moved_by_rename = false;
+
+        for t in targets {
+            let mut newly_init = false;
+            if !t.known_init {
+                if let Err(e) = ensure_maildir_dirs_std(&t.paths) {
+                    err_list.push((t.user, t.msg_id, e.to_string()));
+                    continue;
+                }
+                newly_init = true;
+            }
+            let prev_new_mtime = DirMtime::from_std_path(&t.paths.new);
+            let dest = t.paths.new.join(&t.msg_id);
+            let placed = if is_single {
+                match std::fs::rename(&stage_owned, &dest) {
+                    Ok(()) => {
+                        moved_by_rename = true;
+                        Ok(())
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
+                        ensure_maildir_dirs_std(&t.paths).and_then(|()| {
+                            newly_init = true;
+                            std::fs::rename(&stage_owned, &dest).map(|()| {
+                                moved_by_rename = true;
+                            })
+                        })
+                    }
+                    Err(e) if is_cross_device_link(&e) => {
+                        std::fs::copy(&stage_owned, &dest).map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let link_res = match std::fs::hard_link(&stage_owned, &dest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
+                        ensure_maildir_dirs_std(&t.paths).and_then(|()| {
+                            newly_init = true;
+                            std::fs::hard_link(&stage_owned, &dest)
+                        })
+                    }
+                    other => other,
+                };
+                match link_res {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_cross_device_link(&e) => {
+                        std::fs::copy(&stage_owned, &dest).map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match placed {
+                Ok(()) => {
+                    let after_new_mtime = DirMtime::from_std_path(&t.paths.new);
+                    ok_list.push(StagedLinkOk {
+                        user: t.user,
+                        msg_id: t.msg_id,
+                        paths: t.paths,
+                        newly_init,
+                        prev_new_mtime,
+                        after_new_mtime,
+                    });
+                }
+                Err(e) => err_list.push((t.user, t.msg_id, e.to_string())),
+            }
+        }
+        if !moved_by_rename {
+            let _ = std::fs::remove_file(&stage_owned);
+        }
+        Ok(StagedBatchResult {
+            linked_ok: ok_list,
+            linked_err: err_list,
+        })
+    })
+    .await
+    .map_err(|e| ChatmailError::storage(format!("staged fanout join: {e}")))??;
+
+    outcome.failed = linked_err;
+    if linked_ok.is_empty() {
+        return Err(ChatmailError::storage(
+            "local delivery failed for all recipients",
+        ));
+    }
+
+    let mut new_dirs: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
+    let mut uid_items: Vec<(String, MaildirPaths, String, u64, u64)> =
+        Vec::with_capacity(linked_ok.len());
+    for item in &linked_ok {
+        if item.newly_init {
+            store.mark_dir_initialized(&item.user, "INBOX");
+        }
+        new_dirs.push(item.paths.new.clone());
+        uid_items.push((
+            item.user.clone(),
+            item.paths.clone(),
+            item.msg_id.clone(),
+            size,
+            internal_secs,
+        ));
+        outcome
+            .delivered
+            .push((item.user.clone(), item.msg_id.clone()));
+    }
+
+    store.fsync().commit_directories(&new_dirs).await?;
+    let uid_results = store
+        .uidlist()
+        .pre_register_batch("INBOX", &uid_items, store.policy().fsync_mode)
+        .await;
+
+    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
+    for (item, uid_res) in linked_ok.into_iter().zip(uid_results) {
+        if let Some((uid, uid_next)) = uid_res {
+            store.list_cache().record_delivered(
+                &item.user,
+                "INBOX",
+                item.prev_new_mtime,
+                item.after_new_mtime,
+                StoredMessage {
+                    uid,
+                    base_id: item.msg_id.clone(),
+                    filename: item.msg_id,
+                    size,
+                    internal_date,
+                    flags: MaildirFlags::default(),
+                },
+                uid_next,
+            );
+        } else {
+            store.invalidate_mailbox_listing(&item.user, "INBOX");
+        }
+    }
+
+    Ok(outcome)
+}
+
 async fn write_direct_maildir_blob(
     store: &MailboxStore,
     user: &str,
@@ -795,6 +996,101 @@ async fn install_maildir_entry(
         .await;
 
     Ok(dest)
+}
+
+/// Source handle for constant-memory IMAP `FETCH BODY[]` streaming.
+///
+/// Hot small/medium messages (`<= 4 MiB`) come zero-copy out of `BodyCache`; larger files
+/// return an open `tokio::fs::File` + exact byte length so each downloading IMAP connection
+/// streams in 64 KiB chunks instead of allocating 20–100 MiB per concurrent reader.
+pub enum BlobSource {
+    Cached(Arc<[u8]>),
+    File { file: tokio::fs::File, len: u64 },
+}
+
+/// Open a message for zero-copy cached or chunk-streamed IMAP `FETCH`.
+pub async fn open_blob_for_stream(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    base_id: &str,
+    filename: &str,
+) -> Result<BlobSource> {
+    if mailbox.eq_ignore_ascii_case("INBOX") {
+        if let Some(cached) = store.body_cache().get(user, base_id) {
+            return Ok(BlobSource::Cached(cached));
+        }
+    }
+    let paths = store.maildir_for_mailbox(user, mailbox);
+    if !filename.is_empty() {
+        for dir in [&paths.new, &paths.cur] {
+            match tokio::fs::File::open(dir.join(filename)).await {
+                Ok(file) => {
+                    let len = file.metadata().await.map_err(ChatmailError::from)?.len();
+                    return Ok(BlobSource::File { file, len });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+    }
+    // Fallback if a concurrent flag change renamed the file between new/ and cur/.
+    let (path, _, _) =
+        crate::maildir_message::locate_message(store, user, mailbox, base_id).await?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(ChatmailError::from)?;
+    let len = file.metadata().await.map_err(ChatmailError::from)?.len();
+    Ok(BlobSource::File { file, len })
+}
+
+/// Read only the RFC 5322 header section (up to blank line, capped at 256 KiB) for
+/// `FETCH BODY.PEEK[HEADER...]` so large attachments never get read into RAM just for headers.
+pub async fn read_blob_headers(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    base_id: &str,
+    filename: &str,
+) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const MAX_HDR_BYTES: usize = 256 * 1024;
+
+    if mailbox.eq_ignore_ascii_case("INBOX") {
+        if let Some(cached) = store.body_cache().get(user, base_id) {
+            let end = cached.len().min(MAX_HDR_BYTES);
+            return Ok(cached[..end].to_vec());
+        }
+    }
+    match open_blob_for_stream(store, user, mailbox, base_id, filename).await? {
+        BlobSource::Cached(bytes) => {
+            let end = bytes.len().min(MAX_HDR_BYTES);
+            Ok(bytes[..end].to_vec())
+        }
+        BlobSource::File { file, .. } => {
+            let mut reader = BufReader::with_capacity(8 * 1024, file);
+            let mut out = Vec::with_capacity(4096);
+            let mut line = Vec::with_capacity(256);
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line).await?;
+                if n == 0 {
+                    break;
+                }
+                let take = line.len().min(MAX_HDR_BYTES.saturating_sub(out.len()));
+                out.extend_from_slice(&line[..take]);
+                let trimmed = line
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&line)
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&line);
+                if trimmed.is_empty() || out.len() >= MAX_HDR_BYTES {
+                    break;
+                }
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Zero-copy fast path for IMAP `FETCH BODY.PEEK[]`: returns a shared `Arc<[u8]>` directly
@@ -1448,5 +1744,79 @@ mod tests {
             0,
             "shared payload budget must drop to 0 after last recipient deletes"
         );
+    }
+
+    #[tokio::test]
+    async fn staged_file_fanout_and_streaming_open_zero_copy() {
+        use tokio::io::AsyncReadExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MailboxStore::new(tmp.path());
+        let stage_dir = tmp.path().join("blobs").join(".smtp_staging");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        // 1:1 staged rename path
+        let single_stage = stage_dir.join("single.tmp");
+        let payload_1 = b"From: a@test\r\nSubject: big\r\n\r\nhello-1to1".to_vec();
+        std::fs::write(&single_stage, &payload_1).unwrap();
+        let out1 = deliver_local_messages_from_staged_file(
+            &store,
+            &single_stage,
+            payload_1.len() as u64,
+            &[("solo@test".into(), "solo-1".into())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.delivered.len(), 1);
+        assert!(
+            !single_stage.exists(),
+            "1:1 staging file must be moved/removed"
+        );
+
+        // Multi-recipient hard-link staged fanout + streaming file open
+        let grp_stage = stage_dir.join("grp.tmp");
+        let mut payload_grp = b"From: a@test\r\nSubject: vid\r\n\r\n".to_vec();
+        payload_grp.extend(std::iter::repeat_n(b'Z', 512 * 1024));
+        std::fs::write(&grp_stage, &payload_grp).unwrap();
+        let deliveries: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("u{i}@test"), format!("vid-{i}")))
+            .collect();
+        let out_grp = deliver_local_messages_from_staged_file(
+            &store,
+            &grp_stage,
+            payload_grp.len() as u64,
+            &deliveries,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_grp.delivered.len(), 10);
+        assert!(
+            !grp_stage.exists(),
+            "group staging file must be unlinked after hard-linking"
+        );
+        assert_eq!(
+            store.body_cache().total_bytes(),
+            0,
+            "staged large files should stream from OS page cache without occupying BodyCache"
+        );
+
+        match open_blob_for_stream(&store, "u0@test", "INBOX", "vid-0", "vid-0")
+            .await
+            .unwrap()
+        {
+            BlobSource::File { mut file, len } => {
+                assert_eq!(len, payload_grp.len() as u64);
+                let mut got = Vec::new();
+                file.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, payload_grp);
+            }
+            BlobSource::Cached(_) => panic!("expected BlobSource::File for staged large payload"),
+        }
+
+        let hdrs = read_blob_headers(&store, "u0@test", "INBOX", "vid-0", "vid-0")
+            .await
+            .unwrap();
+        assert!(hdrs.len() < 128, "headers read must not load 512 KiB body");
+        assert!(std::str::from_utf8(&hdrs).unwrap().contains("Subject: vid"));
     }
 }

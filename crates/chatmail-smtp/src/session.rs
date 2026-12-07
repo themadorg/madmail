@@ -22,16 +22,18 @@ use chatmail_auth::{normalize_username, AuthContext};
 use chatmail_config::CredentialPolicy;
 use chatmail_db::DbPool;
 use chatmail_delivery::DeliveryContext;
-use chatmail_pgp::{enforce_encryption, EnforceOptions};
+use chatmail_pgp::{enforce_encryption, enforce_encryption_file, EnforceOptions};
 use chatmail_state::AppState;
-use chatmail_storage::deliver_local_messages;
+use chatmail_storage::{deliver_local_messages, deliver_local_messages_from_staged_file};
 use chatmail_types::{ChatmailError, Result};
 use rustls::ServerConfig;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
-use crate::data_limit::{parse_smtp_size_parameter, read_smtp_data_buffered};
+use crate::data_limit::{
+    parse_smtp_size_parameter, read_smtp_data_spooled, SmtpPayload, StagedSmtpFile,
+};
 use crate::protocol::{
     check_inbound_mail_from, check_inbound_rcpt_local, check_outbound_rcpt_federation,
     check_submission_mail_from_identity, validate_submission_headers,
@@ -517,14 +519,21 @@ impl SmtpSession {
                         writer.write_all(b"354 Start mail input\r\n").await?;
                         writer.flush().await?;
                         let max_bytes = self.ctx.message_size.effective();
-                        let data = match read_smtp_data_buffered(
+                        let stage_dir = self
+                            .ctx
+                            .mailbox_store
+                            .state_dir()
+                            .join("blobs")
+                            .join(".smtp_staging");
+                        let payload = match read_smtp_data_spooled(
                             &mut reader,
                             max_bytes,
                             declared_size.take(),
+                            &stage_dir,
                         )
                         .await
                         {
-                            Ok(d) => d,
+                            Ok(p) => p,
                             Err(ChatmailError::MessageTooLarge) => {
                                 writer
                                     .write_all(
@@ -545,7 +554,7 @@ impl SmtpSession {
                             }
                             Err(e) => return Err(e),
                         };
-                        match self.ingest_data(&data).await {
+                        match self.ingest_payload(payload).await {
                             Ok(()) => {
                                 chatmail_metrics::record_smtp_completed(self.cfg.module);
                                 writer.write_all(b"250 2.0.0 OK\r\n").await?;
@@ -656,6 +665,143 @@ impl SmtpSession {
                 writer.flush().await?;
             }
         }
+        Ok(())
+    }
+
+    async fn ingest_payload(&self, payload: SmtpPayload) -> Result<()> {
+        match payload {
+            SmtpPayload::InMemory(data) => self.ingest_data(&data).await,
+            SmtpPayload::Staged(staged) => self.ingest_staged(&staged).await,
+        }
+    }
+
+    async fn ingest_staged(&self, staged: &StagedSmtpFile) -> Result<()> {
+        let size = staged.size();
+        self.ctx
+            .check_message_size(usize::try_from(size).unwrap_or(usize::MAX))?;
+
+        if self.cfg.require_auth {
+            validate_submission_headers(
+                staged.header_prefix(),
+                &self.mail_from,
+                self.authenticated_user.as_deref(),
+            )?;
+            let path = staged.path().to_path_buf();
+            let opts = EnforceOptions {
+                mail_from: self.mail_from.clone(),
+                recipients: self.rcpt_to.clone(),
+            };
+            tokio::task::spawn_blocking(move || enforce_encryption_file(&path, &opts))
+                .await
+                .map_err(|e| ChatmailError::storage(format!("pgp check join: {e}")))??;
+
+            let delivery = DeliveryContext {
+                pool: self.pool.clone(),
+                state: Arc::clone(&self.ctx),
+                primary_domain: self.cfg.primary_domain.clone(),
+                local_domains: self.cfg.local_domains.clone(),
+                dkim: None,
+            };
+            delivery
+                .submit_authenticated_staged(&self.mail_from, &self.rcpt_to, staged.path(), size)
+                .await?;
+            chatmail_db::record_smtp_accepted(true);
+            return Ok(());
+        }
+
+        // Inbound (port 25 / unauthenticated) staged path.
+        if chatmail_db::is_federation_sender_blocked(&self.mail_from) {
+            tracing::debug!(from = %self.mail_from, "silently dropped inbound from blocked sender");
+            return Ok(());
+        }
+
+        let path = staged.path().to_path_buf();
+        let opts = EnforceOptions {
+            mail_from: self.mail_from.clone(),
+            recipients: self.rcpt_to.clone(),
+        };
+        tokio::task::spawn_blocking(move || enforce_encryption_file(&path, &opts))
+            .await
+            .map_err(|e| ChatmailError::storage(format!("pgp check join: {e}")))??;
+
+        let delivery = DeliveryContext {
+            pool: self.pool.clone(),
+            state: Arc::clone(&self.ctx),
+            primary_domain: self.cfg.primary_domain.clone(),
+            local_domains: self.cfg.local_domains.clone(),
+            dkim: None,
+        };
+
+        let mut local_deliveries: Vec<(String, String)> = Vec::new();
+        let mut remote_rcpts: Vec<String> = Vec::new();
+
+        for rcpt in &self.rcpt_to {
+            let rcpt = normalize_username(rcpt)?;
+            self.ctx.check_quota(&rcpt, size, "smtp.inbound")?;
+            if delivery.is_local(&rcpt) {
+                if !self
+                    .ctx
+                    .auth
+                    .local_recipient_allowed_or_db(&self.pool, &rcpt)
+                    .await
+                {
+                    tracing::debug!(rcpt = %rcpt, "silently dropped inbound local delivery");
+                    continue;
+                }
+                local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
+            } else if self
+                .ctx
+                .federation_silent_dismiss
+                .is_dismissed(&rcpt, &self.cfg.local_domains)
+            {
+                tracing::debug!(rcpt = %rcpt, "silently dismissed outbound federation message");
+            } else {
+                remote_rcpts.push(rcpt);
+            }
+        }
+
+        if !remote_rcpts.is_empty() && self.ctx.inbound_remote_rcpt.allowed() {
+            let raw = tokio::fs::read(staged.path()).await?;
+            delivery
+                .enqueue_remote_batch(&self.mail_from, &remote_rcpts, &raw)
+                .await?;
+        }
+
+        if !local_deliveries.is_empty() {
+            let local_n = local_deliveries.len();
+            let outcome = deliver_local_messages_from_staged_file(
+                &self.ctx.mailbox_store,
+                staged.path(),
+                size,
+                &local_deliveries,
+            )
+            .await?;
+            let push_enabled = self.ctx.is_push_enabled(&self.pool).await;
+            for (rcpt, msg_id) in &outcome.delivered {
+                self.ctx.quota.record_write(rcpt, size);
+                self.ctx.events.notify_new_message(rcpt, msg_id);
+                if push_enabled && !self.mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.ctx.push.notify_inbound(rcpt);
+                }
+            }
+            if !outcome.failed.is_empty() {
+                return Err(ChatmailError::storage(format!(
+                    "local delivery failed for {} of {} recipient(s)",
+                    outcome.failed.len(),
+                    local_n
+                )));
+            }
+        }
+        chatmail_db::record_inbound_delivery();
+        if let Some((_, sender_domain)) = self.mail_from.rsplit_once('@') {
+            let sender_domain = sender_domain.to_ascii_lowercase();
+            if !sender_domain.is_empty() {
+                self.ctx
+                    .federation_tracker
+                    .record_success(&sender_domain, 0, "");
+            }
+        }
+        chatmail_db::record_smtp_accepted(false);
         Ok(())
     }
 
@@ -2633,5 +2779,109 @@ mod tests {
                 "recipient rcpt{i}@test should have 1 msg"
             );
         }
+    }
+
+    /// Large >256 KiB SMTP DATA uploads must spool to disk, pass streaming PGP validation,
+    /// hard-link to all recipients with zero orphan staging files, and reject large plaintext.
+    #[tokio::test]
+    async fn submission_large_spooled_file_streams_and_cleans_up_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("secret123").unwrap();
+        chatmail_db::passwords::create_user(&pool, "sender@test", &hash)
+            .await
+            .unwrap();
+        let ctx = Arc::new(AppState::new(tmp.path(), pool.clone()));
+        ctx.auth.hydrate(&pool).await.unwrap();
+        let cfg = SmtpSessionConfig {
+            hostname: "mx.test".into(),
+            primary_domain: "test".into(),
+            local_domains: vec!["test".into()],
+            jit_domain: None,
+            credential_policy: CredentialPolicy::default(),
+            require_auth: true,
+            module: "submission",
+            starttls_config: None,
+        };
+
+        let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let pool_bg = pool.clone();
+        let ctx_bg = Arc::clone(&ctx);
+        let cfg_bg = cfg.clone();
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut session = SmtpSession::new(ctx_bg, pool_bg, cfg_bg);
+            let _ = session.handle_connection(stream).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = read_smtp_until(&mut stream, "220 ").await;
+        smtp_write(&mut stream, "EHLO client.test").await;
+        let _ = read_smtp_until(&mut stream, "250 OK").await;
+        let auth_b64 = base64::engine::general_purpose::STANDARD.encode("\0sender@test\0secret123");
+        smtp_write(&mut stream, &format!("AUTH PLAIN {auth_b64}")).await;
+        let _ = read_smtp_until(&mut stream, "235 ").await;
+
+        // 1. Valid ~660 KiB PGP/MIME upload (>256 KiB spool threshold, >512 KiB streaming PGP gate).
+        let big_b64 =
+            "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB\r\n".repeat(10_000);
+        let valid_msg = format!(
+            "From: <sender@test>\r\nTo: <big0@test>\r\nSubject: vid\r\n\
+Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"sb\"\r\n\r\n\
+--sb\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+--sb\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n{big_b64}-----END PGP MESSAGE-----\r\n\
+--sb--\r\n"
+        );
+        let mut cmd = format!("MAIL FROM:<sender@test> SIZE={}\r\n", valid_msg.len());
+        for i in 0..8 {
+            cmd.push_str(&format!("RCPT TO:<big{i}@test>\r\n"));
+        }
+        cmd.push_str("DATA\r\n");
+        stream.write_all(cmd.as_bytes()).await.unwrap();
+        let _ = read_smtp_until(&mut stream, "354 ").await;
+        stream.write_all(valid_msg.as_bytes()).await.unwrap();
+        stream.write_all(b".\r\n").await.unwrap();
+        let ok_resp = read_smtp_until(&mut stream, "250 ").await;
+        assert!(ok_resp.contains("250 2.0.0 OK"), "resp: {ok_resp}");
+
+        for i in 0..8 {
+            let listed = chatmail_storage::list_mailbox_messages(
+                &ctx.mailbox_store,
+                &format!("big{i}@test"),
+                "INBOX",
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.messages.len(), 1);
+            assert_eq!(listed.messages[0].size, valid_msg.len() as u64);
+        }
+
+        // 2. Unencrypted ~660 KiB upload must be rejected (523) and staging file cleaned up.
+        let bad_msg = format!(
+            "From: <sender@test>\r\nTo: <big0@test>\r\nContent-Type: text/plain\r\n\r\n{big_b64}"
+        );
+        let cmd2 = format!(
+            "MAIL FROM:<sender@test> SIZE={}\r\nRCPT TO:<big0@test>\r\nDATA\r\n",
+            bad_msg.len()
+        );
+        stream.write_all(cmd2.as_bytes()).await.unwrap();
+        let _ = read_smtp_until(&mut stream, "354 ").await;
+        stream.write_all(bad_msg.as_bytes()).await.unwrap();
+        stream.write_all(b".\r\n").await.unwrap();
+        let rej_resp = read_smtp_until(&mut stream, "523 ").await;
+        assert!(
+            rej_resp.contains("523 5.7.1 Encryption Needed"),
+            "rej: {rej_resp}"
+        );
+
+        let stage_dir = tmp.path().join("blobs").join(".smtp_staging");
+        let leftovers = std::fs::read_dir(&stage_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "zero orphan staging files must remain");
     }
 }
