@@ -1,3 +1,9 @@
+# [2.47.6](https://github.com/themadorg/madmail/compare/v2.47.5-unstable...v2.47.6-unstable) (2026-12-07)
+
+### Bug Fixes
+
+* **imap,storage:** fix \>256 STORE leak, fan-out 451 race, orphan CAS blobs, and O(N^2) maildir I/O ([bc831ed](https://github.com/themadorg/madmail/commit/bc831ed12d4ad858da50a9e717c6200705aa429b))
+
 # [2.47.5](https://github.com/themadorg/madmail/compare/v2.47.4-unstable...v2.47.5-unstable) (2026-12-05)
 
 ### Bug Fixes
