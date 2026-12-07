@@ -22,6 +22,7 @@ use chatmail_types::{ChatmailError, Result};
 use tokio::fs;
 
 use crate::maildir::MailboxStore;
+use crate::maildir_cache::DirMtime;
 
 /// Parsed maildir filename flags (`:2,XY`, or `!2,XY` on Windows).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +215,7 @@ pub async fn store_add_flags_known(
             match fs::remove_file(&path).await {
                 Ok(()) => {
                     flags.deleted = true;
+                    store.body_cache().remove(user, base_id);
                     store.invalidate_mailbox_listing(user, mailbox);
                     return Ok(flags);
                 }
@@ -236,8 +238,9 @@ pub async fn store_add_flags_known(
     store_add_flags(store, user, mailbox, base_id, add_seen, add_deleted).await
 }
 
-/// Fast O(N) batch deletion for `UID STORE <range> +FLAGS (\Deleted)`: unlinks each known file
-/// directly, invalidates the listing cache once, and compacts the uidlist index once.
+/// Fast O(N) batch deletion for `UID STORE <range> +FLAGS (\Deleted)`: unlinks all known files
+/// in one `spawn_blocking` call, evicts their shared body-cache entries, records O(1) uidlist
+/// tombstones, and updates the listing cache incrementally.
 pub async fn delete_known_messages(
     store: &MailboxStore,
     user: &str,
@@ -248,38 +251,93 @@ pub async fn delete_known_messages(
         return Ok(0);
     }
     let paths = store.maildir_for_mailbox(user, mailbox);
-    let mut removed_ids: Vec<&str> = Vec::with_capacity(items.len());
-    for (base_id, filename) in items {
-        let mut deleted = false;
-        for dir in [&paths.new, &paths.cur] {
-            match fs::remove_file(dir.join(filename)).await {
-                Ok(()) => {
-                    deleted = true;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(ChatmailError::from(e)),
-            }
-        }
-        if !deleted {
-            if let Ok((p, _, _)) = locate_message(store, user, mailbox, base_id).await {
-                if fs::remove_file(&p).await.is_ok() {
-                    deleted = true;
-                }
-            }
-        }
-        if deleted {
-            removed_ids.push(base_id.as_str());
-        }
+    let paths_io = paths.clone();
+    let owned_items: Vec<(String, String)> = items.to_vec();
+
+    struct DeleteBatchOutcome {
+        removed: Vec<String>,
+        missed: Vec<String>,
+        prev_new: Option<DirMtime>,
+        prev_cur: Option<DirMtime>,
+        after_new: Option<DirMtime>,
+        after_cur: Option<DirMtime>,
     }
-    if !removed_ids.is_empty() {
+
+    let DeleteBatchOutcome {
+        removed: mut removed_owned,
+        missed: missed_ids,
+        prev_new,
+        prev_cur,
+        mut after_new,
+        mut after_cur,
+    } = tokio::task::spawn_blocking(move || -> Result<DeleteBatchOutcome> {
+        let prev_new = DirMtime::from_std_path(&paths_io.new);
+        let prev_cur = DirMtime::from_std_path(&paths_io.cur);
+        let mut removed = Vec::with_capacity(owned_items.len());
+        let mut missed = Vec::new();
+        for (base_id, filename) in owned_items {
+            let mut deleted = false;
+            for dir in [&paths_io.new, &paths_io.cur] {
+                match std::fs::remove_file(dir.join(&filename)) {
+                    Ok(()) => {
+                        deleted = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(ChatmailError::from(e)),
+                }
+            }
+            if deleted {
+                removed.push(base_id);
+            } else {
+                missed.push(base_id);
+            }
+        }
+        let after_new = DirMtime::from_std_path(&paths_io.new);
+        let after_cur = DirMtime::from_std_path(&paths_io.cur);
+        Ok(DeleteBatchOutcome {
+            removed,
+            missed,
+            prev_new,
+            prev_cur,
+            after_new,
+            after_cur,
+        })
+    })
+    .await
+    .map_err(|e| ChatmailError::storage(format!("delete join: {e}")))??;
+
+    // Fallback scan only for files concurrently renamed between new/ and cur/.
+    if !missed_ids.is_empty() {
+        for base_id in missed_ids {
+            if let Ok((p, _, _)) = locate_message(store, user, mailbox, &base_id).await {
+                if fs::remove_file(&p).await.is_ok() {
+                    removed_owned.push(base_id);
+                }
+            }
+        }
+        (after_new, after_cur) =
+            crate::maildir_cache::MaildirListCache::dir_mtime_pair(&paths.new, &paths.cur).await;
+    }
+
+    if !removed_owned.is_empty() {
+        let removed_refs: Vec<&str> = removed_owned.iter().map(String::as_str).collect();
+        store.body_cache().remove_many(user, &removed_refs);
         let _ = store
             .uidlist()
-            .remove_batch(user, mailbox, &paths, &removed_ids)
+            .remove_batch(user, mailbox, &paths, &removed_refs)
             .await;
-        store.invalidate_mailbox_listing(user, mailbox);
+        store.list_cache().record_deleted(
+            user,
+            mailbox,
+            prev_new,
+            prev_cur,
+            after_new,
+            after_cur,
+            &removed_refs,
+        );
     }
-    Ok(removed_ids.len())
+    Ok(removed_owned.len())
 }
 
 /// Apply `+FLAGS (\Seen)` / `+FLAGS (\Deleted)` (Delta Chat core paths).
@@ -305,6 +363,7 @@ pub async fn store_add_flags(
     if add_deleted {
         flags.deleted = true;
         fs::remove_file(&path).await?;
+        store.body_cache().remove(user, base_id);
         store.invalidate_mailbox_listing(user, mailbox);
         return Ok(flags);
     }

@@ -25,15 +25,17 @@ use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::{AppState, NewMessageEvent};
 use chatmail_storage::{
     commit_mailbox_blob_from_tmp, copy_message, delete_known_messages, expunge_deleted,
-    list_mailbox_messages, mailbox_exists, move_message, read_blob, read_blob_known,
-    read_blob_range_known, storage_policy::FsyncMode, store_add_flags_known,
+    list_mailbox_messages, mailbox_exists, move_message, read_blob, read_blob_range_known,
+    read_blob_shared, storage_policy::FsyncMode, store_add_flags_known,
     stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob_mailbox, MaildirFlags,
     StoredMessage,
 };
 use chatmail_turn::TurnDiscovery;
 use chatmail_types::{ChatmailError, Result};
 use rustls::ServerConfig;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
+};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -253,13 +255,15 @@ impl ImapSession {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let (reader, mut writer) = tokio::io::split(stream);
+        let (reader, raw_writer) = tokio::io::split(stream);
         let mut lines = BufReader::new(reader);
+        let mut writer = BufWriter::with_capacity(64 * 1024, raw_writer);
 
         if !greeted {
             writer
                 .write_all(format!("* OK {} IMAP4rev1 ready\r\n", self.cfg.hostname).as_bytes())
                 .await?;
+            writer.flush().await?;
         }
 
         loop {
@@ -282,6 +286,7 @@ impl ImapSession {
                     format!("{t} BAD STARTTLS not available\r\n")
                 };
                 writer.write_all(msg.as_bytes()).await?;
+                writer.flush().await?;
                 continue;
             }
 
@@ -296,6 +301,7 @@ impl ImapSession {
                             .as_bytes(),
                     )
                     .await?;
+                writer.flush().await?;
                 continue;
             }
 
@@ -304,6 +310,9 @@ impl ImapSession {
                 .await?;
             if let Some(r) = resp {
                 writer.write_all(r.as_bytes()).await?;
+                if cmd_upper != "LOGOUT" {
+                    writer.flush().await?;
+                }
             }
             if cmd_upper == "LOGOUT" {
                 writer.write_all(b"* BYE Logging out\r\n").await?;
@@ -312,6 +321,7 @@ impl ImapSession {
                         .write_all(format!("{t} OK LOGOUT completed\r\n").as_bytes())
                         .await?;
                 }
+                writer.flush().await?;
                 break;
             }
         }
@@ -572,23 +582,23 @@ impl ImapSession {
         }
     }
 
-    /// Read a message body, preferring the filename the listing already discovered (a direct file
-    /// open) and falling back to the scanning `read_blob` only if the entry moved (e.g. a flag
-    /// change relocated it between `new/` and `cur/`) since the cached listing was built.
-    async fn read_message_body(
+    /// Zero-copy shared body read (hits bounded fan-out `BodyCache` on hot deliveries).
+    async fn read_message_body_shared(
         &self,
         user: &str,
         mailbox: &str,
         m: &MailMessage,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Arc<[u8]>> {
         if !m.filename.is_empty() {
             if let Some(bytes) =
-                read_blob_known(&self.ctx.mailbox_store, user, mailbox, &m.filename).await?
+                read_blob_shared(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename).await?
             {
                 return Ok(bytes);
             }
         }
-        read_blob(&self.ctx.mailbox_store, user, mailbox, &m.id).await
+        Ok(Arc::from(
+            read_blob(&self.ctx.mailbox_store, user, mailbox, &m.id).await?,
+        ))
     }
 
     /// Read a byte range of a message body (for `BODY[]<offset.count>` partial fetches), preferring
@@ -601,6 +611,16 @@ impl ImapSession {
         offset: u64,
         count: Option<u64>,
     ) -> Result<Vec<u8>> {
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            if let Some(cached) = self.ctx.mailbox_store.body_cache().get(user, &m.id) {
+                let start = (offset as usize).min(cached.len());
+                let end = match count {
+                    Some(c) => (start + c as usize).min(cached.len()),
+                    None => cached.len(),
+                };
+                return Ok(cached[start..end].to_vec());
+            }
+        }
         if !m.filename.is_empty() {
             if let Some(bytes) = read_blob_range_known(
                 &self.ctx.mailbox_store,
@@ -687,23 +707,22 @@ impl ImapSession {
                     out.extend_from_slice(&chunk);
                     out.extend_from_slice(b")\r\n");
                 } else {
-                    let body = self.read_message_body(user, mailbox, m).await?;
-                    out.extend_from_slice(
-                        format!(
-                            "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{}}}\r\n",
-                            m.uid,
-                            m.size,
-                            body.len()
-                        )
-                        .as_bytes(),
+                    let body = self.read_message_body_shared(user, mailbox, m).await?;
+                    // Stream header + shared Arc<[u8]> payload + trailer without copying large bodies.
+                    let header = format!(
+                        "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                        m.uid,
+                        m.size,
+                        body.len()
                     );
-                    out.extend_from_slice(&body);
-                    // Literal ends; close FETCH list (no CRLF between literal and ')' — go-imap compat).
-                    out.extend_from_slice(b")\r\n");
+                    writer.write_all(header.as_bytes()).await?;
+                    writer.write_all(&body).await?;
+                    writer.write_all(b")\r\n").await?;
+                    continue;
                 }
             } else if mode == FetchResponseMode::Headers {
                 let mailbox = self.selected_mailbox.as_deref().unwrap_or("INBOX");
-                let body = self.read_message_body(user, mailbox, m).await?;
+                let body = self.read_message_body_shared(user, mailbox, m).await?;
                 let headers = filter_header_fields(&body, header_field_names(args));
                 let section = body_section_for_fetch(args);
                 let mut attrs = format!("UID {} RFC822.SIZE {}", m.uid, m.size);
@@ -906,6 +925,7 @@ impl ImapSession {
             writer
                 .write_all(format!("{tag} BAD No mailbox selected\r\n").as_bytes())
                 .await?;
+            writer.flush().await?;
             return Ok(());
         }
         let user = self.require_user()?.clone();
@@ -1017,10 +1037,7 @@ impl ImapSession {
         self.announced_exists = new_exists;
         let recent = new_exists - prev_exists;
         writer
-            .write_all(format!("* {new_exists} EXISTS\r\n").as_bytes())
-            .await?;
-        writer
-            .write_all(format!("* {recent} RECENT\r\n").as_bytes())
+            .write_all(format!("* {new_exists} EXISTS\r\n* {recent} RECENT\r\n").as_bytes())
             .await?;
         writer.flush().await?;
         debug!(

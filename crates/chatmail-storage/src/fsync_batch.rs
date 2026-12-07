@@ -20,16 +20,20 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chatmail_types::{ChatmailError, Result};
-use tokio::sync::Mutex;
 
 use crate::maildir::fsync_dir;
 use crate::storage_policy::FsyncMode;
 
-const BATCH_DELAY: Duration = Duration::from_millis(10);
+const BATCH_DELAY: Duration = Duration::from_millis(50);
+
+/// When coalescing this many or more dirty directories on Linux, issue one `syncfs(2)`
+/// per unique filesystem device instead of looping `fsync(dir)` per recipient.
+#[cfg(target_os = "linux")]
+const SYNCFS_BATCH_THRESHOLD: usize = 4;
 
 #[derive(Debug)]
 struct FsyncCoordinatorInner {
@@ -66,20 +70,51 @@ impl FsyncCoordinator {
         file.sync_data().await.map_err(ChatmailError::from)
     }
 
+    /// Synchronous helper for callers already executing inside `spawn_blocking`.
+    pub(crate) fn sync_file_data_std(&self, file: &std::fs::File) -> Result<()> {
+        if !self.inner.mode.sync_file_data() {
+            return Ok(());
+        }
+        file.sync_data().map_err(ChatmailError::from)
+    }
+
     pub async fn commit_directory(&self, dir: &Path) -> Result<()> {
         match self.inner.mode {
             FsyncMode::Always => fsync_dir(dir).await,
             FsyncMode::Never => Ok(()),
-            FsyncMode::Optimized => self.defer_directory_fsync(dir).await,
+            FsyncMode::Optimized => {
+                self.defer_directories(std::slice::from_ref(&dir.to_path_buf()));
+                Ok(())
+            }
         }
     }
 
-    async fn defer_directory_fsync(&self, dir: &Path) -> Result<()> {
-        self.inner
-            .pending_dirs
-            .lock()
-            .await
-            .insert(dir.to_path_buf());
+    /// Coalesce a batch of directories (e.g. multi-recipient group fan-out) in one lock acquisition.
+    pub async fn commit_directories(&self, dirs: &[PathBuf]) -> Result<()> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        match self.inner.mode {
+            FsyncMode::Never => Ok(()),
+            FsyncMode::Always => {
+                let owned = dirs.to_vec();
+                tokio::task::spawn_blocking(move || fsync_dirs_blocking(&owned))
+                    .await
+                    .map_err(|e| ChatmailError::storage(format!("fsync join: {e}")))?
+            }
+            FsyncMode::Optimized => {
+                self.defer_directories(dirs);
+                Ok(())
+            }
+        }
+    }
+
+    fn defer_directories(&self, dirs: &[PathBuf]) {
+        if let Ok(mut pending) = self.inner.pending_dirs.lock() {
+            for dir in dirs {
+                pending.insert(dir.clone());
+            }
+        }
         if self
             .inner
             .flush_scheduled
@@ -88,12 +123,34 @@ impl FsyncCoordinator {
         {
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
-                tokio::time::sleep(BATCH_DELAY).await;
-                let _ = flush_pending_inner(&inner).await;
-                inner.flush_scheduled.store(false, Ordering::Release);
+                loop {
+                    tokio::time::sleep(BATCH_DELAY).await;
+                    let _ = flush_pending_inner(&inner).await;
+                    let has_more = inner
+                        .pending_dirs
+                        .lock()
+                        .map(|g| !g.is_empty())
+                        .unwrap_or(false);
+                    if !has_more {
+                        inner.flush_scheduled.store(false, Ordering::Release);
+                        // Double-check after clearing the flag so concurrent arrivals are never missed.
+                        let raced = inner
+                            .pending_dirs
+                            .lock()
+                            .map(|g| !g.is_empty())
+                            .unwrap_or(false);
+                        if !raced
+                            || inner
+                                .flush_scheduled
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
             });
         }
-        Ok(())
     }
 
     /// Flush all deferred directory fsyncs (tests and explicit batch boundaries).
@@ -103,16 +160,103 @@ impl FsyncCoordinator {
 
     #[cfg(test)]
     pub async fn pending_count(&self) -> usize {
-        self.inner.pending_dirs.lock().await.len()
+        self.inner.pending_dirs.lock().map(|g| g.len()).unwrap_or(0)
     }
 }
 
-async fn flush_pending_inner(inner: &FsyncCoordinatorInner) -> Result<()> {
-    let dirs: Vec<PathBuf> = inner.pending_dirs.lock().await.drain().collect();
+#[cfg(target_os = "linux")]
+fn fsync_dirs_blocking(dirs: &[PathBuf]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    if dirs.len() >= SYNCFS_BATCH_THRESHOLD {
+        // Group by filesystem device ID (`st_dev`) and flush each filesystem ONCE via `syncfs(2)`.
+        // On ext4/XFS, looping `fsync()` across 100+ recipient `new/` directories while IMAP clients
+        // concurrently unlink messages triggers up to K serial jbd2 journal commits + disk cache
+        // barriers (stalling concurrent `fdatasync()` calls for >100 ms and amplifying disk writes).
+        // `syncfs(2)` guarantees durability of every linked directory entry on that filesystem in
+        // a single commit. Fall back to per-directory `sync_all()` if `syncfs` is blocked (e.g. seccomp).
+        let mut synced_devs: HashSet<u64> = HashSet::new();
+        let mut fallback_dirs: Vec<&PathBuf> = Vec::new();
+        for dir in dirs {
+            let meta = match std::fs::metadata(dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ChatmailError::from(e)),
+            };
+            let dev = meta.dev();
+            if synced_devs.contains(&dev) {
+                continue;
+            }
+            match std::fs::File::open(dir) {
+                Ok(f) => {
+                    // SAFETY: `f` is an open directory fd owned for the duration of this call.
+                    let rc = unsafe { libc::syncfs(f.as_raw_fd()) };
+                    if rc == 0 {
+                        synced_devs.insert(dev);
+                    } else {
+                        fallback_dirs.push(dir);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+        for dir in fallback_dirs {
+            match std::fs::File::open(dir) {
+                Ok(f) => {
+                    let _ = f.sync_all();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+        return Ok(());
+    }
+
     for dir in dirs {
-        fsync_dir(&dir).await?;
+        match std::fs::File::open(dir) {
+            Ok(f) => {
+                let _ = f.sync_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ChatmailError::from(e)),
+        }
     }
     Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn fsync_dirs_blocking(dirs: &[PathBuf]) -> Result<()> {
+    for dir in dirs {
+        match std::fs::File::open(dir) {
+            Ok(f) => {
+                let _ = f.sync_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ChatmailError::from(e)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fsync_dirs_blocking(_dirs: &[PathBuf]) -> Result<()> {
+    Ok(())
+}
+
+async fn flush_pending_inner(inner: &FsyncCoordinatorInner) -> Result<()> {
+    let dirs: Vec<PathBuf> = inner
+        .pending_dirs
+        .lock()
+        .map(|mut g| g.drain().collect())
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || fsync_dirs_blocking(&dirs))
+        .await
+        .map_err(|e| ChatmailError::storage(format!("fsync flush join: {e}")))?
 }
 
 #[cfg(test)]
@@ -156,9 +300,20 @@ mod tests {
         tokio::fs::create_dir_all(&dir_b).await.unwrap();
 
         let coord = FsyncCoordinator::new(FsyncMode::Optimized);
-        coord.commit_directory(&dir_a).await.unwrap();
-        coord.commit_directory(&dir_b).await.unwrap();
+        coord.commit_directories(&[dir_a, dir_b]).await.unwrap();
         assert_eq!(coord.pending_count().await, 2);
+        coord.flush_pending().await.unwrap();
+        assert_eq!(coord.pending_count().await, 0);
+
+        // Large batch (>= SYNCFS_BATCH_THRESHOLD on Linux) flushes all dirs cleanly.
+        let mut many_dirs = Vec::new();
+        for i in 0..8 {
+            let d = tmp.path().join(format!("u{i}/new"));
+            tokio::fs::create_dir_all(&d).await.unwrap();
+            many_dirs.push(d);
+        }
+        coord.commit_directories(&many_dirs).await.unwrap();
+        assert_eq!(coord.pending_count().await, 8);
         coord.flush_pending().await.unwrap();
         assert_eq!(coord.pending_count().await, 0);
     }

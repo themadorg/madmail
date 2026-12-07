@@ -15,7 +15,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chatmail_types::{ChatmailError, Result};
 use tokio::io::{AsyncRead, AsyncWriteExt};
@@ -25,8 +28,9 @@ use crate::cas::{
     BlobHash,
 };
 use crate::delivery_batch::PendingDelivery;
-use crate::maildir::MailboxStore;
-use crate::maildir_message::split_maildir_filename;
+use crate::maildir::{MailboxStore, MaildirPaths};
+use crate::maildir_cache::DirMtime;
+use crate::maildir_message::{split_maildir_filename, MaildirFlags, StoredMessage};
 use crate::storage_policy::FsyncMode;
 
 // Very simple global per-mailbox batcher for the Never relaxed path experiment.
@@ -57,6 +61,13 @@ impl DeliveryOutcome {
     }
 }
 
+fn ensure_maildir_dirs_std(paths: &MaildirPaths) -> std::io::Result<()> {
+    for dir in [&paths.root, &paths.cur, &paths.new, &paths.tmp] {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 pub async fn deliver_local_messages(
     store: &MailboxStore,
     deliveries: &[(String, String)],
@@ -67,7 +78,8 @@ pub async fn deliver_local_messages(
         return Ok(outcome);
     }
 
-    // Fast 1:1 path: write directly to recipient maildir without leaving an orphan CAS blob.
+    // Fast 1:1 path: write directly to recipient maildir in one blocking hop, cache body,
+    // and update listing cache incrementally without leaving any orphan CAS blob.
     if deliveries.len() == 1 {
         let (user, msg_id) = &deliveries[0];
         match write_direct_maildir_blob(store, user, "INBOX", msg_id, body).await {
@@ -84,44 +96,191 @@ pub async fn deliver_local_messages(
         return Ok(outcome);
     }
 
-    // Multi-recipient group fan-out: stage the body once in an ephemeral staging file
-    // outside any recipient's Maildir so recipient 0 deleting its copy mid-fan-out can
-    // never race and break hard_link (ENOENT -> 451) for recipients 1..K-1, and remove
-    // the staging link immediately afterward so zero orphan CAS blobs remain on disk.
+    // Multi-recipient group fan-out:
+    // 1. Allocate ONE shared Arc<[u8]> for both disk staging and zero-copy IMAP BodyCache.
+    // 2. Stage body once, sync data, hard-link all K recipients, capture directory mtimes,
+    //    and unlink the staging file inside ONE `spawn_blocking` call (eliminating 4*K async
+    //    blocking-pool hops, ENOENT->451 races, and orphan CAS blobs).
+    // 3. Batch `commit_directories`, `uidlist.pre_register_batch`, `body_cache.insert_shared`,
+    //    and incremental `list_cache.record_delivered` so 100+ IMAP IDLE wakeups hit memory
+    //    with zero readdir and zero disk reads.
+    let shared_body: Arc<[u8]> = Arc::from(body);
+    let size = shared_body.len() as u64;
+    let internal_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
     let stage_dir = if store.policy().cas_enabled {
         store.state_dir().join("blobs").join(".staging")
     } else {
         store.state_dir().join("tmp").join("fanout")
     };
-    tokio::fs::create_dir_all(&stage_dir).await?;
     let stage_path = stage_dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-    {
-        let mut f = tokio::fs::File::create(&stage_path).await?;
-        f.write_all(body).await?;
-        store.fsync().sync_file_data(&mut f).await?;
+
+    struct FanoutTarget {
+        user: String,
+        msg_id: String,
+        paths: MaildirPaths,
+        known_init: bool,
+    }
+    struct FanoutLinkOk {
+        user: String,
+        msg_id: String,
+        paths: MaildirPaths,
+        newly_init: bool,
+        prev_new_mtime: Option<DirMtime>,
+        after_new_mtime: Option<DirMtime>,
     }
 
-    let size = body.len() as u64;
-    for (user, msg_id) in deliveries {
-        match link_into_inbox_with_size(store, user, msg_id, &stage_path, size).await {
-            Ok(_) => outcome.delivered.push((user.clone(), msg_id.clone())),
-            Err(e) => {
-                outcome
-                    .failed
-                    .push((user.clone(), msg_id.clone(), e.to_string()));
+    let targets: Vec<FanoutTarget> = deliveries
+        .iter()
+        .map(|(user, msg_id)| FanoutTarget {
+            user: user.clone(),
+            msg_id: msg_id.clone(),
+            paths: store.maildir_for_mailbox(user, "INBOX"),
+            known_init: store.is_dir_initialized(user, "INBOX"),
+        })
+        .collect();
+
+    struct FanoutBatchResult {
+        linked_ok: Vec<FanoutLinkOk>,
+        linked_err: Vec<(String, String, String)>,
+    }
+
+    let fsync = store.fsync().clone();
+    let body_for_io = Arc::clone(&shared_body);
+    let FanoutBatchResult {
+        linked_ok,
+        linked_err,
+    } = tokio::task::spawn_blocking(move || -> Result<FanoutBatchResult> {
+        std::fs::create_dir_all(&stage_dir)?;
+        {
+            let mut f = std::fs::File::create(&stage_path)?;
+            f.write_all(&body_for_io)?;
+            fsync.sync_file_data_std(&f)?;
+        }
+
+        let mut ok_list = Vec::with_capacity(targets.len());
+        let mut err_list = Vec::new();
+        for t in targets {
+            let mut newly_init = false;
+            if !t.known_init {
+                if let Err(e) = ensure_maildir_dirs_std(&t.paths) {
+                    err_list.push((t.user, t.msg_id, e.to_string()));
+                    continue;
+                }
+                newly_init = true;
+            }
+            let prev_new_mtime = DirMtime::from_std_path(&t.paths.new);
+            let dest = t.paths.new.join(&t.msg_id);
+            let link_res = match std::fs::hard_link(&stage_path, &dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
+                    if let Err(ce) = ensure_maildir_dirs_std(&t.paths) {
+                        Err(ce)
+                    } else {
+                        newly_init = true;
+                        std::fs::hard_link(&stage_path, &dest)
+                    }
+                }
+                other => other,
+            };
+            let delivered = match link_res {
+                Ok(()) => Ok(()),
+                Err(e) if is_cross_device_link(&e) => std::fs::copy(&stage_path, &dest).map(|_| ()),
+                Err(e) => Err(e),
+            };
+            match delivered {
+                Ok(()) => {
+                    let after_new_mtime = DirMtime::from_std_path(&t.paths.new);
+                    ok_list.push(FanoutLinkOk {
+                        user: t.user,
+                        msg_id: t.msg_id,
+                        paths: t.paths,
+                        newly_init,
+                        prev_new_mtime,
+                        after_new_mtime,
+                    });
+                }
+                Err(e) => err_list.push((t.user, t.msg_id, e.to_string())),
             }
         }
-    }
+        // Unlink ephemeral staging entry immediately so all K recipients share one inode
+        // and zero orphan CAS blobs remain on disk.
+        let _ = std::fs::remove_file(&stage_path);
+        Ok(FanoutBatchResult {
+            linked_ok: ok_list,
+            linked_err: err_list,
+        })
+    })
+    .await
+    .map_err(|e| ChatmailError::storage(format!("fanout join: {e}")))??;
 
-    // Remove the temporary staging link so all K recipients share one inode and the kernel
-    // reclaims the inode automatically once the last recipient deletes its Maildir copy.
-    tokio::fs::remove_file(&stage_path).await.ok();
-
-    if outcome.all_failed() {
+    outcome.failed = linked_err;
+    if linked_ok.is_empty() {
         return Err(ChatmailError::storage(
             "local delivery failed for all recipients",
         ));
     }
+
+    let mut new_dirs: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
+    let mut uid_items: Vec<(String, MaildirPaths, String, u64, u64)> =
+        Vec::with_capacity(linked_ok.len());
+    for item in &linked_ok {
+        if item.newly_init {
+            store.mark_dir_initialized(&item.user, "INBOX");
+        }
+        new_dirs.push(item.paths.new.clone());
+        uid_items.push((
+            item.user.clone(),
+            item.paths.clone(),
+            item.msg_id.clone(),
+            size,
+            internal_secs,
+        ));
+        outcome
+            .delivered
+            .push((item.user.clone(), item.msg_id.clone()));
+    }
+
+    // 1. Coalesce all K directory fsyncs in ONE lock acquisition.
+    store.fsync().commit_directories(&new_dirs).await?;
+
+    // 2. Populate shared zero-copy body cache BEFORE updating listings / notifying IMAP.
+    store
+        .body_cache()
+        .insert_shared(&outcome.delivered, shared_body);
+
+    // 3. Batch-allocate UIDs and persist all K uidlist appends in ONE blocking hop.
+    let uid_results = store
+        .uidlist()
+        .pre_register_batch("INBOX", &uid_items, store.policy().fsync_mode)
+        .await;
+
+    // 4. Incrementally update MaildirListCache (or invalidate on cold/changed cache).
+    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
+    for (item, uid_res) in linked_ok.into_iter().zip(uid_results) {
+        if let Some((uid, uid_next)) = uid_res {
+            store.list_cache().record_delivered(
+                &item.user,
+                "INBOX",
+                item.prev_new_mtime,
+                item.after_new_mtime,
+                StoredMessage {
+                    uid,
+                    base_id: item.msg_id.clone(),
+                    filename: item.msg_id,
+                    size,
+                    internal_date,
+                    flags: MaildirFlags::default(),
+                },
+                uid_next,
+            );
+        } else {
+            store.invalidate_mailbox_listing(&item.user, "INBOX");
+        }
+    }
+
     Ok(outcome)
 }
 
@@ -132,39 +291,90 @@ async fn write_direct_maildir_blob(
     msg_id: &str,
     body: &[u8],
 ) -> Result<PathBuf> {
-    let paths = store.init_mailbox_dir(user, mailbox).await?;
-    let tmp_path = paths.tmp.join(msg_id);
-    let new_path = paths.new.join(msg_id);
-    let mut file = match tokio::fs::File::create(&tmp_path).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            store.evict_initialized_dir(user, mailbox);
-            store.init_mailbox_dir(user, mailbox).await?;
-            tokio::fs::File::create(&tmp_path).await?
-        }
-        Err(e) => return Err(ChatmailError::from(e)),
-    };
-    file.write_all(body).await?;
-    store.fsync().sync_file_data(&mut file).await?;
-    tokio::fs::rename(&tmp_path, &new_path).await?;
-    store.fsync().commit_directory(&paths.new).await?;
-    store.invalidate_mailbox_listing(user, mailbox);
-    let internal_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let paths = store.maildir_for_mailbox(user, mailbox);
+    let known_init = store.is_dir_initialized(user, mailbox);
+    let shared_body: Arc<[u8]> = Arc::from(body);
+    let size = shared_body.len() as u64;
+    let internal_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let _ = store
+
+    let fsync = store.fsync().clone();
+    let paths_io = paths.clone();
+    let msg_id_io = msg_id.to_string();
+    let body_io = Arc::clone(&shared_body);
+    let (new_path, newly_init, prev_new_mtime, after_new_mtime) = tokio::task::spawn_blocking(
+        move || -> Result<(PathBuf, bool, Option<DirMtime>, Option<DirMtime>)> {
+            let mut newly_init = false;
+            if !known_init {
+                ensure_maildir_dirs_std(&paths_io)?;
+                newly_init = true;
+            }
+            let prev_new_mtime = DirMtime::from_std_path(&paths_io.new);
+            let tmp_path = paths_io.tmp.join(&msg_id_io);
+            let new_path = paths_io.new.join(&msg_id_io);
+            let mut file = match std::fs::File::create(&tmp_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_maildir_dirs_std(&paths_io)?;
+                    newly_init = true;
+                    std::fs::File::create(&tmp_path)?
+                }
+                Err(e) => return Err(ChatmailError::from(e)),
+            };
+            file.write_all(&body_io)?;
+            fsync.sync_file_data_std(&file)?;
+            drop(file);
+            std::fs::rename(&tmp_path, &new_path)?;
+            let after_new_mtime = DirMtime::from_std_path(&paths_io.new);
+            Ok((new_path, newly_init, prev_new_mtime, after_new_mtime))
+        },
+    )
+    .await
+    .map_err(|e| ChatmailError::storage(format!("direct write join: {e}")))??;
+
+    if newly_init {
+        store.mark_dir_initialized(user, mailbox);
+    }
+    store.fsync().commit_directory(&paths.new).await?;
+    store
+        .body_cache()
+        .insert_shared(&[(user.to_string(), msg_id.to_string())], shared_body);
+    match store
         .uidlist()
-        .pre_register(
+        .pre_register_with_next(
             user,
             mailbox,
             &paths,
             msg_id,
-            body.len() as u64,
+            size,
             internal_secs,
             store.policy().fsync_mode,
         )
-        .await;
+        .await
+    {
+        Ok((uid, uid_next)) => {
+            store.list_cache().record_delivered(
+                user,
+                mailbox,
+                prev_new_mtime,
+                after_new_mtime,
+                StoredMessage {
+                    uid,
+                    base_id: msg_id.to_string(),
+                    filename: msg_id.to_string(),
+                    size,
+                    internal_date: UNIX_EPOCH + Duration::from_secs(internal_secs),
+                    flags: MaildirFlags::default(),
+                },
+                uid_next,
+            );
+        }
+        Err(_) => {
+            store.invalidate_mailbox_listing(user, mailbox);
+        }
+    }
     Ok(new_path)
 }
 
@@ -585,6 +795,23 @@ async fn install_maildir_entry(
         .await;
 
     Ok(dest)
+}
+
+/// Zero-copy fast path for IMAP `FETCH BODY.PEEK[]`: returns a shared `Arc<[u8]>` directly
+/// from `MailboxStore`'s bounded fan-out body cache on hit, falling back to `read_blob_known`.
+pub async fn read_blob_shared(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    base_id: &str,
+    filename: &str,
+) -> Result<Option<Arc<[u8]>>> {
+    if let Some(cached) = store.body_cache().get(user, base_id) {
+        return Ok(Some(cached));
+    }
+    Ok(read_blob_known(store, user, mailbox, filename)
+        .await?
+        .map(Arc::from))
 }
 
 pub async fn read_blob_known(
@@ -1166,5 +1393,60 @@ mod tests {
         for p in &paths[1..] {
             assert_eq!(tokio::fs::read(p).await.unwrap(), body);
         }
+    }
+
+    /// Regression: large-group fan-out shares one Arc<[u8]> in BodyCache across all recipients,
+    /// serves `read_blob_shared` with zero copies, and reclaims memory once recipients delete.
+    #[tokio::test]
+    async fn large_group_fanout_shares_body_cache_and_reclaims_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MailboxStore::new(tmp.path());
+        let body = vec![b'G'; 4096];
+        let deliveries: Vec<(String, String)> = (0..50)
+            .map(|i| (format!("member{i}@test"), format!("lg-msg-{i}")))
+            .collect();
+
+        // Warm empty INBOX listings to also verify incremental `record_delivered` cache updates
+        for (u, _) in &deliveries {
+            store.init_mailbox_dir(u, "INBOX").await.unwrap();
+            let listed = crate::list_mailbox_messages(&store, u, "INBOX")
+                .await
+                .unwrap();
+            assert!(listed.messages.is_empty());
+        }
+
+        let outcome = deliver_local_messages(&store, &deliveries, &body)
+            .await
+            .unwrap();
+        assert_eq!(outcome.delivered.len(), 50);
+        assert_eq!(store.body_cache().total_bytes(), 4096);
+
+        let first_arc = read_blob_shared(&store, "member0@test", "INBOX", "lg-msg-0", "lg-msg-0")
+            .await
+            .unwrap()
+            .expect("cached hit");
+        for (u, id) in &deliveries {
+            let listed = crate::list_mailbox_messages(&store, u, "INBOX")
+                .await
+                .unwrap();
+            assert_eq!(listed.messages.len(), 1);
+            assert_eq!(listed.messages[0].base_id, *id);
+
+            let got = read_blob_shared(&store, u, "INBOX", id, id)
+                .await
+                .unwrap()
+                .expect("shared cache hit");
+            assert!(Arc::ptr_eq(&first_arc, &got));
+
+            let del = crate::delete_known_messages(&store, u, "INBOX", &[(id.clone(), id.clone())])
+                .await
+                .unwrap();
+            assert_eq!(del, 1);
+        }
+        assert_eq!(
+            store.body_cache().total_bytes(),
+            0,
+            "shared payload budget must drop to 0 after last recipient deletes"
+        );
     }
 }

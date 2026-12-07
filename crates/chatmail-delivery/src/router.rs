@@ -196,12 +196,13 @@ impl DeliveryContext {
             .await?;
             let deliver_ms = deliver_start.elapsed();
             let notify_start = std::time::Instant::now();
+            let push_enabled = self.state.is_push_enabled(&self.pool).await;
             for (rcpt, msg_id) in &outcome.delivered {
                 self.state.quota.record_write(rcpt, data.len() as u64);
                 self.state.events.notify_new_message(rcpt, msg_id);
-                self.state
-                    .notify_inbound_push(&self.pool, mail_from, rcpt)
-                    .await;
+                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.state.push.notify_inbound(rcpt);
+                }
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {
@@ -331,12 +332,13 @@ impl DeliveryContext {
                 data,
             )
             .await?;
+            let push_enabled = self.state.is_push_enabled(&self.pool).await;
             for (rcpt, msg_id) in &outcome.delivered {
                 self.state.quota.record_write(rcpt, data.len() as u64);
                 self.state.events.notify_new_message(rcpt, msg_id);
-                self.state
-                    .notify_inbound_push(&self.pool, mail_from, rcpt)
-                    .await;
+                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.state.push.notify_inbound(rcpt);
+                }
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {

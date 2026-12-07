@@ -182,11 +182,8 @@ impl AppState {
         Ok(())
     }
 
-    /// Queue XDELTAPUSH device notifications after inbound mail (skips self-sent).
-    pub async fn notify_inbound_push(&self, pool: &DbPool, mail_from: &str, rcpt: &str) {
-        if mail_from.eq_ignore_ascii_case(rcpt) {
-            return;
-        }
+    /// Cached check for whether XDELTAPUSH runtime notifications are enabled (2s TTL).
+    pub async fn is_push_enabled(&self, pool: &DbPool) -> bool {
         let now = std::time::Instant::now();
         let cached = self
             .push_enabled_cache
@@ -195,7 +192,7 @@ impl AppState {
             .and_then(|g| *g)
             .filter(|(ts, _)| now.duration_since(*ts) < std::time::Duration::from_secs(2))
             .map(|(_, v)| v);
-        let enabled = match cached {
+        match cached {
             Some(v) => v,
             None => {
                 let v = push_runtime_enabled(pool).await.unwrap_or(false);
@@ -204,8 +201,15 @@ impl AppState {
                 }
                 v
             }
-        };
-        if enabled {
+        }
+    }
+
+    /// Queue XDELTAPUSH device notifications after inbound mail (skips self-sent).
+    pub async fn notify_inbound_push(&self, pool: &DbPool, mail_from: &str, rcpt: &str) {
+        if mail_from.eq_ignore_ascii_case(rcpt) {
+            return;
+        }
+        if self.is_push_enabled(pool).await {
             self.push.notify_inbound(rcpt);
         }
     }

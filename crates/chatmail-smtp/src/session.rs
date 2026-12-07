@@ -27,11 +27,11 @@ use chatmail_state::AppState;
 use chatmail_storage::deliver_local_messages;
 use chatmail_types::{ChatmailError, Result};
 use rustls::ServerConfig;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
-use crate::data_limit::{parse_smtp_size_parameter, read_smtp_data_limited};
+use crate::data_limit::{parse_smtp_size_parameter, read_smtp_data_buffered};
 use crate::protocol::{
     check_inbound_mail_from, check_inbound_rcpt_local, check_outbound_rcpt_federation,
     check_submission_mail_from_identity, validate_submission_headers,
@@ -187,6 +187,7 @@ impl SmtpSession {
         if !tls_active && self.cfg.starttls_config.is_some() {
             out.push_str("250-STARTTLS\r\n");
         }
+        out.push_str("250-PIPELINING\r\n");
         out.push_str(&format!(
             "250-SIZE {}\r\n",
             self.ctx.message_size.effective()
@@ -198,22 +199,30 @@ impl SmtpSession {
         out
     }
 
-    async fn serve<R, W>(&mut self, reader: R, mut writer: W, tls_active: bool) -> Result<()>
+    async fn serve<R, W>(&mut self, reader: R, raw_writer: W, tls_active: bool) -> Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: AsyncWriteExt + Unpin,
     {
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
+        let mut writer = BufWriter::with_capacity(16 * 1024, raw_writer);
+        let mut declared_size: Option<u64> = None;
 
         // RFC 8314: banner on cleartext and on implicit TLS (:465); skip duplicate after STARTTLS upgrade.
         if !tls_active || self.cfg.starttls_config.is_none() {
             writer
                 .write_all(format!("220 {} ESMTP\r\n", self.cfg.hostname).as_bytes())
                 .await?;
+            writer.flush().await?;
         }
 
-        while let Some(line) = lines.next_line().await? {
-            let line = line.trim_end().to_string();
+        let mut raw_line = String::new();
+        loop {
+            raw_line.clear();
+            if reader.read_line(&mut raw_line).await? == 0 {
+                break;
+            }
+            let line = raw_line.trim_end();
             if line.is_empty() {
                 continue;
             }
@@ -222,6 +231,7 @@ impl SmtpSession {
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
+            let mut defer_flush = false;
             match cmd.as_str() {
                 "EHLO" | "HELO" => {
                     self.seen_ehlo = true;
@@ -245,44 +255,47 @@ impl SmtpSession {
                         writer
                             .write_all(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
                             .await?;
-                        continue;
-                    }
-                    let user = match parse_auth_plain(&line) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "AUTH",
-                                501,
-                                "5.5.1",
-                            );
-                            return Err(e);
+                    } else {
+                        let user = match parse_auth_plain(line) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                writer.write_all(b"501 5.5.4 Bad AUTH\r\n").await?;
+                                writer.flush().await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "AUTH",
+                                    501,
+                                    "5.5.4",
+                                );
+                                return Err(e);
+                            }
+                        };
+                        let auth = AuthContext {
+                            pool: self.pool.clone(),
+                            state: Arc::clone(&self.ctx),
+                            primary_domain: self.cfg.primary_domain.clone(),
+                            jit_domain: self.cfg.jit_domain.clone(),
+                            credential_policy: self.cfg.credential_policy,
+                        };
+                        if let Err(e) = chatmail_auth::authenticate(&auth, &user.0, &user.1).await {
+                            chatmail_metrics::record_smtp_failed_login(self.cfg.module);
+                            writer
+                                .write_all(b"535 5.7.8 Invalid credentials\r\n")
+                                .await?;
+                            tracing::debug!(error = %e, "SMTP AUTH failed");
+                        } else {
+                            self.authenticated_user = Some(normalize_username(&user.0)?);
+                            if let Some(flag) = &self.transport_authenticated {
+                                flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            writer
+                                .write_all(b"235 2.7.0 Authentication successful\r\n")
+                                .await?;
                         }
-                    };
-                    let auth = AuthContext {
-                        pool: self.pool.clone(),
-                        state: Arc::clone(&self.ctx),
-                        primary_domain: self.cfg.primary_domain.clone(),
-                        jit_domain: self.cfg.jit_domain.clone(),
-                        credential_policy: self.cfg.credential_policy,
-                    };
-                    if let Err(e) = chatmail_auth::authenticate(&auth, &user.0, &user.1).await {
-                        chatmail_metrics::record_smtp_failed_login(self.cfg.module);
-                        writer
-                            .write_all(b"535 5.7.8 Invalid credentials\r\n")
-                            .await?;
-                        tracing::debug!(error = %e, "SMTP AUTH failed");
-                        continue;
                     }
-                    self.authenticated_user = Some(normalize_username(&user.0)?);
-                    if let Some(flag) = &self.transport_authenticated {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    writer
-                        .write_all(b"235 2.7.0 Authentication successful\r\n")
-                        .await?;
                 }
                 "MAIL" => {
+                    declared_size = None;
                     if !self.seen_ehlo {
                         writer.write_all(b"503 5.5.1 EHLO first\r\n").await?;
                         chatmail_metrics::record_smtp_failed_command(
@@ -291,9 +304,7 @@ impl SmtpSession {
                             503,
                             "5.5.1",
                         );
-                        continue;
-                    }
-                    if self.cfg.require_auth && self.authenticated_user.is_none() {
+                    } else if self.cfg.require_auth && self.authenticated_user.is_none() {
                         writer
                             .write_all(b"530 5.7.0 Authentication required\r\n")
                             .await?;
@@ -303,101 +314,114 @@ impl SmtpSession {
                             530,
                             "5.7.0",
                         );
-                        continue;
-                    }
-                    match parse_path_addr(&line, "FROM:") {
-                        Ok(addr) => self.mail_from = addr,
-                        Err(e) => {
-                            writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "MAIL",
-                                501,
-                                "5.5.4",
-                            );
-                            return Err(e);
+                    } else {
+                        match parse_path_addr(line, "FROM:") {
+                            Ok(addr) => self.mail_from = addr,
+                            Err(e) => {
+                                writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
+                                writer.flush().await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "MAIL",
+                                    501,
+                                    "5.5.4",
+                                );
+                                return Err(e);
+                            }
                         }
-                    }
-                    // Submission: envelope sender must be the authenticated identity
-                    // (TDD 02-smtp-server / Madmail authorize_sender).
-                    if self.cfg.require_auth {
-                        if let Some(auth_user) = self.authenticated_user.as_deref() {
-                            match check_submission_mail_from_identity(auth_user, &self.mail_from) {
-                                Ok(normalized) => self.mail_from = normalized,
-                                Err(ChatmailError::UnauthorizedSender) => {
+                        let mut mail_ok = true;
+                        // Submission: envelope sender must be the authenticated identity
+                        // (TDD 02-smtp-server / Madmail authorize_sender).
+                        if self.cfg.require_auth {
+                            if let Some(auth_user) = self.authenticated_user.as_deref() {
+                                match check_submission_mail_from_identity(
+                                    auth_user,
+                                    &self.mail_from,
+                                ) {
+                                    Ok(normalized) => self.mail_from = normalized,
+                                    Err(ChatmailError::UnauthorizedSender) => {
+                                        writer
+                                            .write_all(
+                                                b"553 5.7.0 Unauthorized use of sender address\r\n",
+                                            )
+                                            .await?;
+                                        chatmail_metrics::record_smtp_failed_command(
+                                            self.cfg.module,
+                                            "MAIL",
+                                            553,
+                                            "5.7.0",
+                                        );
+                                        self.mail_from.clear();
+                                        mail_ok = false;
+                                    }
+                                    Err(e) => {
+                                        writer.flush().await?;
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        if mail_ok {
+                            match parse_smtp_size_parameter(line) {
+                                Ok(Some(declared))
+                                    if declared > self.ctx.message_size.effective() =>
+                                {
                                     writer
                                         .write_all(
-                                            b"553 5.7.0 Unauthorized use of sender address\r\n",
+                                            format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
+                                                .as_bytes(),
                                         )
                                         .await?;
                                     chatmail_metrics::record_smtp_failed_command(
                                         self.cfg.module,
                                         "MAIL",
-                                        553,
-                                        "5.7.0",
+                                        552,
+                                        "5.3.4",
                                     );
                                     self.mail_from.clear();
-                                    continue;
+                                    mail_ok = false;
                                 }
-                                Err(e) => return Err(e),
+                                Ok(declared) => declared_size = declared,
+                                Err(_) => {
+                                    writer.write_all(b"501 5.5.4 Bad SIZE\r\n").await?;
+                                    chatmail_metrics::record_smtp_failed_command(
+                                        self.cfg.module,
+                                        "MAIL",
+                                        501,
+                                        "5.5.4",
+                                    );
+                                    self.mail_from.clear();
+                                    mail_ok = false;
+                                }
                             }
                         }
-                    }
-                    let declared = match parse_smtp_size_parameter(&line) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            writer.write_all(b"501 5.5.4 Bad SIZE\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "MAIL",
-                                501,
-                                "5.5.4",
-                            );
-                            self.mail_from.clear();
-                            continue;
+                        if mail_ok && !self.cfg.require_auth {
+                            let policy_mode = self.ctx.federation_policy.global_mode();
+                            if check_inbound_mail_from(
+                                &self.mail_from,
+                                &self.ctx.federation_policy,
+                                &self.cfg.local_domains,
+                                policy_mode,
+                            )
+                            .is_err()
+                            {
+                                writer.write_all(b"554 5.7.1 Policy Rejection\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "MAIL",
+                                    554,
+                                    "5.7.1",
+                                );
+                                self.mail_from.clear();
+                                mail_ok = false;
+                            }
                         }
-                    };
-                    if let Some(declared) = declared {
-                        if declared > self.ctx.message_size.effective() {
-                            writer
-                                .write_all(
-                                    format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
-                                        .as_bytes(),
-                                )
-                                .await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "MAIL",
-                                552,
-                                "5.3.4",
-                            );
-                            self.mail_from.clear();
-                            continue;
+                        if mail_ok {
+                            chatmail_metrics::record_smtp_started(self.cfg.module);
+                            writer.write_all(b"250 2.1.0 OK\r\n").await?;
+                            defer_flush = true;
                         }
                     }
-                    if !self.cfg.require_auth {
-                        let policy_mode = self.ctx.federation_policy.global_mode();
-                        if check_inbound_mail_from(
-                            &self.mail_from,
-                            &self.ctx.federation_policy,
-                            &self.cfg.local_domains,
-                            policy_mode,
-                        )
-                        .is_err()
-                        {
-                            writer.write_all(b"554 5.7.1 Policy Rejection\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "MAIL",
-                                554,
-                                "5.7.1",
-                            );
-                            self.mail_from.clear();
-                            continue;
-                        }
-                    }
-                    chatmail_metrics::record_smtp_started(self.cfg.module);
-                    writer.write_all(b"250 2.1.0 OK\r\n").await?;
                 }
                 "RCPT" => {
                     if self.mail_from.is_empty() {
@@ -408,13 +432,25 @@ impl SmtpSession {
                             503,
                             "5.5.1",
                         );
-                        continue;
-                    }
-                    let rcpt = match parse_path_addr(&line, "TO:") {
-                        Ok(a) => match normalize_username(&a) {
-                            Ok(r) => r,
+                    } else {
+                        let rcpt = match parse_path_addr(line, "TO:") {
+                            Ok(a) => match normalize_username(&a) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
+                                    writer.flush().await?;
+                                    chatmail_metrics::record_smtp_failed_command(
+                                        self.cfg.module,
+                                        "RCPT",
+                                        501,
+                                        "5.5.4",
+                                    );
+                                    return Err(e);
+                                }
+                            },
                             Err(e) => {
                                 writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
+                                writer.flush().await?;
                                 chatmail_metrics::record_smtp_failed_command(
                                     self.cfg.module,
                                     "RCPT",
@@ -423,54 +459,50 @@ impl SmtpSession {
                                 );
                                 return Err(e);
                             }
-                        },
-                        Err(e) => {
-                            writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "RCPT",
-                                501,
-                                "5.5.4",
-                            );
-                            return Err(e);
+                        };
+                        let mut rcpt_ok = true;
+                        // Unauthenticated inbound must not accept non-local RCPT
+                        // unless the operator explicitly enables open-relay-class mode.
+                        if !self.cfg.require_auth {
+                            if let Err(ChatmailError::Protocol(_)) = check_inbound_rcpt_local(
+                                &rcpt,
+                                &self.cfg.local_domains,
+                                self.ctx.inbound_remote_rcpt.allowed(),
+                            ) {
+                                writer.write_all(b"550 5.7.1 Relaying denied\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "RCPT",
+                                    550,
+                                    "5.7.1",
+                                );
+                                rcpt_ok = false;
+                            }
                         }
-                    };
-                    // Unauthenticated inbound must not accept non-local RCPT
-                    // unless the operator explicitly enables open-relay-class mode.
-                    if !self.cfg.require_auth {
-                        if let Err(ChatmailError::Protocol(_)) = check_inbound_rcpt_local(
-                            &rcpt,
-                            &self.cfg.local_domains,
-                            self.ctx.inbound_remote_rcpt.allowed(),
-                        ) {
-                            writer.write_all(b"550 5.7.1 Relaying denied\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "RCPT",
-                                550,
-                                "5.7.1",
-                            );
-                            continue;
+                        if rcpt_ok {
+                            if let Err(ChatmailError::FederationRejected(_)) =
+                                check_outbound_rcpt_federation(
+                                    &self.ctx.federation_policy,
+                                    &self.cfg.local_domains,
+                                    &rcpt,
+                                )
+                            {
+                                writer.write_all(b"550 5.7.1 Policy Rejection\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "RCPT",
+                                    550,
+                                    "5.7.1",
+                                );
+                                rcpt_ok = false;
+                            }
+                        }
+                        if rcpt_ok {
+                            self.rcpt_to.push(rcpt);
+                            writer.write_all(b"250 2.1.5 OK\r\n").await?;
+                            defer_flush = true;
                         }
                     }
-                    if let Err(ChatmailError::FederationRejected(_)) =
-                        check_outbound_rcpt_federation(
-                            &self.ctx.federation_policy,
-                            &self.cfg.local_domains,
-                            &rcpt,
-                        )
-                    {
-                        writer.write_all(b"550 5.7.1 Policy Rejection\r\n").await?;
-                        chatmail_metrics::record_smtp_failed_command(
-                            self.cfg.module,
-                            "RCPT",
-                            550,
-                            "5.7.1",
-                        );
-                        continue;
-                    }
-                    self.rcpt_to.push(rcpt);
-                    writer.write_all(b"250 2.1.5 OK\r\n").await?;
                 }
                 "DATA" => {
                     if self.rcpt_to.is_empty() {
@@ -481,116 +513,125 @@ impl SmtpSession {
                             503,
                             "5.5.1",
                         );
-                        continue;
+                    } else {
+                        writer.write_all(b"354 Start mail input\r\n").await?;
+                        writer.flush().await?;
+                        let max_bytes = self.ctx.message_size.effective();
+                        let data = match read_smtp_data_buffered(
+                            &mut reader,
+                            max_bytes,
+                            declared_size.take(),
+                        )
+                        .await
+                        {
+                            Ok(d) => d,
+                            Err(ChatmailError::MessageTooLarge) => {
+                                writer
+                                    .write_all(
+                                        format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
+                                            .as_bytes(),
+                                    )
+                                    .await?;
+                                writer.flush().await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    552,
+                                    "5.3.4",
+                                );
+                                self.mail_from.clear();
+                                self.rcpt_to.clear();
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        match self.ingest_data(&data).await {
+                            Ok(()) => {
+                                chatmail_metrics::record_smtp_completed(self.cfg.module);
+                                writer.write_all(b"250 2.0.0 OK\r\n").await?;
+                            }
+                            Err(ChatmailError::EncryptionNeeded(_)) => {
+                                writer.write_all(b"523 5.7.1 Encryption Needed\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    523,
+                                    "5.7.1",
+                                );
+                            }
+                            Err(ChatmailError::MessageTooLarge) => {
+                                writer
+                                    .write_all(
+                                        format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
+                                            .as_bytes(),
+                                    )
+                                    .await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    552,
+                                    "5.3.4",
+                                );
+                            }
+                            Err(ChatmailError::QuotaExceeded { .. }) => {
+                                writer.write_all(b"552 5.2.2 Quota exceeded\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    552,
+                                    "5.2.2",
+                                );
+                            }
+                            Err(ChatmailError::FederationRejected(_)) => {
+                                writer.write_all(b"550 5.7.1 Policy Rejection\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    550,
+                                    "5.7.1",
+                                );
+                            }
+                            Err(ChatmailError::UnauthorizedSender) => {
+                                writer
+                                    .write_all(b"553 5.7.0 Unauthorized use of sender address\r\n")
+                                    .await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    553,
+                                    "5.7.0",
+                                );
+                            }
+                            Err(ChatmailError::Protocol(_)) => {
+                                writer
+                                    .write_all(
+                                        b"554 5.6.0 From header does not match envelope sender\r\n",
+                                    )
+                                    .await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    554,
+                                    "5.6.0",
+                                );
+                            }
+                            Err(_) => {
+                                writer.write_all(b"451 4.0.0 Temporary failure\r\n").await?;
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "DATA",
+                                    451,
+                                    "4.0.0",
+                                );
+                            }
+                        }
+                        self.mail_from.clear();
+                        self.rcpt_to.clear();
                     }
-                    writer.write_all(b"354 Start mail input\r\n").await?;
-                    let max_bytes = self.ctx.message_size.effective();
-                    let data = match read_smtp_data_limited(&mut lines, max_bytes).await {
-                        Ok(d) => d,
-                        Err(ChatmailError::MessageTooLarge) => {
-                            writer
-                                .write_all(
-                                    format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
-                                        .as_bytes(),
-                                )
-                                .await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                552,
-                                "5.3.4",
-                            );
-                            self.mail_from.clear();
-                            self.rcpt_to.clear();
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    match self.ingest_data(&data).await {
-                        Ok(()) => {
-                            chatmail_metrics::record_smtp_completed(self.cfg.module);
-                            writer.write_all(b"250 2.0.0 OK\r\n").await?;
-                        }
-                        Err(ChatmailError::EncryptionNeeded(_)) => {
-                            writer.write_all(b"523 5.7.1 Encryption Needed\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                523,
-                                "5.7.1",
-                            );
-                        }
-                        Err(ChatmailError::MessageTooLarge) => {
-                            writer
-                                .write_all(
-                                    format!("{}\r\n", chatmail_types::MESSAGE_FILE_TOO_BIG)
-                                        .as_bytes(),
-                                )
-                                .await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                552,
-                                "5.3.4",
-                            );
-                        }
-                        Err(ChatmailError::QuotaExceeded { .. }) => {
-                            writer.write_all(b"552 5.2.2 Quota exceeded\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                552,
-                                "5.2.2",
-                            );
-                        }
-                        Err(ChatmailError::FederationRejected(_)) => {
-                            writer.write_all(b"550 5.7.1 Policy Rejection\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                550,
-                                "5.7.1",
-                            );
-                        }
-                        Err(ChatmailError::UnauthorizedSender) => {
-                            writer
-                                .write_all(b"553 5.7.0 Unauthorized use of sender address\r\n")
-                                .await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                553,
-                                "5.7.0",
-                            );
-                        }
-                        Err(ChatmailError::Protocol(_)) => {
-                            writer
-                                .write_all(
-                                    b"554 5.6.0 From header does not match envelope sender\r\n",
-                                )
-                                .await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                554,
-                                "5.6.0",
-                            );
-                        }
-                        Err(_) => {
-                            writer.write_all(b"451 4.0.0 Temporary failure\r\n").await?;
-                            chatmail_metrics::record_smtp_failed_command(
-                                self.cfg.module,
-                                "DATA",
-                                451,
-                                "4.0.0",
-                            );
-                        }
-                    }
-                    self.mail_from.clear();
-                    self.rcpt_to.clear();
                 }
                 "QUIT" => {
                     writer.write_all(b"221 2.0.0 Bye\r\n").await?;
+                    writer.flush().await?;
                     break;
                 }
                 "RSET" => {
@@ -599,6 +640,7 @@ impl SmtpSession {
                     }
                     self.mail_from.clear();
                     self.rcpt_to.clear();
+                    declared_size = None;
                     writer.write_all(b"250 2.0.0 OK\r\n").await?;
                 }
                 "NOOP" => writer.write_all(b"250 2.0.0 OK\r\n").await?,
@@ -607,6 +649,11 @@ impl SmtpSession {
                         .write_all(b"502 5.5.1 Command not implemented\r\n")
                         .await?
                 }
+            }
+            // RFC 2920 PIPELINING: batch MAIL/RCPT replies when further commands are already
+            // buffered on the socket; otherwise flush immediately for non-pipelining clients.
+            if !defer_flush || reader.buffer().is_empty() {
+                writer.flush().await?;
             }
         }
         Ok(())
@@ -715,12 +762,13 @@ impl SmtpSession {
                 deliver_local_messages(&self.ctx.mailbox_store, &local_deliveries, data).await?;
             let deliver_ms = deliver_start.elapsed();
             let notify_start = std::time::Instant::now();
+            let push_enabled = self.ctx.is_push_enabled(&self.pool).await;
             for (rcpt, msg_id) in &outcome.delivered {
                 self.ctx.quota.record_write(rcpt, data.len() as u64);
                 self.ctx.events.notify_new_message(rcpt, msg_id);
-                self.ctx
-                    .notify_inbound_push(&self.pool, &self.mail_from, rcpt)
-                    .await;
+                if push_enabled && !self.mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.ctx.push.notify_inbound(rcpt);
+                }
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {
@@ -2501,5 +2549,89 @@ mod tests {
         smtp_write(&mut tls, "EHLO client.test").await;
         let ehlo = read_smtp_until(&mut tls, "250 OK").await;
         assert!(ehlo.contains("AUTH PLAIN"), "EHLO: {ehlo}");
+        assert!(ehlo.contains("PIPELINING"), "EHLO: {ehlo}");
+    }
+
+    /// RFC 2920 PIPELINING: MAIL FROM + 25 RCPT TO + DATA sent in a single TCP write
+    /// must return all 26 250 replies followed by 354 and deliver to every recipient.
+    #[tokio::test]
+    async fn submission_pipelining_batch_rcpt_delivers_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("secret123").unwrap();
+        chatmail_db::passwords::create_user(&pool, "sender@test", &hash)
+            .await
+            .unwrap();
+        let ctx = Arc::new(AppState::new(tmp.path(), pool.clone()));
+        ctx.auth.hydrate(&pool).await.unwrap();
+        let cfg = SmtpSessionConfig {
+            hostname: "mx.test".into(),
+            primary_domain: "test".into(),
+            local_domains: vec!["test".into()],
+            jit_domain: None,
+            credential_policy: CredentialPolicy::default(),
+            require_auth: true,
+            module: "submission",
+            starttls_config: None,
+        };
+
+        let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let pool_bg = pool.clone();
+        let ctx_bg = Arc::clone(&ctx);
+        let cfg_bg = cfg.clone();
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut session = SmtpSession::new(ctx_bg, pool_bg, cfg_bg);
+            let _ = session.handle_connection(stream).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let banner = read_smtp_until(&mut stream, "220 ").await;
+        assert!(banner.contains("220 "));
+
+        smtp_write(&mut stream, "EHLO client.test").await;
+        let ehlo = read_smtp_until(&mut stream, "250 OK").await;
+        assert!(ehlo.contains("250-PIPELINING"), "EHLO: {ehlo}");
+
+        let auth_b64 = base64::engine::general_purpose::STANDARD.encode("\0sender@test\0secret123");
+        smtp_write(&mut stream, &format!("AUTH PLAIN {auth_b64}")).await;
+        let auth_resp = read_smtp_until(&mut stream, "235 ").await;
+        assert!(auth_resp.contains("235 "));
+
+        // Pipeline MAIL FROM + 25 RCPT TO + DATA in ONE TCP write.
+        let mut pipelined = String::from("MAIL FROM:<sender@test> SIZE=512\r\n");
+        for i in 0..25 {
+            pipelined.push_str(&format!("RCPT TO:<rcpt{i}@test>\r\n"));
+        }
+        pipelined.push_str("DATA\r\n");
+        stream.write_all(pipelined.as_bytes()).await.unwrap();
+
+        let pre_data = read_smtp_until(&mut stream, "354 ").await;
+        let ok_count = pre_data.matches("250 ").count();
+        assert_eq!(ok_count, 26, "expected 1 MAIL + 25 RCPT 250 OK: {pre_data}");
+
+        stream.write_all(PGP_MIME_BODY).await.unwrap();
+        stream.write_all(b".\r\n").await.unwrap();
+        let data_resp = read_smtp_until(&mut stream, "250 ").await;
+        assert!(data_resp.contains("250 2.0.0 OK"), "DATA resp: {data_resp}");
+
+        for i in 0..25 {
+            let msgs = chatmail_storage::list_mailbox_messages(
+                &ctx.mailbox_store,
+                &format!("rcpt{i}@test"),
+                "INBOX",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                msgs.messages.len(),
+                1,
+                "recipient rcpt{i}@test should have 1 msg"
+            );
+        }
     }
 }

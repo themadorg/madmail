@@ -18,11 +18,16 @@
 //! SMTP DATA size limits (streaming read, dot-stuffing).
 
 use chatmail_types::{ChatmailError, Result};
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// RFC 5321 dot-stuffing: a leading `.` on a DATA line is removed.
 pub fn unstuff_smtp_data_line(line: &str) -> &str {
     line.strip_prefix('.').unwrap_or(line)
+}
+
+/// Byte-slice variant of RFC 5321 dot-unstuffing.
+pub fn unstuff_smtp_data_bytes(line: &[u8]) -> &[u8] {
+    line.strip_prefix(b".").unwrap_or(line)
 }
 
 /// Bytes contributed by one DATA line (unstuffed payload + CRLF).
@@ -74,6 +79,62 @@ where
             } else {
                 let unstuffed = unstuff_smtp_data_line(&line);
                 data.extend_from_slice(unstuffed.as_bytes());
+                data.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+
+    if over_limit {
+        return Err(ChatmailError::message_too_large());
+    }
+    Ok(data)
+}
+
+/// Zero-allocation-per-line SMTP DATA reader directly on an `AsyncBufRead`.
+///
+/// Reuses one line buffer across all lines (eliminating ~2,500 heap `String` allocations
+/// per 185 KB PGP/MIME media message), handles 8-bit clean payloads without UTF-8 checks,
+/// and honors an optional `SIZE=` capacity hint (capped at 4 MiB).
+pub async fn read_smtp_data_buffered<R>(
+    reader: &mut R,
+    max_bytes: u64,
+    size_hint: Option<u64>,
+) -> Result<Vec<u8>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let initial_cap = size_hint
+        .map(|s| s.min(max_bytes).min(4 * 1024 * 1024) as usize)
+        .unwrap_or(0);
+    let mut data = Vec::with_capacity(initial_cap);
+    let mut line_buf = Vec::with_capacity(256);
+    let mut over_limit = false;
+
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).await?;
+        if n == 0 {
+            break;
+        }
+        let mut line = line_buf.as_slice();
+        if line.ends_with(b"\n") {
+            line = &line[..line.len() - 1];
+        }
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if line == b"." {
+            break;
+        }
+        if !over_limit {
+            let unstuffed = unstuff_smtp_data_bytes(line);
+            let add = u64::try_from(unstuffed.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(2);
+            if data.len() as u64 + add > max_bytes {
+                over_limit = true;
+            } else {
+                data.extend_from_slice(unstuffed);
                 data.extend_from_slice(b"\r\n");
             }
         }
