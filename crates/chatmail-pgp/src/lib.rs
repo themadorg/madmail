@@ -414,13 +414,14 @@ fn secure_join_body_prefix(msg: &Message<'_>) -> bool {
     false
 }
 
-/// Envelope sender's local part is `mailer-daemon` (not merely containing it).
+/// Envelope sender is the null reverse-path that bounces use (RFC 5321 4.5.5),
+/// or its local part is `mailer-daemon` (not merely containing it).
 fn is_mailer_daemon(mail_from: &str) -> bool {
-    mail_from
+    let addr = mail_from
         .trim()
         .trim_start_matches('<')
-        .to_ascii_lowercase()
-        .starts_with("mailer-daemon@")
+        .trim_end_matches('>');
+    addr.is_empty() || addr.to_ascii_lowercase().starts_with("mailer-daemon@")
 }
 
 /// Bounce: mailer-daemon sender and a parsed `multipart/report` root. A raw
@@ -512,15 +513,18 @@ mod tests {
         assert!(enforce_encryption(raw, &EnforceOptions::default()).is_err());
     }
 
-    /// TDD 12-security: mailer-daemon multipart/report bounces allowed.
+    /// TDD 12-security: mailer-daemon multipart/report bounces allowed,
+    /// also with the null reverse-path that bounces use (RFC 5321 4.5.5).
     #[test]
     fn test_mailer_daemon_bounce_allowed() {
         let raw = b"From: mailer-daemon@b.test\r\nTo: c@d.test\r\nContent-Type: multipart/report\r\n\r\nreport";
-        let opts = EnforceOptions {
-            mail_from: "mailer-daemon@b.test".into(),
-            recipients: vec![],
-        };
-        assert!(enforce_encryption(raw, &opts).is_ok());
+        for mail_from in ["mailer-daemon@b.test", ""] {
+            let opts = EnforceOptions {
+                mail_from: mail_from.into(),
+                recipients: vec![],
+            };
+            assert!(enforce_encryption(raw, &opts).is_ok(), "{mail_from:?}");
+        }
     }
 
     /// Invalid multipart/encrypted without pgp-encrypted part still fails when only ctype is set.

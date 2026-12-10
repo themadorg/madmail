@@ -61,6 +61,8 @@ pub struct SmtpSession {
     authenticated_user: Option<String>,
     transport_authenticated: Option<Arc<std::sync::atomic::AtomicBool>>,
     mail_from: String,
+    /// Whether MAIL was accepted; `mail_from` is empty for a null reverse-path.
+    mail_accepted: bool,
     rcpt_to: Vec<String>,
     seen_ehlo: bool,
 }
@@ -74,6 +76,7 @@ impl SmtpSession {
             authenticated_user: None,
             transport_authenticated: None,
             mail_from: String::new(),
+            mail_accepted: false,
             rcpt_to: Vec::new(),
             seen_ehlo: false,
         }
@@ -298,6 +301,7 @@ impl SmtpSession {
                 }
                 "MAIL" => {
                     declared_size = None;
+                    self.mail_accepted = false;
                     if !self.seen_ehlo {
                         writer.write_all(b"503 5.5.1 EHLO first\r\n").await?;
                         chatmail_metrics::record_smtp_failed_command(
@@ -420,13 +424,14 @@ impl SmtpSession {
                         }
                         if mail_ok {
                             chatmail_metrics::record_smtp_started(self.cfg.module);
+                            self.mail_accepted = true;
                             writer.write_all(b"250 2.1.0 OK\r\n").await?;
                             defer_flush = true;
                         }
                     }
                 }
                 "RCPT" => {
-                    if self.mail_from.is_empty() {
+                    if !self.mail_accepted {
                         writer.write_all(b"503 5.5.1 MAIL first\r\n").await?;
                         chatmail_metrics::record_smtp_failed_command(
                             self.cfg.module,
@@ -549,6 +554,7 @@ impl SmtpSession {
                                     "5.3.4",
                                 );
                                 self.mail_from.clear();
+                                self.mail_accepted = false;
                                 self.rcpt_to.clear();
                                 continue;
                             }
@@ -635,6 +641,7 @@ impl SmtpSession {
                             }
                         }
                         self.mail_from.clear();
+                        self.mail_accepted = false;
                         self.rcpt_to.clear();
                     }
                 }
@@ -644,10 +651,11 @@ impl SmtpSession {
                     break;
                 }
                 "RSET" => {
-                    if !self.mail_from.is_empty() || !self.rcpt_to.is_empty() {
+                    if self.mail_accepted || !self.rcpt_to.is_empty() {
                         chatmail_metrics::record_smtp_aborted(self.cfg.module);
                     }
                     self.mail_from.clear();
+                    self.mail_accepted = false;
                     self.rcpt_to.clear();
                     declared_size = None;
                     writer.write_all(b"250 2.0.0 OK\r\n").await?;
@@ -1048,6 +1056,7 @@ mod tests {
             authenticated_user: None,
             transport_authenticated: None,
             mail_from: String::new(),
+            mail_accepted: false,
             rcpt_to: Vec::new(),
             seen_ehlo: false,
         };
@@ -1993,32 +2002,34 @@ mod tests {
         );
     }
 
-    /// Local RCPT still accepted on inbound when remote relay is closed.
+    /// Local RCPT still accepted on inbound when remote relay is closed,
+    /// also after a null reverse-path as bounces use (RFC 5321 4.5.5).
     #[tokio::test]
     async fn inbound_accepts_local_rcpt_when_remote_relay_closed() {
-        let pool = chatmail_db::init_memory_db().await.unwrap();
-        let ctx = Arc::new(AppState::new(std::env::temp_dir(), pool.clone()));
-        let t = smtp_dialog(
-            SmtpSessionConfig {
-                hostname: "mx.test".into(),
-                primary_domain: "test".into(),
-                local_domains: vec!["test".into()],
-                jit_domain: None,
-                credential_policy: CredentialPolicy::default(),
-                require_auth: false,
-                module: "smtp",
-                starttls_config: None,
-            },
-            pool,
-            ctx,
-            &[
-                "EHLO client.test",
-                "MAIL FROM:<sender@foreign.test>",
-                "RCPT TO:<user@test>",
-            ],
-        )
-        .await;
-        assert!(t.contains("250 2.1.5 OK"), "local RCPT should succeed: {t}");
+        for mail_from in ["MAIL FROM:<sender@foreign.test>", "MAIL FROM:<>"] {
+            let pool = chatmail_db::init_memory_db().await.unwrap();
+            let ctx = Arc::new(AppState::new(std::env::temp_dir(), pool.clone()));
+            let t = smtp_dialog(
+                SmtpSessionConfig {
+                    hostname: "mx.test".into(),
+                    primary_domain: "test".into(),
+                    local_domains: vec!["test".into()],
+                    jit_domain: None,
+                    credential_policy: CredentialPolicy::default(),
+                    require_auth: false,
+                    module: "smtp",
+                    starttls_config: None,
+                },
+                pool,
+                ctx,
+                &["EHLO client.test", mail_from, "RCPT TO:<user@test>"],
+            )
+            .await;
+            assert!(
+                t.contains("250 2.1.5 OK"),
+                "local RCPT after {mail_from}: {t}"
+            );
+        }
     }
 
     /// Operator opt-in re-enables remote RCPT on inbound.
