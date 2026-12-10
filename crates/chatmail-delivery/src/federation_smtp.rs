@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use chatmail_types::is_ipv4_literal;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,11 +80,9 @@ impl ServerCertVerifier for SkipServerVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ED25519,
-        ]
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -316,15 +315,17 @@ fn smtp_line_code(line: &str) -> Option<(u16, bool)> {
 mod tests {
     use std::net::TcpListener as StdListener;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use chatmail_config::CredentialPolicy;
     use chatmail_smtp::session::PGP_MIME_BODY;
     use chatmail_smtp::{SmtpSession, SmtpSessionConfig};
     use chatmail_state::AppState;
-    use rcgen::generate_simple_self_signed;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use rcgen::{
+        CertificateParams, KeyPair, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256,
+        PKCS_ECDSA_P384_SHA384,
+    };
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::ServerConfig;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -336,30 +337,28 @@ mod tests {
         assert!(!ehlo_advertises_starttls("250-mx.test\r\n250 OK\r\n"));
     }
 
-    fn loopback_tls_configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
-        let rc = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let cert = CertificateDer::from(rc.cert.der().to_vec());
-        let key = PrivateKeyDer::Pkcs8(rc.key_pair.serialize_der().into());
-        let server = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key)
-                .unwrap(),
-        );
-        let mut roots = RootCertStore::empty();
-        roots.add(cert).unwrap();
-        let client = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        (server, client)
+    fn starttls_server_config(alg: &'static SignatureAlgorithm) -> Arc<ServerConfig> {
+        let key_pair = KeyPair::generate_for(alg).unwrap();
+        let params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        Arc::new(config)
     }
 
-    /// Peers that require STARTTLS before MAIL (e.g. Postfix `smtpd_tls_auth_only`) must work.
+    /// Peers that require STARTTLS before MAIL (e.g. Postfix `smtpd_tls_auth_only`) must work,
+    /// whether their certificate has a P-256 or a P-384 key.
     #[tokio::test]
     async fn outbound_starttls_delivery_when_peer_requires_tls() {
-        let (tls_server, _tls_client) = loopback_tls_configs();
+        for alg in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+            deliver_over_starttls(alg).await;
+        }
+    }
+
+    async fn deliver_over_starttls(alg: &'static SignatureAlgorithm) {
         let pool = chatmail_db::init_memory_db().await.unwrap();
         let ctx = Arc::new(AppState::new(std::env::temp_dir(), pool.clone()));
         let cfg = SmtpSessionConfig {
@@ -370,7 +369,7 @@ mod tests {
             credential_policy: CredentialPolicy::default(),
             require_auth: false,
             module: "smtp",
-            starttls_config: Some(tls_server),
+            starttls_config: Some(starttls_server_config(alg)),
         };
 
         let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
@@ -385,8 +384,6 @@ mod tests {
             let mut session = SmtpSession::new(ctx_bg, pool_bg, cfg_bg);
             let _ = session.handle_connection(stream).await;
         });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let data = std::str::from_utf8(PGP_MIME_BODY)
             .unwrap()
