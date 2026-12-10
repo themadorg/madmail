@@ -183,7 +183,7 @@ sudo madmail upgrade https://github.com/themadorg/madmail/releases/latest/downlo
   1. Downloads the new binary (if a URL was provided).
   2. If the URL is a `.tar.gz` / `.tgz` release archive, extracts the binary first.
   3. **Verifies the digital signature** (Ed25519) that is appended to the release binary.
-  4. If the signature is invalid or missing, the upgrade is **aborted** — the binary is never installed. This protects against compromised or tampered releases.
+  4. By default, if the signature is invalid or missing, the upgrade is **aborted** — the binary is never installed. This protects against compromised or tampered releases.
   5. **Host preflight:** runs the new binary (`version`) before touching the live install. Wrong-variant / glibc mismatches abort safely (service stays up).
   6. Copies the current binary to `madmail.prev` next to the install path.
   7. Stops the `madmail.service` (and iroh-relay if present).
@@ -191,7 +191,7 @@ sudo madmail upgrade https://github.com/themadorg/madmail/releases/latest/downlo
   9. May prompt to convert custom `www_dir` Go templates to Minijinja and fix legacy `/qr?data=` QR (`html-migrate`).
   10. Restarts the service(s).
 
-This is the supported way to update a production server with signature verification.
+To install a trusted local build without a valid release signature, run `sudo madmail update --approve-unverified ./madmail`. The update starts with `WARNING: SIGNATURE UNVERIFIED` and runs the normal host checks before replacing the binary. Downloads and `latest` require a valid signature.
 
 The same signed binaries and `.tar.gz` assets from https://github.com/themadorg/madmail/releases can be used with `madmail upgrade`.
 

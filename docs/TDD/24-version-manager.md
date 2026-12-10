@@ -39,7 +39,7 @@ Putting archives next to the PATH command is the wrong place: PATH is for the **
 3. On every successful **install** / **upgrade**, archive the previous binary with a **version id**.
 4. Support **list**, **use** (switch), **prune**, and **rollback** without re-fetch.
 5. Preserve existing safety: Ed25519 signature check, host preflight (`version`), service stop/start (systemd or Windows service), automatic rollback if post-install smoke fails.
-6. **Signature on every activation path:** any install/upgrade that writes a binary into the version tree **must** verify Ed25519 first; `versions use` **must** re-verify the on-disk binary before flipping the active pointer. Inventory commands (`list`, `current`, `path`, `prune`, `remove`) do **not** need a signature check.
+6. **Signature on every activation path:** install/upgrade must verify Ed25519 before writing to the version tree, except for explicit approval of a local update candidate; `versions use` **must** re-verify the on-disk binary before flipping the active pointer. Inventory commands (`list`, `current`, `path`, `prune`, `remove`) do **not** need a signature check.
 7. **One-shot “get latest from GitHub”:** `madmail update latest` downloads the current **host-matching** release asset (Linux or Windows), then runs the **same** URL-upgrade security pipeline (TLS, size caps, archive rules, **mandatory Ed25519 signature check**, host preflight, version-tree install, smoke/rollback). **GitHub does not replace signature verification** — unsigned or bad-signed assets must always abort.
 8. Migrate smoothly from the current single-file install on **both** Unix and Windows.
 9. **Same CLI semantics** on Windows and Unix (`versions list|use|…`, `update latest`); only roots and service integration differ.
@@ -212,12 +212,18 @@ VERSION     SOURCE   ACTIVE  NOTES
 
 | Operation | Ed25519 signature |
 |-----------|-------------------|
-| Install new binary into the version tree (`install` / `upgrade` from path or URL) | **Always required** before write/activate (same as today — never skip) |
+| Install new binary into the version tree (`install` / `upgrade` from path or URL) | Required by default. Only a local `update` / `upgrade` with `--approve-unverified` can proceed after failed verification. |
 | **`madmail update latest`** (and `upgrade latest`) | **Always required** after download/extract, **before** writing into `{install_root}/versions/` or stopping services. Same `verify_signature` as `perform_upgrade`. **Never skip** because the source is “official GitHub”. Fail closed: unsigned / invalid signature → abort, leave active version unchanged. |
 | `versions use <V>` (activate an already-archived binary) | **Always required** on that on-disk file before stop/symlink flip |
 | `versions list` (local), `list --remote`, `current`, `path`, `prune`, `remove` | Not required — inventory/metadata only; remote list does **not** download or activate binaries |
 
 **JSON:** all commands support `--json` for automation (same style as other ctl commands).
+
+### Explicit approval for a local update candidate
+
+`update --approve-unverified <LOCAL_BINARY>` and the corresponding `upgrade` command stage a private copy and attempt Ed25519 verification. The existing raw trailer has no signature marker, so the approval covers missing and invalid signatures. On failed verification, stderr starts with `WARNING: SIGNATURE UNVERIFIED` before host preflight runs. A successful approved update reports `signature_ok: false` in JSON. No approval is persisted for future invocations.
+
+Versioned installs record `signature_ok: false` and get a unique version ID to keep the previous binary available for immediate rollback. Automatic rollback restores the active version recorded before the attempted update. Manual `versions use` still requires a valid signature, so reinstalling an approved binary requires another explicit local update. Defaults and signature handling for release downloads are compatible with the earlier updater.
 
 ### Upgrade / update UX
 
@@ -369,7 +375,7 @@ Do **not** store mailboxes or `chatmail.db` under the install/version root. Stat
 
 ```text
 1. resolve path = versions/V/madmail[.exe] (reject missing / not a regular file / symlink)
-2. verify_signature(path)  — hard fail if false (do not stop services)
+2. verify_signature(path)  — hard fail if false, except for explicit approval of a local update
 3. preflight path version with Installed exec mode (0755)
 4. stop systemd units
 5. atomic symlink flip (current + /usr/local/bin/madmail); set_active also rejects non-regular binary
@@ -385,7 +391,7 @@ Do **not** store mailboxes or `chatmail.db` under the install/version root. Stat
 | Layer | Cases |
 |-------|--------|
 | Unit | Version id sanitization; path helpers for Unix **and** Windows roots; active-pointer update helpers; meta parse; keep-N selection |
-| Unit (upgrade) | Extend `upgrade.rs` tests: install root via `MADMAIL_INSTALL_ROOT` temp dir; no real systemd/service; signature always required on install; `#[cfg(windows)]` path/exe naming |
+| Unit (upgrade) | Extend `upgrade.rs` tests: install root via `MADMAIL_INSTALL_ROOT` temp dir; no real systemd/service; signature required by default, with explicit approval only for local updates; `#[cfg(windows)]` path/exe naming |
 | Unit (`use`) | Signed archive → switch OK; unsigned/tampered on-disk binary → refuse before service stop; no sig check on `list` |
 | Unit (`list --remote`) | Mock GitHub API: merge remote tags with local tree; mark active/installed/latest; offline/error path; local-only rows preserved |
 | Unit (`update latest`) | Resolves expected GitHub latest URL for arch; rejects non-GitHub resolution; oversize download aborted; **unsigned / bad-signature payload fails after download and never flips symlink or stops services**; already-latest short-circuit still only after successful sig check on candidate |

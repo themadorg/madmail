@@ -56,11 +56,15 @@ pub enum Command {
         path_or_url: String,
         /// Allow HTTPS downloads with self-signed or otherwise untrusted TLS certificates.
         ///
-        /// Does **not** skip Ed25519 signature verification — unsigned or bad-signed binaries
-        /// are always rejected. Without this flag, certificate verification is enforced; on
+        /// Downloaded binaries still require a valid Ed25519 signature.
+        /// Without this flag, certificate verification is enforced; on
         /// failure an interactive TTY may prompt `[y/N]`.
         #[arg(long = "accept-unsafe-https")]
         accept_unsafe_https: bool,
+        /// Explicitly approve a local binary if its Ed25519 signature cannot be verified.
+        /// Downloads and the keyword `latest` always require a valid signature.
+        #[arg(long)]
+        approve_unverified: bool,
     },
     /// Alias for `upgrade`. On a terminal, both ask before switching a leftover `maddy` service.
     ///
@@ -72,11 +76,15 @@ pub enum Command {
         path_or_url: String,
         /// Allow HTTPS downloads with self-signed or otherwise untrusted TLS certificates.
         ///
-        /// Does **not** skip Ed25519 signature verification — unsigned or bad-signed binaries
-        /// are always rejected. Without this flag, certificate verification is enforced; on
+        /// Downloaded binaries still require a valid Ed25519 signature.
+        /// Without this flag, certificate verification is enforced; on
         /// failure an interactive TTY may prompt `[y/N]`.
         #[arg(long = "accept-unsafe-https")]
         accept_unsafe_https: bool,
+        /// Explicitly approve a local binary if its Ed25519 signature cannot be verified.
+        /// Downloads and the keyword `latest` always require a valid signature.
+        #[arg(long)]
+        approve_unverified: bool,
     },
     /// Point a legacy `maddy` command and systemd unit at the active `madmail` binary.
     ///
@@ -1210,6 +1218,7 @@ mod tests {
             Some(Command::Upgrade {
                 path_or_url,
                 accept_unsafe_https: false,
+                approve_unverified: false,
             }) if path_or_url == "https://relay.example/bin/madmail"
         ));
 
@@ -1219,8 +1228,28 @@ mod tests {
             Some(Command::Update {
                 path_or_url,
                 accept_unsafe_https: false,
+                approve_unverified: false,
             }) if path_or_url == "/tmp/madmail-signed"
         ));
+    }
+
+    #[test]
+    fn upgrade_and_update_accept_approve_unverified() {
+        for command in ["update", "upgrade"] {
+            let cli =
+                Cli::try_parse_from(["madmail", command, "--approve-unverified", "./madmail"])
+                    .unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Update {
+                    approve_unverified: true,
+                    ..
+                }) | Some(Command::Upgrade {
+                    approve_unverified: true,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -1252,6 +1281,7 @@ mod tests {
             Some(Command::Update {
                 accept_unsafe_https: true,
                 path_or_url,
+                ..
             }) if path_or_url == "https://relay.example/a.tar.gz"
         ));
     }
@@ -1561,7 +1591,8 @@ mod tests {
             cli.command,
             Some(Command::Update {
                 path_or_url,
-                accept_unsafe_https: false
+                accept_unsafe_https: false,
+                approve_unverified: false,
             }) if path_or_url == "latest"
         ));
         let cli = Cli::try_parse_from(["madmail", "versions", "list", "--remote"]).unwrap();

@@ -36,18 +36,26 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Upgrade {
             path_or_url,
             accept_unsafe_https,
+            approve_unverified,
         })
         | Some(Command::Update {
             path_or_url,
             accept_unsafe_https,
+            approve_unverified,
         }) => {
             // Blocking HTTP download + filesystem replace must not run on the async
             // runtime (reqwest::blocking creates its own runtime).
             let path = path_or_url.clone();
             let accept_unsafe_https = *accept_unsafe_https;
+            let approve_unverified = *approve_unverified;
             let args = cli.args.clone();
             tokio::task::spawn_blocking(move || {
-                crate::upgrade::upgrade_command(&path, &args, accept_unsafe_https)
+                crate::upgrade::upgrade_command(
+                    &path,
+                    &args,
+                    accept_unsafe_https,
+                    approve_unverified,
+                )
             })
             .await
             .map_err(|e| ChatmailError::config(format!("upgrade task failed: {e}")))?

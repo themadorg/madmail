@@ -203,6 +203,8 @@ One envelope per sample (newline-delimited when `--count` is not 1):
 
 `upgrade` and `update` keep this envelope. Legacy path changes are reported on stderr. `--json` switches a leftover `maddy` service without asking. The question is only shown on a terminal.
 
+When a local update succeeds with explicit approval after failed signature verification, `data` is `{"signature_ok": false}` and `WARNING: SIGNATURE UNVERIFIED` goes to stderr.
+
 ### `legacy-migrate`
 
 ```json

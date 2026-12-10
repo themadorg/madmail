@@ -6,7 +6,7 @@ Replace the running binary with a **signed** build from a local path or `http://
 ## Synopsis
 
 ```bash
-madmail upgrade <PATH_OR_URL> [--accept-unsafe-https]
+madmail upgrade <PATH_OR_URL> [--accept-unsafe-https] [--approve-unverified]
 ```
 
 ## Global flags
@@ -21,6 +21,7 @@ madmail upgrade <PATH_OR_URL> [--accept-unsafe-https]
 | Flag | Description |
 |------|-------------|
 | `--accept-unsafe-https` | Allow HTTPS downloads when the server TLS certificate is self-signed or otherwise untrusted. Without this flag, certificate verification is enforced; on an interactive TTY you may be prompted `[y/N]`. Ed25519 signature verification of the binary always still runs. |
+| `--approve-unverified` | Approve a local binary that fails Ed25519 verification. Madmail prints `WARNING: SIGNATURE UNVERIFIED` before host preflight. URLs and `latest` reject this flag. |
 
 ## Arguments
 
@@ -40,6 +41,19 @@ madmail upgrade <PATH_OR_URL> [--accept-unsafe-https]
 8. Re-runs the smoke check on the installed path; on failure, **restores `*.prev`**, restarts services, and errors out.
 9. **Custom www templates:** runs the new binary’s [`html-migrate`](html-migrate.md) against `--config`. If `www_dir` points at a custom site that still uses Go `html/template` syntax and/or legacy `/qr?data=` QR image URLs, you are prompted to convert (Minijinja + client-side QR; backups as `*.go-template.bak` / `main.js.qr-compat.bak`). Decline or non-interactive sessions leave files unchanged; re-run `madmail html-migrate --yes` later if needed.
 10. Restarts the systemd service when applicable and refreshes man/completions. A previous working binary remains at `*.prev` for manual rollback if needed.
+
+## Explicit approval for a local binary
+
+Use this option only for a local binary you trust, such as a build you produced yourself. Madmail's raw signature trailer cannot reliably distinguish a missing signature from an invalid one, so explicit approval covers either. The command still runs host preflight and the normal install and rollback workflow.
+
+```text
+$ sudo madmail update --approve-unverified ./madmail
+WARNING: SIGNATURE UNVERIFIED
+Proceeding with the explicitly approved local binary.
+🧪 Preflight: running binary (`version`) on this host...
+```
+
+With `--json`, the warning goes to stderr and a successful update reports `data.signature_ok: false`. Approved binaries get a separate version ID when installed into the version tree. To install them again, rerun `update --approve-unverified` with the local binary. `versions use` requires a valid signature.
 
 ## Linux release variants
 

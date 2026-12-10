@@ -130,22 +130,22 @@ fn is_safe_tar_member(name: &str) -> bool {
     })
 }
 
-fn private_temp_path(prefix: &str) -> PathBuf {
+fn private_temp_path(prefix: &str, suffix: &str) -> PathBuf {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), unique))
+    std::env::temp_dir().join(format!("{prefix}-{}-{unique}{suffix}", std::process::id()))
 }
 
 /// Create a new private temp file (`O_CREAT|O_EXCL`, mode `0600` on Unix).
 ///
 /// Avoids classic `/tmp` races: no follow/replace of a pre-planted symlink, and
 /// contents are not world-readable while the signed binary sits on disk.
-fn create_private_temp_file(prefix: &str) -> Result<(PathBuf, File)> {
+fn create_private_temp_file(prefix: &str, suffix: &str) -> Result<(PathBuf, File)> {
     // Retry a few times if the rare name collision hits `create_new`.
     for _ in 0..8 {
-        let path = private_temp_path(prefix);
+        let path = private_temp_path(prefix, suffix);
         let mut opts = OpenOptions::new();
         opts.write(true).read(true).create_new(true);
         #[cfg(unix)]
@@ -332,14 +332,24 @@ fn extract_binary_from_tar_gz(archive_path: &Path, dest: &Path) -> Result<()> {
 ///
 /// `accept_unsafe_https` maps to `--accept-unsafe-https`: allow HTTPS with untrusted TLS certs.
 /// Without it, TLS is verified; on certificate failure an interactive TTY may prompt.
-pub fn upgrade_command(input: &str, args: &Args, accept_unsafe_https: bool) -> Result<()> {
+pub fn upgrade_command(
+    input: &str,
+    args: &Args,
+    accept_unsafe_https: bool,
+    approve_unverified: bool,
+) -> Result<()> {
     let input = input.trim();
     if input.is_empty() {
         return Err(ChatmailError::config(
             "PATH, URL, or the keyword `latest` is required",
         ));
     }
-    // `update latest` / `upgrade latest` → GitHub Releases for this host (same security as URL).
+    if approve_unverified && (is_download_url(input) || input.eq_ignore_ascii_case("latest")) {
+        return Err(ChatmailError::config(
+            "--approve-unverified requires a local binary path",
+        ));
+    }
+    // Resolve the host release only after checking whether local approval was requested.
     let resolved_latest;
     let input = if input.eq_ignore_ascii_case("latest") {
         resolved_latest = crate::version_manager::github_latest_asset_url();
@@ -348,21 +358,54 @@ pub fn upgrade_command(input: &str, args: &Args, accept_unsafe_https: bool) -> R
     } else {
         input
     };
-    let result = if is_download_url(input) {
-        handle_update_url(input, args, accept_unsafe_https)
+    let signature_ok = if is_download_url(input) {
+        handle_update_url(input, args, accept_unsafe_https)?;
+        true
+    } else if approve_unverified {
+        upgrade_approved_local_binary(Path::new(input), args)?
     } else {
-        perform_upgrade(Path::new(input), args)
+        perform_upgrade(Path::new(input), args, false)?
     };
-    if result.is_ok() && args.json {
+    if args.json {
+        let data = if signature_ok {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "signature_ok": false })
+        };
         let envelope = serde_json::json!({
             "ok": true,
             "command": "upgrade",
-            "data": {}
+            "data": data
         });
         if let Ok(body) = serde_json::to_string(&envelope) {
             println!("{body}");
         }
     }
+    Ok(())
+}
+
+fn upgrade_approved_local_binary(path: &Path, args: &Args) -> Result<bool> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(ChatmailError::config(
+            "--approve-unverified requires a regular binary file",
+        ));
+    }
+    let mut source = File::open(path)?;
+    if !source.metadata()?.is_file() {
+        return Err(ChatmailError::config(
+            "--approve-unverified requires a regular binary file",
+        ));
+    }
+
+    // Keep the approved bytes under our control through preflight and installation.
+    let (staged, mut output) =
+        create_private_temp_file("madmail-approved", std::env::consts::EXE_SUFFIX)?;
+    let copied = io::copy(&mut source, &mut output);
+    drop(output);
+    let result = copied
+        .map_err(ChatmailError::from)
+        .and_then(|_| perform_upgrade(&staged, args, true));
+    let _ = fs::remove_file(&staged);
     result
 }
 
@@ -482,7 +525,7 @@ fn handle_update_url(url: &str, args: &Args, accept_unsafe_https: bool) -> Resul
     check_supported_url_archive(url)?;
     warn_if_default_linux_asset(url);
 
-    let (download_path, mut tmp_file) = create_private_temp_file("madmail-update")?;
+    let (download_path, mut tmp_file) = create_private_temp_file("madmail-update", "")?;
 
     let cleanup_download = || {
         let _ = fs::remove_file(&download_path);
@@ -543,7 +586,7 @@ fn handle_update_url(url: &str, args: &Args, accept_unsafe_https: bool) -> Resul
     // Signature verification must never run on the .tar.gz bytes themselves.
     let (bin_path, extracted_tmp) = if is_tar_gz_url(url) {
         // Unique path; extract opens with create_new (O_EXCL) + mode 0600.
-        let extracted = private_temp_path("madmail-update-bin");
+        let extracted = private_temp_path("madmail-update-bin", "");
         if let Err(e) = extract_binary_from_tar_gz(&download_path, &extracted) {
             cleanup_download();
             let _ = fs::remove_file(&extracted);
@@ -556,13 +599,13 @@ fn handle_update_url(url: &str, args: &Args, accept_unsafe_https: bool) -> Resul
     };
 
     // Traditional upgrade path (identical to local-path upgrades).
-    let result = perform_upgrade(&bin_path, args);
+    let result = perform_upgrade(&bin_path, args, false);
     if extracted_tmp {
         let _ = fs::remove_file(&bin_path);
     } else {
         let _ = fs::remove_file(&download_path);
     }
-    result
+    result.map(|_| ())
 }
 
 fn systemd_service_name() -> String {
@@ -677,7 +720,7 @@ fn heal_live_exec_paths(paths: &[&Path]) {
 ///
 /// Catches wrong-variant installs (default glibc build on older distros) **before**
 /// services are stopped or the live binary is replaced. Signature verification must
-/// already have passed — we only exec trusted, signed bytes.
+/// already have passed or the local candidate must have been explicitly approved.
 /// Host preflight for live archives under the version tree (`versions use`).
 ///
 /// Uses installed exec mode (`0755` on Unix) so a successful switch does not leave
@@ -696,7 +739,12 @@ fn capture_version_id(new_bin: &Path) -> String {
     }
 }
 
-fn install_into_version_tree(src: &Path, version_id: &str, root: &Path) -> Result<()> {
+fn install_into_version_tree(
+    src: &Path,
+    version_id: &str,
+    root: &Path,
+    signature_ok: bool,
+) -> Result<()> {
     use crate::version_manager::{install_candidate, VersionMeta};
     let meta = VersionMeta {
         version: version_id.to_string(),
@@ -706,7 +754,7 @@ fn install_into_version_tree(src: &Path, version_id: &str, root: &Path) -> Resul
         sha256: None,
         variant: None,
         os: Some(std::env::consts::OS.to_string()),
-        signature_ok: Some(true),
+        signature_ok: Some(signature_ok),
     };
     install_candidate(root, version_id, src, meta)?;
     Ok(())
@@ -1043,9 +1091,16 @@ fn assess_after_start(
 /// - Host preflight (`new_bin version`) runs **before** services stop / activate.
 /// - Versioned path: previous version remains on disk; rollback flips the pointer.
 /// - Legacy path: live binary is copied to `*.prev` before replace.
-pub fn perform_upgrade(new_bin_path: &Path, args: &Args) -> Result<()> {
-    eprintln!("🔍 Verifying digital signature...");
-    match verify_signature(new_bin_path)? {
+fn perform_upgrade(new_bin_path: &Path, args: &Args, approve_unverified: bool) -> Result<bool> {
+    if !approve_unverified {
+        eprintln!("🔍 Verifying digital signature...");
+    }
+    let signature_ok = verify_signature(new_bin_path)?;
+    match signature_ok {
+        false if approve_unverified => {
+            eprintln!("WARNING: SIGNATURE UNVERIFIED");
+            eprintln!("Proceeding with the explicitly approved local binary.");
+        }
         true => eprintln!("✅ Signature verification successful."),
         false => {
             return Err(ChatmailError::config(
@@ -1059,6 +1114,16 @@ pub fn perform_upgrade(new_bin_path: &Path, args: &Args) -> Result<()> {
 
     // Capture version id for the version tree (TDD 24).
     let version_id = capture_version_id(new_bin_path);
+    // Keep approved builds out of signed version slots, including the rollback target.
+    let version_id = if signature_ok {
+        version_id
+    } else {
+        let staging_id = new_bin_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| ChatmailError::config("invalid approved staging filename"))?;
+        format!("{version_id}-{staging_id}")
+    };
 
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
@@ -1073,13 +1138,14 @@ pub fn perform_upgrade(new_bin_path: &Path, args: &Args) -> Result<()> {
     // Prefer version-tree install + pointer flip (no write into versions/<old>/).
     // Probe install root while services are still up; only stop after a successful
     // archive write so a non-writable tree falls back to legacy cleanly.
-    match install_into_version_tree(new_bin_path, &version_id, &vroot) {
+    match install_into_version_tree(new_bin_path, &version_id, &vroot, signature_ok) {
         Ok(()) => {
             eprintln!(
                 "📦 Installed candidate under {}/versions/{version_id}/",
                 vroot.display()
             );
-            return finish_versioned_upgrade(&version_id, &vroot, &stable, args);
+            finish_versioned_upgrade(&version_id, &vroot, &stable, args)?;
+            return Ok(signature_ok);
         }
         Err(e) => {
             eprintln!(
@@ -1089,7 +1155,8 @@ pub fn perform_upgrade(new_bin_path: &Path, args: &Args) -> Result<()> {
         }
     }
 
-    perform_upgrade_legacy_inplace(new_bin_path, &vroot, args)
+    perform_upgrade_legacy_inplace(new_bin_path, &vroot, args)?;
+    Ok(signature_ok)
 }
 
 /// Stop services, flip active pointer, smoke, start services (candidate already archived).
@@ -1344,7 +1411,7 @@ fn apply_versioned_install_and_activate(
     vroot: &Path,
     stable: &Path,
 ) -> Result<Option<String>> {
-    install_into_version_tree(new_bin_path, version_id, vroot)?;
+    install_into_version_tree(new_bin_path, version_id, vroot, true)?;
     activate_versioned_install(version_id, vroot, stable)
 }
 
@@ -1913,8 +1980,48 @@ mod tests {
     }
 
     #[test]
+    fn approve_unverified_rejects_download_inputs() {
+        for input in [
+            "latest",
+            "LATEST",
+            "https://example.com/madmail",
+            "http://example.com/madmail",
+        ] {
+            let err = upgrade_command(input, &test_args(), false, true).unwrap_err();
+            assert!(
+                err.to_string().contains("requires a local binary path"),
+                "{err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_local_candidate_reaches_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("madmail");
+        let probe = dir.path().join("preflight-ran");
+        fs::write(
+            &candidate,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit 1\n",
+                probe.display()
+            ),
+        )
+        .unwrap();
+
+        let input = candidate.to_str().unwrap();
+        let err = upgrade_command(input, &test_args(), false, false).unwrap_err();
+        assert!(err.to_string().contains("INVALID SIGNATURE"), "{err}");
+        assert!(!probe.exists());
+
+        assert!(upgrade_command(input, &test_args(), false, true).is_err());
+        assert_eq!(fs::read_to_string(probe).unwrap(), "version");
+    }
+
+    #[test]
     fn upgrade_command_requires_input() {
-        let err = upgrade_command("  ", &test_args(), false).unwrap_err();
+        let err = upgrade_command("  ", &test_args(), false, false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("PATH") || msg.contains("required") || msg.contains("latest"),
@@ -1928,7 +2035,7 @@ mod tests {
         assert!(url.starts_with("https://github.com/themadorg/madmail/releases/latest/download/"));
         assert!(url.contains("madmail"));
         // Keyword is handled before local-path open; empty/whitespace still rejected.
-        assert!(upgrade_command("  ", &test_args(), false).is_err());
+        assert!(upgrade_command("  ", &test_args(), false, false).is_err());
     }
 
     #[test]
@@ -1955,7 +2062,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        install_into_version_tree(&src, "1.2.3", &root).unwrap();
+        install_into_version_tree(&src, "1.2.3", &root, true).unwrap();
         let bin = crate::version_manager::version_binary_path(&root, "1.2.3");
         assert!(bin.is_file());
         let meta = crate::version_manager::read_meta(&root, "1.2.3")
@@ -1964,6 +2071,13 @@ mod tests {
         assert_eq!(meta.version, "1.2.3");
         assert_eq!(meta.signature_ok, Some(true));
         assert_eq!(meta.source.as_deref(), Some("upgrade"));
+
+        let approved_id = "1.2.3-madmail-approved-1-2";
+        install_into_version_tree(&src, approved_id, &root, false).unwrap();
+        let approved_meta = crate::version_manager::read_meta(&root, approved_id)
+            .unwrap()
+            .expect("approved meta");
+        assert_eq!(approved_meta.signature_ok, Some(false));
     }
 
     fn write_version_script(path: &Path, version: &str, marker: &str) {
@@ -2221,7 +2335,7 @@ mod tests {
 
         // Install into tree and confirm signature still verifies on archived copy.
         let root = dir.path().join("root");
-        install_into_version_tree(&bin, "0.0.1", &root).unwrap();
+        install_into_version_tree(&bin, "0.0.1", &root, true).unwrap();
         let archived = crate::version_manager::version_binary_path(&root, "0.0.1");
         assert!(verify_signature(&archived).unwrap());
     }
@@ -2229,8 +2343,13 @@ mod tests {
     #[test]
     fn upgrade_command_rejects_zip_url_without_download() {
         // Must fail before any network I/O.
-        let err =
-            upgrade_command("https://example.com/madmail.zip", &test_args(), false).unwrap_err();
+        let err = upgrade_command(
+            "https://example.com/madmail.zip",
+            &test_args(),
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("unsupported archive format"),
             "got: {err}"
@@ -2239,8 +2358,13 @@ mod tests {
 
     #[test]
     fn upgrade_command_rejects_tar_bz2_url_without_download() {
-        let err = upgrade_command("https://example.com/madmail.tar.bz2", &test_args(), false)
-            .unwrap_err();
+        let err = upgrade_command(
+            "https://example.com/madmail.tar.bz2",
+            &test_args(),
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("unsupported archive format"),
             "got: {err}"
@@ -2363,7 +2487,7 @@ mod tests {
         let body = fs::read(&archive).unwrap();
         let (url, server) = serve_once(body);
 
-        let err = upgrade_command(&url, &test_args(), false).unwrap_err();
+        let err = upgrade_command(&url, &test_args(), false, false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("INVALID SIGNATURE"),
@@ -2394,7 +2518,7 @@ mod tests {
         ready_rx.recv().unwrap();
         let url = format!("http://{addr}/madmail");
 
-        let err = upgrade_command(&url, &test_args(), false).unwrap_err();
+        let err = upgrade_command(&url, &test_args(), false, false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("INVALID SIGNATURE"),
@@ -2409,7 +2533,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("madmail-signed");
         fs::write(&bin, vec![b'L'; 128]).unwrap();
-        let err = upgrade_command(bin.to_str().unwrap(), &test_args(), false).unwrap_err();
+        let err = upgrade_command(bin.to_str().unwrap(), &test_args(), false, false).unwrap_err();
         assert!(err.to_string().contains("INVALID SIGNATURE"), "got: {err}");
     }
 
@@ -2463,7 +2587,7 @@ mod tests {
         // Full URL pipeline: download .tar.gz → extract → perform_upgrade verify + preflight.
         let body = fs::read(&archive).unwrap();
         let (url, server) = serve_once(body);
-        let err = upgrade_command(&url, &test_args(), false).unwrap_err();
+        let err = upgrade_command(&url, &test_args(), false, false).unwrap_err();
         let msg = err.to_string();
         // Signature + preflight OK; non-root should fail before replace (or root-only env).
         assert!(
@@ -2491,7 +2615,7 @@ mod tests {
         sign_with_official_key(&payload, &key_path);
         assert!(verify_signature(&payload).unwrap());
 
-        let err = perform_upgrade(&payload, &test_args()).unwrap_err();
+        let err = perform_upgrade(&payload, &test_args(), false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("preflight")
@@ -2657,7 +2781,7 @@ httpd.handle_request()
             eprintln!("skip: openssl/python HTTPS harness unavailable");
             return;
         };
-        let err = upgrade_command(&url, &test_args(), false).unwrap_err();
+        let err = upgrade_command(&url, &test_args(), false, false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("--accept-unsafe-https")
@@ -2677,7 +2801,7 @@ httpd.handle_request()
             eprintln!("skip: openssl/python HTTPS harness unavailable");
             return;
         };
-        let err = upgrade_command(&url, &test_args(), true).unwrap_err();
+        let err = upgrade_command(&url, &test_args(), true, false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("INVALID SIGNATURE"),
