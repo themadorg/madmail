@@ -1,3 +1,11 @@
+# [2.47.8](https://github.com/themadorg/madmail/compare/v2.47.7-unstable...v2.47.8-unstable) (2026-12-10)
+
+### Bug Fixes
+
+* **delivery:** accept P-384 certificates on outbound SMTP STARTTLS ([3825267](https://github.com/themadorg/madmail/commit/3825267dda47c1510d14af7efbf3dd78c766e961))
+* **pgp:** allow bounces with a null envelope sender ([2b4080f](https://github.com/themadorg/madmail/commit/2b4080f1e0eaed52fd78a4d63502759c3cfb6f3d))
+* **smtp:** accept RCPT after a null reverse-path ([c1692b3](https://github.com/themadorg/madmail/commit/c1692b3700d8146c03a8c5b9e1078d360e941331))
+
 # [2.47.7](https://github.com/themadorg/madmail/compare/v2.47.6-unstable...v2.47.7-unstable) (2026-12-07)
 
 ### Bug Fixes
