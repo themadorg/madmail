@@ -1,3 +1,9 @@
+# [2.48.0](https://github.com/themadorg/madmail/compare/v2.47.8-unstable...v2.48.0-unstable) (2026-12-10)
+
+### Features
+
+* **upgrade:** add --approve-unverified for local binaries ([28a7199](https://github.com/themadorg/madmail/commit/28a7199a104147a1c23d8f40d59c0a3333704a9f))
+
 # [2.47.8](https://github.com/themadorg/madmail/compare/v2.47.7-unstable...v2.47.8-unstable) (2026-12-10)
 
 ### Bug Fixes
