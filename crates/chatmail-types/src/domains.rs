@@ -161,4 +161,18 @@ mod tests {
         assert!(validate_login_domain("x@1.1.1.1", "[1.1.1.1]").is_ok());
         assert!(validate_login_domain("x@wrong.com", "[1.1.1.1]").is_err());
     }
+
+    #[test]
+    fn login_domain_rejects_malformed_usernames() {
+        assert!(validate_login_domain("anything", "").is_ok());
+        for (user, want) in [
+            ("a%40b@example.org", "URL-encoded"),
+            ("no-at-sign", "expected localpart@domain"),
+            ("@example.org", "empty localpart"),
+        ] {
+            let err = validate_login_domain(user, "example.org").unwrap_err();
+            assert!(err.contains(want), "{user}: {err}");
+        }
+        assert!(!address_is_local("no-at-sign", &["example.org".into()]));
+    }
 }

@@ -225,4 +225,29 @@ BCsnj4xR6GA3R0A=\n\
         let cfg = load_server_config(cert.path(), key.path()).expect("plain config must load");
         assert!(cfg.alpn_protocols.is_empty());
     }
+
+    #[test]
+    fn missing_empty_and_bad_pem_files_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        let err = load_server_config(&cert, &key).err().unwrap().to_string();
+        assert!(err.contains("open TLS certificate"), "{err}");
+        std::fs::write(&cert, "").unwrap();
+        let err = load_server_config(&cert, &key).err().unwrap().to_string();
+        assert!(err.contains("no certificates in"), "{err}");
+
+        let rc = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(&cert, rc.cert.pem()).unwrap();
+        let err = load_server_config(&cert, &key).err().unwrap().to_string();
+        assert!(err.contains("open TLS private key"), "{err}");
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nnot base64!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        assert!(load_server_config(&cert, &key).is_err());
+        std::fs::write(&key, rc.key_pair.serialize_pem()).unwrap();
+        load_server_config(&cert, &key).unwrap();
+    }
 }

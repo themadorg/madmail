@@ -222,4 +222,68 @@ mod tests {
         assert!(!r.token_present);
         assert!(r.admin_url.contains("127.0.0.1"));
     }
+
+    #[test]
+    fn state_labels() {
+        assert_eq!(ServiceState::Running.as_str(), "Running");
+        assert_eq!(ServiceState::Stopped.as_str(), "Stopped");
+        assert_eq!(ServiceState::NotInstalled.as_str(), "NotInstalled");
+        assert_eq!(ServiceState::Unavailable.as_str(), "Unavailable");
+        assert_eq!(
+            ServiceState::Unknown("activating".into()).as_str(),
+            "activating"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_actions_run_madmail_with_config_and_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv");
+        let fake = dir.path().join("madmail");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {}\n[ \"$6\" = stop ] && exit 3\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = dir.path().join("m.conf");
+        let state = dir.path().join("state");
+
+        run_madmail_service(&fake, &cfg, &state, "start").unwrap();
+        let argv = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            argv.trim(),
+            format!(
+                "--config {} --state-dir {} service start",
+                cfg.display(),
+                state.display()
+            )
+        );
+        let err = run_madmail_service(&fake, &cfg, &state, "stop").unwrap_err();
+        assert!(err.contains("madmail service stop exit Some(3)"), "{err}");
+        let err =
+            run_madmail_service(&dir.path().join("missing"), &cfg, &state, "start").unwrap_err();
+        assert!(err.contains("spawn madmail"), "{err}");
+    }
+
+    #[test]
+    fn smoke_report_reads_the_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("admin_token"), "tok\n").unwrap();
+        let r = smoke_report(
+            &dir.path().join("none.conf"),
+            dir.path(),
+            "madmail-test-unit",
+        );
+        assert!(!r.config_exists);
+        assert!(r.state_exists);
+        assert!(r.token_present);
+        assert_eq!(r.admin_url, "http://127.0.0.1:8080/api/admin");
+        print_smoke_report(&r);
+    }
 }

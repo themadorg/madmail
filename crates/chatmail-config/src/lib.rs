@@ -584,4 +584,47 @@ mod tests {
         assert_eq!(r.min, 49152);
         assert_eq!(r.max, 65535);
     }
+
+    #[test]
+    fn accessors_and_derived_values() {
+        let mut cfg = AppConfig::default();
+        let state = std::path::Path::new("/var/lib/madmail");
+        assert_eq!(cfg.sharing_db_path(state), state.join("sharing.db"));
+        cfg.sharing_dsn = Some("share/contacts.db".into());
+        assert_eq!(cfg.sharing_db_path(state), state.join("share/contacts.db"));
+        cfg.sharing_dsn = Some("/srv/contacts.db".into());
+        assert_eq!(
+            cfg.sharing_db_path(state),
+            std::path::PathBuf::from("/srv/contacts.db")
+        );
+
+        assert_eq!(cfg.smtp_addr(), None);
+        cfg.smtp_listen = Some("0.0.0.0:25".into());
+        assert_eq!(cfg.smtp_addr(), Some("0.0.0.0:25"));
+        cfg.submission_listen = Some("0.0.0.0:587".into());
+        assert_eq!(cfg.smtp_addr(), Some("0.0.0.0:587"));
+        cfg.imap_listen = Some("0.0.0.0:143".into());
+        assert_eq!(cfg.imap_addr(), Some("0.0.0.0:143"));
+        cfg.http_listen = Some("0.0.0.0:80".into());
+        assert_eq!(cfg.http_addr(), Some("0.0.0.0:80"));
+
+        assert!(!cfg.turn_configured());
+        cfg.turn_enable = true;
+        assert!(!cfg.turn_configured());
+        cfg.turn_secret = Some(String::new());
+        assert!(!cfg.turn_configured());
+        cfg.turn_secret = Some("s3cret".into());
+        assert!(cfg.turn_configured());
+
+        assert_eq!(
+            cfg.effective_acme_email("[203.0.113.1]"),
+            "admin@203.0.113.1"
+        );
+        cfg.acme_email = Some(String::new());
+        assert_eq!(cfg.effective_acme_email("example.org"), "admin@example.org");
+        cfg.acme_email = Some("ops@example.org".into());
+        assert_eq!(cfg.effective_acme_email("example.org"), "ops@example.org");
+
+        let _ = default_state_dir();
+    }
 }
