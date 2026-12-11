@@ -193,3 +193,36 @@ pub async fn queue(st: &AdminState, method: &str, body: &Value) -> AdminResult {
         other => Err((400, format!("unknown action: {other}"))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_retention;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_retention_accepts_units_and_bare_seconds() {
+        assert_eq!(parse_retention("72h"), Ok(Duration::from_secs(72 * 3600)));
+        assert_eq!(parse_retention(" 1 h "), Ok(Duration::from_secs(3600)));
+        assert_eq!(parse_retention("15m"), Ok(Duration::from_secs(15 * 60)));
+        assert_eq!(parse_retention("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_retention("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_retention("0h"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn parse_retention_rejects_empty_and_malformed_values() {
+        assert!(parse_retention("")
+            .unwrap_err()
+            .contains("retention is required"));
+        assert!(parse_retention("   ")
+            .unwrap_err()
+            .contains("retention is required"));
+        for bad in ["xh", "-1m", "1.5s", "1d", "abc"] {
+            let err = parse_retention(bad).unwrap_err();
+            assert!(
+                err.starts_with("invalid retention:"),
+                "{bad:?} gave {err:?}"
+            );
+        }
+    }
+}

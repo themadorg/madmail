@@ -1732,3 +1732,923 @@ async fn admin_web_path_overlap_uses_file_api_path() {
         Some("/dashboard")
     );
 }
+
+/// `/admin/queue`: every action against real maildir and outbound-queue files.
+mod queue {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use serde_json::{json, Value};
+
+    use super::test_state;
+    use crate::resources;
+    use crate::AdminState;
+    use chatmail_config::AppConfig;
+
+    const TOKEN: &str = "secret-token-01234567890123456789012345678901";
+
+    /// Write `mail/{user}/{sub}/{name}` and optionally backdate its mtime.
+    fn put_mail(state: &Path, user: &str, sub: &str, name: &str, age: Option<Duration>) -> PathBuf {
+        let dir = state.join("mail").join(user).join(sub);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"Subject: t\r\n\r\nbody\r\n").unwrap();
+        if let Some(age) = age {
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(SystemTime::now() - age).unwrap();
+        }
+        path
+    }
+
+    async fn post(st: &AdminState, body: Value) -> Result<Value, (u16, String)> {
+        resources::dispatch(st, "POST", "/admin/queue", &body)
+            .await
+            .map(|(status, body)| {
+                assert_eq!(status, 200);
+                body.expect("queue responses carry a body")
+            })
+    }
+
+    #[tokio::test]
+    async fn rejects_non_post_methods() {
+        let (st, _dir) = test_state(TOKEN, AppConfig::default()).await;
+        for method in ["GET", "PUT", "DELETE"] {
+            let err = resources::dispatch(&st, method, "/admin/queue", &json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, 405, "{method}");
+            assert!(err.1.contains("use POST"), "{}", err.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_body_and_unknown_action() {
+        let (st, _dir) = test_state(TOKEN, AppConfig::default()).await;
+
+        let err = post(&st, json!({})).await.unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1.starts_with("invalid request body"), "{}", err.1);
+
+        let err = post(&st, json!({"action": 7})).await.unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let err = post(&st, json!({"action": "drop_tables"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err, (400, "unknown action: drop_tables".into()));
+    }
+
+    #[tokio::test]
+    async fn actions_on_empty_storage_delete_nothing() {
+        let (st, _dir) = test_state(TOKEN, AppConfig::default()).await;
+        for body in [
+            json!({"action": "purge_user", "username": "alice@example.org"}),
+            json!({"action": "purge_all"}),
+            json!({"action": "purge_read"}),
+            json!({"action": "purge_read_blobs"}),
+            json!({"action": "purge_older", "retention": "1h"}),
+            json!({"action": "purge_blobs"}),
+            json!({"action": "purge_blobs_older", "retention": "1h"}),
+            json!({"action": "purge_queue"}),
+        ] {
+            let out = post(&st, body.clone()).await.unwrap();
+            assert_eq!(out["deleted"], 0, "{body}");
+            assert_eq!(out["action"], body["action"], "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_user_requires_username_and_only_touches_that_user() {
+        let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+        let root = dir.path();
+
+        for body in [
+            json!({"action": "purge_user"}),
+            json!({"action": "purge_user", "username": "   "}),
+        ] {
+            let err = post(&st, body).await.unwrap_err();
+            assert_eq!(err, (400, "username is required for purge_user".into()));
+        }
+
+        let a1 = put_mail(root, "alice@example.org", "new", "1", None);
+        let a2 = put_mail(root, "alice@example.org", "cur", "2:2,S", None);
+        let a3 = put_mail(root, "alice@example.org/Sent", "cur", "3:2,S", None);
+        let b1 = put_mail(root, "bob@example.org", "new", "1", None);
+
+        let out = post(
+            &st,
+            json!({"action": "purge_user", "username": "alice@example.org"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["deleted"], 3);
+        assert_eq!(out["message"], "purged messages for user alice@example.org");
+        assert!(!a1.exists() && !a2.exists() && !a3.exists());
+        assert!(b1.exists(), "other users' mail must survive");
+    }
+
+    #[tokio::test]
+    async fn purge_read_removes_only_cur_messages() {
+        let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+        let root = dir.path();
+        let unread = put_mail(root, "alice@example.org", "new", "1", None);
+        let seen_a = put_mail(root, "alice@example.org", "cur", "2:2,S", None);
+        let seen_b = put_mail(root, "bob@example.org", "cur", "3:2,S", None);
+
+        let out = post(&st, json!({"action": "purge_read_blobs"}))
+            .await
+            .unwrap();
+        assert_eq!(out["action"], "purge_read_blobs");
+        assert_eq!(out["deleted"], 2);
+        assert!(unread.exists());
+        assert!(!seen_a.exists() && !seen_b.exists());
+    }
+
+    #[tokio::test]
+    async fn purge_older_validates_retention_and_prunes_old_unread_only() {
+        let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+        let root = dir.path();
+
+        let err = post(&st, json!({"action": "purge_older"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("retention is required"), "{}", err.1);
+        let err = post(&st, json!({"action": "purge_older", "retention": "soon"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1.starts_with("invalid retention"), "{}", err.1);
+        let err = post(&st, json!({"action": "purge_older", "retention": "0m"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err, (400, "retention must be positive".into()));
+
+        let day = Duration::from_secs(24 * 3600);
+        let old_unread = put_mail(root, "alice@example.org", "new", "1", Some(day));
+        let fresh_unread = put_mail(root, "alice@example.org", "new", "2", None);
+        let old_seen = put_mail(root, "alice@example.org", "cur", "3:2,S", Some(day));
+
+        let out = post(&st, json!({"action": "purge_older", "retention": "1h"}))
+            .await
+            .unwrap();
+        assert_eq!(out["deleted"], 1);
+        assert!(!old_unread.exists());
+        assert!(fresh_unread.exists());
+        assert!(old_seen.exists(), "seen mail is not pruned by purge_older");
+    }
+
+    #[tokio::test]
+    async fn purge_all_and_purge_blobs_empty_every_maildir() {
+        for action in ["purge_all", "purge_blobs"] {
+            let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+            let root = dir.path();
+            let files = [
+                put_mail(root, "alice@example.org", "new", "1", None),
+                put_mail(root, "alice@example.org", "cur", "2:2,S", None),
+                put_mail(root, "bob@example.org", "tmp", "3", None),
+            ];
+            // Files outside new/cur/tmp are not message blobs.
+            let stray = root
+                .join("mail")
+                .join("alice@example.org")
+                .join("dovecot-uidlist");
+            std::fs::write(&stray, b"keep").unwrap();
+
+            let out = post(&st, json!({"action": action})).await.unwrap();
+            assert_eq!(out["action"], action);
+            assert_eq!(out["deleted"], 3, "{action}");
+            assert!(files.iter().all(|f| !f.exists()), "{action}");
+            assert!(stray.exists(), "{action}");
+            if action == "purge_blobs" {
+                let msg = out["message"].as_str().unwrap();
+                assert!(msg.starts_with("deleted 3 entries from "), "{msg}");
+                assert!(msg.ends_with("mail"), "{msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_blobs_older_validates_retention_and_keeps_fresh_blobs() {
+        let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+        let root = dir.path();
+
+        let err = post(&st, json!({"action": "purge_blobs_older", "retention": ""}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        let err = post(
+            &st,
+            json!({"action": "purge_blobs_older", "retention": "0"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, (400, "retention must be positive".into()));
+
+        let week = Duration::from_secs(7 * 24 * 3600);
+        let old_new = put_mail(root, "alice@example.org", "new", "1", Some(week));
+        let old_cur = put_mail(root, "bob@example.org", "cur", "2:2,S", Some(week));
+        let fresh = put_mail(root, "alice@example.org", "cur", "3:2,S", None);
+
+        let out = post(
+            &st,
+            json!({"action": "purge_blobs_older", "retention": "72h"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["deleted"], 2);
+        let msg = out["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with("deleted 2 entries older than 259200s from "),
+            "{msg}"
+        );
+        assert!(!old_new.exists() && !old_cur.exists());
+        assert!(fresh.exists());
+    }
+
+    #[tokio::test]
+    async fn purge_queue_removes_outbound_entries_but_not_mailboxes() {
+        let (st, dir) = test_state(TOKEN, AppConfig::default()).await;
+        let root = dir.path();
+        let mailbox = put_mail(root, "alice@example.org", "new", "1", None);
+
+        let queue = chatmail_delivery::QueueStore::new(root.join("remote_queue"));
+        queue.ensure_dir().await.unwrap();
+        for id in ["q1", "q2"] {
+            queue
+                .write_new(id, "alice@example.org", "bob@remote.example", b"hi", 0)
+                .await
+                .unwrap();
+        }
+
+        let out = post(&st, json!({"action": "purge_queue"})).await.unwrap();
+        assert_eq!(out["deleted"], 2);
+        assert_eq!(out["message"], "removed 2 outbound queue entries");
+        let again = post(&st, json!({"action": "purge_queue"})).await.unwrap();
+        assert_eq!(again["deleted"], 0);
+        assert!(mailbox.exists(), "purge_queue must not touch mail storage");
+    }
+}
+
+/// Admin resources that had no direct tests: the CRUD lists, account bulk
+/// actions, registration toggles, and the reload request paths.
+mod resource_tour {
+    use super::*;
+    use serde_json::Value;
+
+    async fn st() -> (AdminState, TempDir) {
+        test_state("tok", AppConfig::default()).await
+    }
+
+    async fn call(st: &AdminState, method: &str, path: &str, body: Value) -> Value {
+        let (status, body) = resources::dispatch(st, method, path, &body)
+            .await
+            .unwrap_or_else(|e| panic!("{method} {path}: {e:?}"));
+        assert!((200..300).contains(&status), "{method} {path}: {status}");
+        body.unwrap_or(Value::Null)
+    }
+
+    async fn err(st: &AdminState, method: &str, path: &str, body: Value) -> (u16, String) {
+        match resources::dispatch(st, method, path, &body).await {
+            Ok(ok) => panic!("{method} {path} unexpectedly succeeded: {ok:?}"),
+            Err(e) => e,
+        }
+    }
+
+    #[tokio::test]
+    async fn blocklist_block_list_unblock_and_bulk() {
+        let (st, _d) = st().await;
+        let body = call(&st, "GET", "/admin/blocklist", json!({})).await;
+        assert_eq!(body["total"], 0);
+
+        let body = call(
+            &st,
+            "POST",
+            "/admin/blocklist",
+            json!({"username": " Spammer@Example.org "}),
+        )
+        .await;
+        assert_eq!(body["blocked"], "spammer@example.org");
+        call(
+            &st,
+            "POST",
+            "/admin/blocklist",
+            json!({"username": "abuser@example.org", "reason": "abuse"}),
+        )
+        .await;
+        let body = call(&st, "GET", "/admin/blocklist", json!({})).await;
+        assert_eq!(body["total"], 2);
+        let reasons: Vec<_> = body["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["reason"].as_str().unwrap().to_string())
+            .collect();
+        assert!(reasons.contains(&"abuse".to_string()), "{reasons:?}");
+
+        let body = call(
+            &st,
+            "DELETE",
+            "/admin/blocklist",
+            json!({"username": "abuser@example.org"}),
+        )
+        .await;
+        assert_eq!(body["unblocked"], "abuser@example.org");
+
+        assert_eq!(
+            err(&st, "POST", "/admin/blocklist", json!({"username": ""}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "DELETE", "/admin/blocklist", json!({"username": ""}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(err(&st, "POST", "/admin/blocklist", json!({})).await.0, 400);
+        assert_eq!(
+            err(&st, "DELETE", "/admin/blocklist", json!(1)).await.0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PATCH", "/admin/blocklist", json!({"action": "nuke"}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PATCH", "/admin/blocklist", json!({})).await.0,
+            400
+        );
+        assert_eq!(err(&st, "PUT", "/admin/blocklist", json!({})).await.0, 405);
+
+        let body = call(
+            &st,
+            "PATCH",
+            "/admin/blocklist",
+            json!({"action": "delete_all"}),
+        )
+        .await;
+        assert_eq!(body["unblocked"], 1);
+        let body = call(&st, "GET", "/admin/blocklist", json!({})).await;
+        assert_eq!(body["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn quota_summary_per_user_set_and_reset() {
+        let (st, _d) = st().await;
+        call(&st, "POST", "/admin/accounts", json!({})).await;
+        let body = call(&st, "GET", "/admin/quota", json!({})).await;
+        assert_eq!(body["accounts_count"], 1);
+        assert_eq!(
+            body["default_quota_bytes"],
+            chatmail_config::DEFAULT_QUOTA_BYTES
+        );
+        // A non-object body falls back to the summary.
+        call(&st, "GET", "/admin/quota", json!("x")).await;
+
+        let body = call(
+            &st,
+            "PUT",
+            "/admin/quota",
+            json!({"username": "u@example.org", "max_bytes": 1234}),
+        )
+        .await;
+        assert_eq!(body["max_bytes"], 1234);
+        let body = call(
+            &st,
+            "GET",
+            "/admin/quota",
+            json!({"username": "u@example.org"}),
+        )
+        .await;
+        assert_eq!(body["max_bytes"], 1234);
+        assert_eq!(body["is_default"], false);
+
+        // Upsert, then a global default with an empty username.
+        call(
+            &st,
+            "PUT",
+            "/admin/quota",
+            json!({"username": "u@example.org", "max_bytes": 99}),
+        )
+        .await;
+        let body = call(&st, "PUT", "/admin/quota", json!({"max_bytes": 5000})).await;
+        assert_eq!(body["username"], settings_keys::GLOBAL_QUOTA_USERNAME);
+
+        let body = call(
+            &st,
+            "DELETE",
+            "/admin/quota",
+            json!({"username": "u@example.org"}),
+        )
+        .await;
+        assert_eq!(body["reset"], "u@example.org");
+        let body = call(
+            &st,
+            "GET",
+            "/admin/quota",
+            json!({"username": "u@example.org"}),
+        )
+        .await;
+        assert_eq!(body["is_default"], true);
+
+        assert_eq!(err(&st, "PUT", "/admin/quota", json!({})).await.0, 400);
+        assert_eq!(err(&st, "DELETE", "/admin/quota", json!(1)).await.0, 400);
+        assert_eq!(err(&st, "PATCH", "/admin/quota", json!({})).await.0, 405);
+    }
+
+    #[tokio::test]
+    async fn dns_overrides_crud() {
+        let (st, _d) = st().await;
+        assert_eq!(call(&st, "GET", "/admin/dns", json!({})).await["total"], 0);
+        let (status, _) = resources::dispatch(
+            &st,
+            "POST",
+            "/admin/dns",
+            &json!({"lookup_key": "partner.example", "target_host": "10.0.0.1", "comment": "lab"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 201);
+        // Upsert replaces the target.
+        call(
+            &st,
+            "POST",
+            "/admin/dns",
+            json!({"lookup_key": "partner.example", "target_host": "10.0.0.2"}),
+        )
+        .await;
+        let body = call(&st, "GET", "/admin/dns", json!({})).await;
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["overrides"][0]["target_host"], "10.0.0.2");
+        assert_eq!(body["overrides"][0]["comment"], "");
+
+        let body = call(
+            &st,
+            "DELETE",
+            "/admin/dns",
+            json!({"lookup_key": "partner.example"}),
+        )
+        .await;
+        assert_eq!(body["deleted"], "partner.example");
+        assert_eq!(call(&st, "GET", "/admin/dns", json!({})).await["total"], 0);
+
+        assert_eq!(err(&st, "POST", "/admin/dns", json!({})).await.0, 400);
+        assert_eq!(err(&st, "DELETE", "/admin/dns", json!({})).await.0, 400);
+        assert_eq!(err(&st, "PUT", "/admin/dns", json!({})).await.0, 405);
+    }
+
+    #[tokio::test]
+    async fn exchangers_crud() {
+        let (st, _d) = st().await;
+        assert_eq!(
+            call(&st, "GET", "/admin/exchangers", json!({})).await["total"],
+            0
+        );
+        let (status, _) = resources::dispatch(
+            &st,
+            "POST",
+            "/admin/exchangers",
+            &json!({"name": "ex1", "url": "https://ex.example/pull"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 201);
+        call(
+            &st,
+            "POST",
+            "/admin/exchangers",
+            json!({"name": "ex2", "url": "https://two.example", "poll_interval": 300}),
+        )
+        .await;
+        let body = call(&st, "GET", "/admin/exchangers", json!({})).await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["exchangers"][0]["name"], "ex1");
+        assert_eq!(body["exchangers"][0]["poll_interval"], 60);
+
+        call(
+            &st,
+            "PUT",
+            "/admin/exchangers",
+            json!({"name": "ex1", "enabled": false}),
+        )
+        .await;
+        call(
+            &st,
+            "PUT",
+            "/admin/exchangers",
+            json!({"name": "ex1", "url": "https://new.example", "poll_interval": 30}),
+        )
+        .await;
+        // Nothing to change is still a success.
+        call(&st, "PUT", "/admin/exchangers", json!({"name": "ex2"})).await;
+        let body = call(&st, "GET", "/admin/exchangers", json!({})).await;
+        let ex1 = &body["exchangers"][0];
+        assert_eq!(ex1["url"], "https://new.example");
+        assert_eq!(ex1["poll_interval"], 30);
+        assert!(
+            ex1["enabled"] == json!(false) || ex1["enabled"] == json!(0),
+            "{ex1}"
+        );
+
+        call(&st, "DELETE", "/admin/exchangers", json!({"name": "ex1"})).await;
+        assert_eq!(
+            call(&st, "GET", "/admin/exchangers", json!({})).await["total"],
+            1
+        );
+        assert_eq!(
+            err(&st, "POST", "/admin/exchangers", json!({})).await.0,
+            400
+        );
+        assert_eq!(err(&st, "PUT", "/admin/exchangers", json!({})).await.0, 400);
+        assert_eq!(
+            err(&st, "DELETE", "/admin/exchangers", json!({})).await.0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PATCH", "/admin/exchangers", json!({})).await.0,
+            405
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_create_list_export_import_and_delete() {
+        let (st, _d) = st().await;
+        let created = call(&st, "POST", "/admin/accounts", json!({})).await;
+        let email = created["email"]
+            .as_str()
+            .or_else(|| created["username"].as_str())
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_string();
+        assert!(email.ends_with("@example.org"), "{email}");
+
+        let list = call(&st, "GET", "/admin/accounts", json!({})).await;
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["accounts"][0]["username"], email.as_str());
+
+        let export = call(&st, "PATCH", "/admin/accounts", json!({"action": "export"})).await;
+        assert_eq!(export["total"], 1);
+        let hash = export["users"][0]["hash"].as_str().unwrap().to_string();
+        assert!(!hash.is_empty());
+
+        // Import: an existing user, a fresh password, a hash, and bad entries.
+        chatmail_db::blocklist::block_user(&st.pool, "banned@example.org", "x")
+            .await
+            .unwrap();
+        let import = call(
+            &st,
+            "PATCH",
+            "/admin/accounts",
+            json!({"action": "import", "users": [
+                {"username": email, "hash": hash},
+                {"username": "fresh@example.org", "password": "longpassword1"},
+                {"username": "hashed@example.org", "hash": hash},
+                {"username": "random@example.org"},
+                {"username": ""},
+                {"username": "not a user"},
+                {"username": "banned@example.org", "password": "longpassword1"},
+                {"username": "weird@example.org", "hash": "md5:abc"},
+                {"username": "postmaster@example.org", "password": "longpassword1"},
+            ]}),
+        )
+        .await;
+        assert_eq!(import["imported"], 3, "{import}");
+        assert!(import["skipped"].as_i64().unwrap() >= 4, "{import}");
+        let errors = import["errors"].to_string();
+        assert!(errors.contains("blocklisted"), "{errors}");
+        assert!(errors.contains("unsupported password hash"), "{errors}");
+
+        assert_eq!(
+            err(
+                &st,
+                "PATCH",
+                "/admin/accounts",
+                json!({"action": "import", "users": []})
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PATCH", "/admin/accounts", json!({"action": "zap"}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(err(&st, "PATCH", "/admin/accounts", json!({})).await.0, 400);
+
+        // Delete one account: its mail goes and the name is blocklisted.
+        let maildir = st.app.mailbox_store.maildir_for_user("fresh@example.org");
+        std::fs::create_dir_all(maildir.root.join("new")).unwrap();
+        let body = call(
+            &st,
+            "DELETE",
+            "/admin/accounts",
+            json!({"username": "fresh@example.org"}),
+        )
+        .await;
+        assert_eq!(body["deleted"], "fresh@example.org");
+        assert!(!maildir.root.exists());
+        assert!(
+            chatmail_db::blocklist::is_blocked(&st.pool, "fresh@example.org")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            err(&st, "DELETE", "/admin/accounts", json!({"username": ""}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "DELETE", "/admin/accounts", json!({})).await.0,
+            400
+        );
+        assert_eq!(err(&st, "PUT", "/admin/accounts", json!({})).await.0, 405);
+
+        let body = call(
+            &st,
+            "PATCH",
+            "/admin/accounts",
+            json!({"action": "delete_all"}),
+        )
+        .await;
+        assert_eq!(body["deleted"], 3, "{body}");
+        assert_eq!(
+            call(&st, "GET", "/admin/accounts", json!({})).await["total"],
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_create_needs_a_mail_domain() {
+        let (mut st, _d) = st().await;
+        st.mail_domain.clear();
+        assert_eq!(err(&st, "POST", "/admin/accounts", json!({})).await.0, 503);
+    }
+
+    #[tokio::test]
+    async fn registration_and_jit_toggles() {
+        let (st, _d) = st().await;
+        let body = call(&st, "GET", "/admin/registration", json!({})).await;
+        assert!(body["status"] == "open" || body["status"] == "closed");
+        let body = call(
+            &st,
+            "POST",
+            "/admin/registration",
+            json!({"action": "close"}),
+        )
+        .await;
+        assert_eq!(body["status"], "closed");
+        assert_eq!(
+            call(&st, "GET", "/admin/registration", json!({})).await["status"],
+            "closed"
+        );
+        call(
+            &st,
+            "POST",
+            "/admin/registration",
+            json!({"action": "open"}),
+        )
+        .await;
+        assert_eq!(
+            call(&st, "GET", "/admin/registration", json!({})).await["status"],
+            "open"
+        );
+        assert_eq!(
+            err(&st, "POST", "/admin/registration", json!({"action": "x"}))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "POST", "/admin/registration", json!({})).await.0,
+            400
+        );
+        assert_eq!(
+            err(&st, "DELETE", "/admin/registration", json!({})).await.0,
+            405
+        );
+
+        let body = call(&st, "GET", "/admin/registration/jit", json!({})).await;
+        assert_eq!(body["status"], "enabled");
+        call(
+            &st,
+            "POST",
+            "/admin/registration/jit",
+            json!({"action": "disable"}),
+        )
+        .await;
+        assert_eq!(
+            call(&st, "GET", "/admin/registration/jit", json!({})).await["status"],
+            "disabled"
+        );
+        assert_eq!(
+            err(&st, "PUT", "/admin/registration/jit", json!({}))
+                .await
+                .0,
+            405
+        );
+    }
+
+    #[tokio::test]
+    async fn service_toggles_read_and_write() {
+        let (st, _d) = st().await;
+        for path in [
+            "/admin/services/turn",
+            "/admin/services/iroh",
+            "/admin/services/websocket_bridge",
+            "/admin/services/contact_sharing",
+            "/admin/services/auto_purge_seen",
+            "/admin/services/message_retention",
+            "/admin/services/webimap",
+            "/admin/services/websmtp",
+            "/admin/services/webmail_dev",
+            "/admin/services/http_proxy",
+        ] {
+            let before = call(&st, "GET", path, json!({})).await;
+            assert!(before.get("status").is_some(), "{path}: {before}");
+            let _ = resources::dispatch(&st, "POST", path, &json!({"action": "enable"})).await;
+            let _ = resources::dispatch(&st, "POST", path, &json!({"action": "disable"})).await;
+            let _ = resources::dispatch(&st, "POST", path, &json!({"action": "bogus"})).await;
+            let _ = resources::dispatch(&st, "DELETE", path, &json!({})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_restart_and_unknown_resource() {
+        let (st, _d) = st().await;
+        let body = call(&st, "GET", "/admin/storage", json!({})).await;
+        assert!(body.is_object(), "{body}");
+        let body = call(&st, "POST", "/admin/restart", json!({})).await;
+        assert_eq!(body["status"], "restarting");
+        assert_eq!(err(&st, "GET", "/admin/restart", json!({})).await.0, 405);
+        assert_eq!(err(&st, "POST", "/admin/storage", json!({})).await.0, 405);
+        assert_eq!(err(&st, "GET", "/admin/nope", json!({})).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn federation_rules_dismiss_and_servers() {
+        let (st, _d) = st().await;
+        assert_eq!(
+            call(&st, "GET", "/admin/federation/rules", json!({})).await["total"],
+            0
+        );
+        let body = call(
+            &st,
+            "POST",
+            "/admin/federation/rules",
+            json!({"domain": "bad.example"}),
+        )
+        .await;
+        assert_eq!(body["total"], 1);
+        let body = call(
+            &st,
+            "DELETE",
+            "/admin/federation/rules",
+            json!({"domain": "bad.example"}),
+        )
+        .await;
+        assert_eq!(body["remaining"], 0);
+        assert_eq!(
+            err(
+                &st,
+                "POST",
+                "/admin/federation/rules",
+                json!({"domain": " "})
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PUT", "/admin/federation/rules", json!({}))
+                .await
+                .0,
+            405
+        );
+
+        call(
+            &st,
+            "POST",
+            "/admin/federation/silent-dismiss",
+            json!({"domain": "noisy.example"}),
+        )
+        .await;
+        assert_eq!(
+            err(
+                &st,
+                "DELETE",
+                "/admin/federation/silent-dismiss",
+                json!({"domain": ""})
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            err(&st, "PUT", "/admin/federation/silent-dismiss", json!({}))
+                .await
+                .0,
+            405
+        );
+
+        let body = call(&st, "GET", "/admin/federation/servers", json!({})).await;
+        assert!(body.is_object(), "{body}");
+        assert_eq!(
+            err(&st, "POST", "/admin/federation/servers", json!({}))
+                .await
+                .0,
+            405
+        );
+    }
+
+    fn state_with_reload(st: AdminState, tx: Option<mpsc::Sender<ReloadRequest>>) -> AdminState {
+        AdminState::new(
+            st.pool.clone(),
+            st.app.clone(),
+            st.file_config.clone(),
+            st.state_dir.clone(),
+            st.mail_domain.clone(),
+            "tok".into(),
+            tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn reload_scopes_and_failure_modes() {
+        let (base, _d) = st().await;
+
+        // No reload channel.
+        let st = state_with_reload(base, None);
+        assert_eq!(err(&st, "POST", "/admin/reload", json!({})).await.0, 501);
+        assert_eq!(err(&st, "GET", "/admin/reload", json!({})).await.0, 405);
+        assert_eq!(
+            err(&st, "POST", "/admin/reload", json!({"scope": "galaxy"}))
+                .await
+                .0,
+            400
+        );
+
+        // Fire-and-forget for each scope spelling.
+        let (tx, mut rx) = mpsc::channel::<ReloadRequest>(8);
+        let st = state_with_reload(st, Some(tx));
+        for (scope, want) in [
+            (json!({}), ReloadScope::Full),
+            (json!({"scope": "full"}), ReloadScope::Full),
+            (json!({"scope": "http"}), ReloadScope::HttpRoutes),
+            (json!({"scope": "http_routes"}), ReloadScope::HttpRoutes),
+            (json!({"scope": " routes "}), ReloadScope::HttpRoutes),
+        ] {
+            let body = call(&st, "POST", "/admin/reload", scope).await;
+            assert_eq!(body["status"], "reloading");
+            let req = rx.recv().await.unwrap();
+            assert_eq!(req.scope, want);
+            assert!(req.done.is_none());
+        }
+
+        // A full queue reports 409; a closed channel 503.
+        let (tx, rx_full) = mpsc::channel::<ReloadRequest>(1);
+        tx.try_send(ReloadRequest {
+            scope: ReloadScope::Full,
+            done: None,
+        })
+        .unwrap();
+        let st = state_with_reload(st, Some(tx));
+        assert_eq!(err(&st, "POST", "/admin/reload", json!({})).await.0, 409);
+        drop(rx_full);
+        assert_eq!(err(&st, "POST", "/admin/reload", json!({})).await.0, 503);
+
+        // Waiting: success, failure, and a dropped completion.
+        let (tx, mut rx) = mpsc::channel::<ReloadRequest>(4);
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Some(req) = rx.recv().await {
+                let done = req.done.expect("wait=true sends a completion channel");
+                match n {
+                    0 => {
+                        let _ = done.send(Ok(()));
+                    }
+                    1 => {
+                        let _ =
+                            done.send(Err(chatmail_types::ChatmailError::config("bind failed")));
+                    }
+                    _ => drop(done),
+                }
+                n += 1;
+            }
+        });
+        let st = state_with_reload(st, Some(tx));
+        let body = call(&st, "POST", "/admin/reload", json!({"wait": true})).await;
+        assert_eq!(body["status"], "reloaded");
+        let (code, msg) = err(&st, "POST", "/admin/reload", json!({"wait": true})).await;
+        assert_eq!(code, 500);
+        assert!(msg.contains("bind failed"), "{msg}");
+        let (code, msg) = err(&st, "POST", "/admin/reload", json!({"wait": true})).await;
+        assert_eq!(code, 500);
+        assert!(msg.contains("without status"), "{msg}");
+    }
+}
