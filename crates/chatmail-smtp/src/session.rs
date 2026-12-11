@@ -939,6 +939,8 @@ mod tests {
                     || acc.contains("503 ")
                     || acc.contains("501 ")
                     || acc.contains("221 ")
+                    || acc.contains("502 ")
+                    || acc.contains("451 ")
                 {
                     break;
                 }
@@ -2501,5 +2503,96 @@ mod tests {
         smtp_write(&mut tls, "EHLO client.test").await;
         let ehlo = read_smtp_until(&mut tls, "250 OK").await;
         assert!(ehlo.contains("AUTH PLAIN"), "EHLO: {ehlo}");
+    }
+
+    fn tour_cfg(module: &'static str, require_auth: bool, tls: bool) -> SmtpSessionConfig {
+        SmtpSessionConfig {
+            hostname: "mx.test".into(),
+            primary_domain: "test".into(),
+            local_domains: vec!["test".into()],
+            jit_domain: None,
+            credential_policy: CredentialPolicy::default(),
+            require_auth,
+            module,
+            starttls_config: tls.then(|| loopback_tls_configs().0),
+        }
+    }
+
+    async fn tour(cfg: SmtpSessionConfig, script: &[&str]) -> String {
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let ctx = Arc::new(AppState::new(std::env::temp_dir(), pool.clone()));
+        smtp_dialog(cfg, pool, ctx, script).await
+    }
+
+    #[tokio::test]
+    async fn plaintext_commands_before_starttls() {
+        let t = tour(
+            tour_cfg("submission", true, true),
+            &[
+                "NOOP",
+                "EHLO c.test",
+                "AUTH PLAIN AGZvbwBiYXI=",
+                "VRFY x",
+                "",
+                "QUIT",
+            ],
+        )
+        .await;
+        assert!(t.contains("250 2.0.0 OK"), "{t}");
+        assert!(t.contains("250-STARTTLS"), "{t}");
+        assert!(
+            t.contains("530 5.7.0 Must issue a STARTTLS command first"),
+            "{t}"
+        );
+        assert!(t.contains("502 5.5.1 Command not implemented"), "{t}");
+        assert!(t.contains("221 2.0.0 Bye"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn command_order_and_unknown_commands() {
+        let t = tour(
+            tour_cfg("smtp", false, false),
+            &[
+                "MAIL FROM:<a@test>",
+                "EHLO c.test",
+                "STARTTLS",
+                "NOOP",
+                "XYZZY",
+                "MAIL FROM:<a@test> SIZE=lots",
+                "MAIL FROM:<a@test>",
+                "QUIT",
+            ],
+        )
+        .await;
+        assert!(t.contains("503 5.5.1 EHLO first"), "{t}");
+        assert!(t.contains("502 5.5.1 STARTTLS not available"), "{t}");
+        assert!(t.contains("250 2.0.0 OK"), "{t}");
+        assert!(t.contains("502 5.5.1 Command not implemented"), "{t}");
+        assert!(t.contains("501 5.5.4 Bad SIZE"), "{t}");
+        assert!(t.contains("221 2.0.0 Bye"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn bad_addresses_end_the_session() {
+        let t = tour(
+            tour_cfg("smtp", false, false),
+            &["EHLO c.test", "MAIL <a@test>"],
+        )
+        .await;
+        assert!(t.contains("501 5.5.4 Bad address"), "{t}");
+
+        let t = tour(
+            tour_cfg("smtp", false, false),
+            &["EHLO c.test", "MAIL FROM:<a@test>", "RCPT <b@test>"],
+        )
+        .await;
+        assert!(t.contains("501 5.5.4 Bad address"), "{t}");
+
+        let t = tour(
+            tour_cfg("submission", true, false),
+            &["EHLO c.test", "AUTH PLAIN !!!notbase64"],
+        )
+        .await;
+        assert!(!t.contains("235"), "{t}");
     }
 }
