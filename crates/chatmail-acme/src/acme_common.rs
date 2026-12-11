@@ -258,4 +258,16 @@ mod tests {
     fn prefer_public_ip_empty() {
         assert_eq!(prefer_public_ip_for_install(std::iter::empty()), None);
     }
+
+    #[test]
+    fn http01_listen_check_reports_a_busy_port() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap();
+        let err = ensure_http01_listen_available(&addr)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&addr.port().to_string()), "{err}");
+        drop(busy);
+        ensure_http01_listen_available(&addr).unwrap();
+    }
 }

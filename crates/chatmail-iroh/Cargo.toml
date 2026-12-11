@@ -9,3 +9,6 @@ description = "Embedded iroh-relay v0.35.0 for WebXDC realtime (Delta Chat core 
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

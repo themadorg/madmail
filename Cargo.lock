@@ -945,6 +945,7 @@ name = "chatmail-iroh"
 version = "2.48.0"
 dependencies = [
  "anyhow",
+ "tempfile",
  "tokio",
  "tracing",
 ]

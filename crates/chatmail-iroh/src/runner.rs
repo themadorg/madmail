@@ -187,3 +187,93 @@ impl Drop for IrohRelayHandle {
         let _ = self.child.start_kill();
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn stub(state_dir: &Path, body: &str) -> PathBuf {
+        let p = state_dir.join("iroh-relay");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn binary_in_state_dir_wins_over_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("CHATMAIL_IROH_RELAY_PATH").is_none() && !cfg!(embed_iroh) {
+            assert_eq!(
+                resolve_binary(dir.path()).unwrap(),
+                PathBuf::from("iroh-relay")
+            );
+        }
+        let p = stub(dir.path(), "exit 0");
+        assert_eq!(resolve_binary(dir.path()).unwrap(), p);
+    }
+
+    #[tokio::test]
+    async fn spawn_writes_config_and_shutdown_stops_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = dir.path().join("args");
+        stub(
+            dir.path(),
+            &format!("echo \"$@\" > {}\nexec /bin/sleep 30", args.display()),
+        );
+        let opts = IrohSpawnOpts {
+            listen: "127.0.0.1:3340".parse().unwrap(),
+            enable_stun: true,
+        };
+        let handle = spawn_iroh_relay(dir.path(), opts).await.unwrap();
+        assert_eq!(handle.listen.port(), 3340);
+        let config = std::fs::read_to_string(&handle.config_path).unwrap();
+        assert!(
+            config.contains("http_bind_addr = \"[127.0.0.1]:3340\""),
+            "{config}"
+        );
+        assert!(config.contains("enable_stun = true"), "{config}");
+
+        for _ in 0..100 {
+            if args.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let argv = std::fs::read_to_string(&args).unwrap();
+        assert!(argv.contains("--config-path"), "{argv}");
+        assert!(argv.contains("iroh-relay.toml"), "{argv}");
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("shutdown waits for the killed child");
+
+        // The default options bind [::]:3340 with STUN off; dropping the
+        // handle kills the child too.
+        assert_eq!(IrohSpawnOpts::default().listen.port(), 3340);
+        let handle = spawn_iroh_relay(dir.path(), IrohSpawnOpts::default())
+            .await
+            .unwrap();
+        let config = std::fs::read_to_string(&handle.config_path).unwrap();
+        assert!(
+            config.contains("http_bind_addr = \"[::]:3340\""),
+            "{config}"
+        );
+        assert!(config.contains("enable_stun = false"), "{config}");
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn spawn_reports_a_binary_that_cannot_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("iroh-relay");
+        std::fs::write(&p, "not executable").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = spawn_iroh_relay(dir.path(), IrohSpawnOpts::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("spawn iroh-relay"), "{err:#}");
+        assert!(embedded_version().is_none() || cfg!(embed_iroh));
+    }
+}
