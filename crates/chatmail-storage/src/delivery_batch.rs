@@ -238,3 +238,60 @@ mod tests {
         // If we reached here without deadlock or panic, the batch drain worked.
     }
 }
+
+/// The existing tests return before any worker runs; these wait for the
+/// workers.
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    fn pending(n: usize) -> PendingDelivery {
+        PendingDelivery {
+            msg_id: format!("m{n}"),
+            final_path: std::path::PathBuf::from(format!("/nonexistent/new/m{n}")),
+            size: 10,
+            internal_secs: 0,
+        }
+    }
+
+    async fn queued(b: &DeliveryBatcher, user: &str, mailbox: &str) -> usize {
+        let key = (user.to_string(), mailbox.to_string());
+        let coord = b.coordinators.get(&key).unwrap().clone();
+        let n = coord.queue.lock().await.len();
+        n
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workers_drain_one_batch_per_wakeup() {
+        let b = DeliveryBatcher::default();
+        assert_eq!(b.coordinator_count(), 0);
+        b.submit_for_never("v@example.org", "INBOX", pending(0))
+            .await;
+        b.submit_for_never("u@example.org", "Archive", pending(1))
+            .await;
+        assert_eq!(b.coordinator_count(), 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(queued(&b, "v@example.org", "INBOX").await, 0);
+        assert_eq!(queued(&b, "u@example.org", "Archive").await, 0);
+
+        // 40 items queued before the worker wakes.
+        for n in 0..40 {
+            b.submit_for_never("u@example.org", "INBOX", pending(n))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // FINDING: a worker takes at most 16 items per wake-up and then
+        // waits for the next submit, so the rest stay queued until more mail
+        // arrives for that mailbox.
+        let left = queued(&b, "u@example.org", "INBOX").await;
+        assert!(left > 0 && left < 40, "left {left}");
+        let mut guard = 0;
+        while queued(&b, "u@example.org", "INBOX").await > 0 {
+            b.submit_for_never("u@example.org", "INBOX", pending(99))
+                .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            guard += 1;
+            assert!(guard < 50, "queue never drained");
+        }
+    }
+}
