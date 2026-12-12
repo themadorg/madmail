@@ -111,4 +111,22 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    #[tokio::test]
+    async fn empty_and_oversized_tokens_are_rejected() {
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let err = upsert_device_token(&pool, "u@example.org", "")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty device token"), "{err}");
+        let long = "x".repeat(MAX_TOKEN_LEN + 1);
+        let err = upsert_device_token(&pool, "u@example.org", &long)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        assert!(list_device_tokens(&pool, "u@example.org")
+            .await
+            .unwrap()
+            .is_empty());
+    }
 }

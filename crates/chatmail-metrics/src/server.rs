@@ -142,4 +142,16 @@ mod tests {
             "body: {text}"
         );
     }
+
+    #[tokio::test]
+    async fn listener_reports_a_busy_port() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap().to_string();
+        let err = run_openmetrics_listener(&addr, CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("openmetrics bind"), "{err}");
+        crate::metrics::record_smtp_ratelimit_deferred("smtp");
+    }
 }

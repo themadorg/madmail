@@ -1094,6 +1094,7 @@ name = "chatmail-tls"
 version = "2.48.0"
 dependencies = [
  "chatmail-types",
+ "rcgen 0.13.2",
  "rustls",
  "rustls-pemfile",
  "tempfile",
