@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use chatmail_types::is_ipv4_literal;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,7 +38,9 @@ static FEDERATION_SMTP_TLS: OnceLock<TlsConnector> = OnceLock::new();
 /// Process-wide SMTP TLS client (accepts self-signed / expired peer certs, like HTTP `/mxdeliv`).
 fn federation_smtp_tls_connector() -> &'static TlsConnector {
     FEDERATION_SMTP_TLS.get_or_init(|| {
-        let config = rustls::ClientConfig::builder()
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default TLS versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
             .with_no_client_auth();
@@ -342,7 +344,9 @@ mod tests {
         let params = CertificateParams::new(vec!["localhost".into()]).unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
         let key = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .unwrap();

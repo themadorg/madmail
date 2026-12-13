@@ -8,6 +8,7 @@ use base64::Engine;
 use chatmail_db::{set_setting, settings_keys};
 use chatmail_www::bridge::{BridgeSessions, BridgeShutdown};
 use futures_util::{SinkExt, StreamExt};
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,7 +35,9 @@ fn tls_config(pem: &str) -> Arc<rustls::ClientConfig> {
         .add(rustls::pki_types::CertificateDer::from(der))
         .unwrap();
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -497,7 +500,9 @@ async fn websocket_bridge_native_protocols() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let tls = tls_config(&cert.cert.pem());
     let server = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],

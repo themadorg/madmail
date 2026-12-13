@@ -76,7 +76,7 @@ assert_cmd = "2"
 chatmail-db = { workspace = true }
 serde_json = { workspace = true }
 tower = { workspace = true }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 chatmail-config = { workspace = true }
 chatmail-storage = { workspace = true }
 tempfile = "3"
