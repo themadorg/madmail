@@ -514,4 +514,40 @@ mod primary_domain_tests {
         }
         assert!(super::read("$(other) = b.com c.com\nentry user user@$(other)\n").is_err());
     }
+
+    fn parse_err(src: &str) -> super::ParseError {
+        match super::read(src) {
+            Ok(ast) => panic!("{src:?} parsed: {ast:?}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn malformed_configs_report_errors() {
+        for (src, want) in [
+            ("}\n", "unexpected }"),
+            ("a {\n b\n}\n}\n", "unexpected }"),
+            (
+                "a {\n $(m) = 1\n}\n",
+                "macro declarations are only allowed at top-level",
+            ),
+            ("{\n}\n", "block header"),
+        ] {
+            let err = parse_err(src);
+            assert!(err.message.contains(want), "{src:?}: {err:?}");
+        }
+        let deep = "a {\n".repeat(300) + &"}\n".repeat(300);
+        let err = parse_err(&deep);
+        assert!(err.message.contains("nesting limit"), "{err:?}");
+        assert_eq!(err.line, 257);
+    }
+
+    #[test]
+    fn lenient_inputs_that_parse() {
+        // FINDING: an unclosed block is accepted (maddy reports "unexpected
+        // EOF"), and so is text right after a closing brace.
+        for src in ["a {\n b c\n", "a {\n}x\n"] {
+            assert!(super::read(src).is_ok(), "{src:?}");
+        }
+    }
 }

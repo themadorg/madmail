@@ -923,4 +923,31 @@ Content-Type: multipart/encrypted; boundary=\"bnd42\"\r\n\r\n\
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn empty_input_is_unparseable() {
+        let opts = EnforceOptions {
+            mail_from: "a@example.org".into(),
+            recipients: vec!["b@example.org".into()],
+        };
+        let err = enforce_encryption(b"", &opts).unwrap_err().to_string();
+        assert!(
+            err.contains("unparseable") || err.contains("Encryption"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn folded_content_type_header_is_read_as_one_line() {
+        assert!(header_content_type_is_multipart_mixed(
+            "Subject: x\r\nContent-Type: multipart/mixed;\r\n boundary=\"b\"\r\nX-Other: 1\r\n\r\nbody"
+        ));
+        assert!(header_content_type_is_multipart_mixed(
+            "Content-Type:\r\n multipart/mixed; boundary=b\r\n\r\nbody"
+        ));
+        assert!(!header_content_type_is_multipart_mixed(
+            "Content-Type: text/plain\r\n\r\nContent-Type: multipart/mixed"
+        ));
+        assert!(!header_content_type_is_multipart_mixed("no header break"));
+    }
 }

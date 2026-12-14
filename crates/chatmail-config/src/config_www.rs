@@ -131,4 +131,32 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(!body.contains("www_dir"));
     }
+
+    #[test]
+    fn toml_config_sets_and_clears_www_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert!(update_config_www_dir(&missing, None)
+            .unwrap_err()
+            .to_string()
+            .contains("config file not found"));
+
+        let cfg = dir.path().join("chatmail.toml");
+        std::fs::write(&cfg, "hostname = \"mail.example.org\"\n").unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        update_config_www_dir(&cfg, Some(&www)).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("www_dir"), "{text}");
+        assert!(text.contains("hostname"), "{text}");
+        update_config_www_dir(&cfg, None).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("www_dir"), "{text}");
+
+        std::fs::write(&cfg, "not = [valid").unwrap();
+        assert!(update_config_www_dir(&cfg, None)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid TOML"));
+    }
 }

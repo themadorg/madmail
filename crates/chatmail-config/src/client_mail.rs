@@ -601,6 +601,7 @@ pub fn build_dclogin_link(email: &str, password: &str, mail: &DcloginMailSetting
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
@@ -860,5 +861,161 @@ mod tests {
             ..Default::default()
         };
         assert!(effective_http_tls_listen(&cfg, &db).is_none());
+    }
+
+    fn ports(f: impl FnOnce(&mut DbMailPorts)) -> DbMailPorts {
+        let mut db = DbMailPorts::default();
+        f(&mut db);
+        db
+    }
+
+    #[test]
+    fn submission_tls_listen_from_config_or_db() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            effective_submission_tls_listen(&cfg, &DbMailPorts::default()),
+            None
+        );
+        cfg.submission_tls_listen = Some("10.0.0.1:4650".into());
+        assert_eq!(
+            effective_submission_tls_listen(&cfg, &DbMailPorts::default()).as_deref(),
+            Some("10.0.0.1:4650")
+        );
+        let db = ports(|d| d.submission_tls_port = Some("1465".into()));
+        assert_eq!(
+            effective_submission_tls_listen(&cfg, &db).as_deref(),
+            Some("10.0.0.1:1465")
+        );
+        // Only a DB port: the host comes from plain submission, else 0.0.0.0.
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            effective_submission_tls_listen(&cfg, &db).as_deref(),
+            Some("0.0.0.0:1465")
+        );
+        cfg.submission_listen = Some("192.0.2.1:587".into());
+        assert_eq!(
+            effective_submission_tls_listen(&cfg, &db).as_deref(),
+            Some("192.0.2.1:1465")
+        );
+        // An empty DB value counts as unset.
+        let empty = ports(|d| d.submission_tls_port = Some(String::new()));
+        assert_eq!(
+            effective_submission_tls_listen(&AppConfig::default(), &empty),
+            None
+        );
+    }
+
+    #[test]
+    fn imap_listen_fallbacks() {
+        if std::env::var_os("CHATMAIL_IMAP_ADDR").is_some() {
+            return;
+        }
+        let cfg = AppConfig::default();
+        let none = DbMailPorts::default();
+        // Nothing configured: plain IMAP on 143.
+        assert_eq!(
+            effective_imap_plain_listen(&cfg, &none).as_deref(),
+            Some("0.0.0.0:143")
+        );
+        assert_eq!(effective_imap_listen(&cfg, &none), "0.0.0.0:143");
+        // Only TLS configured: no plain listener, and the TLS one is used.
+        let tls_only = ports(|d| d.imap_tls_port = Some("1993".into()));
+        assert_eq!(effective_imap_plain_listen(&cfg, &tls_only), None);
+        assert_eq!(effective_imap_listen(&cfg, &tls_only), "0.0.0.0:1993");
+        let mut cfg_tls = AppConfig::default();
+        cfg_tls.imap_tls_listen = Some("10.1.1.1:993".into());
+        assert_eq!(effective_imap_plain_listen(&cfg_tls, &none), None);
+        assert_eq!(effective_imap_listen(&cfg_tls, &none), "10.1.1.1:993");
+    }
+
+    #[test]
+    fn http_listen_fallbacks_and_toggles() {
+        if std::env::var_os("CHATMAIL_HTTP_ADDR").is_some() {
+            return;
+        }
+        let cfg = AppConfig::default();
+        let none = DbMailPorts::default();
+        assert_eq!(
+            effective_http_plain_listen(&cfg, &none).as_deref(),
+            Some("0.0.0.0:8080")
+        );
+        assert_eq!(effective_http_tls_listen(&cfg, &none), None);
+        assert_eq!(effective_http_listen(&cfg, &none), "0.0.0.0:8080");
+
+        let db = ports(|d| {
+            d.http_port = Some("8081".into());
+            d.https_port = Some("8443".into());
+        });
+        let mut cfg = AppConfig::default();
+        cfg.http_listen = Some("192.0.2.5:80".into());
+        assert_eq!(
+            effective_http_plain_listen(&cfg, &db).as_deref(),
+            Some("192.0.2.5:8081")
+        );
+        assert_eq!(
+            effective_http_tls_listen(&cfg, &db).as_deref(),
+            Some("192.0.2.5:8443")
+        );
+
+        // HTTPS only: no plain listener; the TLS address is the effective one.
+        let mut tls_cfg = AppConfig::default();
+        tls_cfg.http_tls_listen = Some("192.0.2.6:443".into());
+        assert_eq!(effective_http_plain_listen(&tls_cfg, &none), None);
+        assert_eq!(
+            effective_http_tls_listen(&tls_cfg, &none).as_deref(),
+            Some("192.0.2.6:443")
+        );
+        assert_eq!(effective_http_listen(&tls_cfg, &none), "192.0.2.6:443");
+        let https_db = ports(|d| d.https_port = Some("9443".into()));
+        assert_eq!(
+            effective_http_plain_listen(&AppConfig::default(), &https_db),
+            None
+        );
+
+        // Admin toggles switch each listener off.
+        let off = ports(|d| {
+            d.http_enabled = false;
+            d.https_enabled = false;
+        });
+        assert_eq!(effective_http_plain_listen(&cfg, &off), None);
+        assert_eq!(effective_http_tls_listen(&tls_cfg, &off), None);
+        assert_eq!(effective_http_listen(&cfg, &off), "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn tls_pem_paths_and_connect_host() {
+        let dir = std::path::Path::new("/var/lib/madmail");
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            effective_tls_pem_paths(&cfg, dir),
+            (
+                dir.join("certs/fullchain.pem"),
+                dir.join("certs/privkey.pem")
+            )
+        );
+        cfg.tls_cert_path = Some("/etc/c.pem".into());
+        cfg.tls_key_path = Some("/etc/k.pem".into());
+        assert_eq!(
+            effective_tls_pem_paths(&cfg, dir),
+            ("/etc/c.pem".into(), "/etc/k.pem".into())
+        );
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(client_connect_host(&cfg, None), "127.0.0.1");
+        assert_eq!(
+            client_connect_host(&cfg, Some("localhost:8080")),
+            "127.0.0.1"
+        );
+        cfg.public_ip = Some("127.0.0.1".into());
+        cfg.hostname = Some("mx.example.org".into());
+        assert_eq!(client_connect_host(&cfg, None), "mx.example.org");
+        cfg.public_ip = Some("203.0.113.8".into());
+        assert_eq!(client_connect_host(&cfg, None), "203.0.113.8");
+        assert_eq!(
+            client_connect_host(&cfg, Some("web.example.org:443")),
+            "web.example.org"
+        );
+        assert_eq!(port_from_listen(Some("host:http")), None);
+        assert_eq!(port_from_listen(Some("nocolon")), None);
     }
 }

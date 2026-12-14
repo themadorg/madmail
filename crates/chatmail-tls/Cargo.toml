@@ -10,4 +10,5 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3"

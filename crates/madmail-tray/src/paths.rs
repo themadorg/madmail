@@ -106,4 +106,32 @@ mod tests {
         assert!(u.contains("127.0.0.1"), "{u}");
         assert!(u.ends_with("/api/admin"), "{u}");
     }
+
+    #[test]
+    fn admin_api_url_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("madmail.conf");
+        assert_eq!(admin_api_url(&cfg), "http://127.0.0.1:8080/api/admin");
+
+        std::fs::write(&cfg, "hostname mail.example.org\n").unwrap();
+        assert_eq!(admin_api_url(&cfg), "https://mail.example.org/api/admin");
+
+        std::fs::write(&cfg, "hostname localhost\nadmin_path secret-api\n").unwrap();
+        let url = admin_api_url(&cfg);
+        assert!(url.starts_with("http://localhost:8080/"), "{url}");
+
+        std::fs::write(&cfg, "$(primary_domain) = [203.0.113.2]\n").unwrap();
+        let url = admin_api_url(&cfg);
+        assert!(url.starts_with("https://203.0.113.2/"), "{url}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_layout_and_binary_lookup() {
+        let (config, state) = default_layout();
+        assert_eq!(config, PathBuf::from("/etc/madmail/madmail.conf"));
+        assert_eq!(state, PathBuf::from("/var/lib/madmail"));
+        let bin = madmail_binary();
+        assert!(bin.ends_with("madmail"), "{}", bin.display());
+    }
 }

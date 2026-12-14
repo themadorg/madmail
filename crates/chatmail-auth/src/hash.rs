@@ -169,4 +169,51 @@ mod tests {
         assert!(is_importable_hash(stored));
         assert!(needs_default_hash_upgrade(stored));
     }
+
+    fn argon2_spec(password: &str, salt: &[u8], memory: u32, threads: u32) -> String {
+        let params = argon2::Params::new(memory, threads, 1, Some(32)).unwrap();
+        let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut out = [0u8; 32];
+        a.hash_password_into(password.as_bytes(), salt, &mut out)
+            .unwrap();
+        format!(
+            "argon2:1:{memory}:{threads}:{}:{}",
+            STANDARD.encode(salt),
+            STANDARD.encode(out)
+        )
+    }
+
+    #[test]
+    fn argon2_hashes_verify_and_malformed_specs_fail_closed() {
+        let stored = argon2_spec("correct horse", b"saltsaltsalt", 64, 1);
+        assert!(is_importable_hash(&stored));
+        assert!(needs_default_hash_upgrade(&stored));
+        assert!(verify_password("correct horse", &stored).unwrap());
+        assert!(!verify_password("wrong horse", &stored).unwrap());
+        for bad in [
+            "argon2:1:64:1:c2FsdA==",
+            "argon2:x:64:1:c2FsdA==:AAAA",
+            "argon2:1:x:1:c2FsdA==:AAAA",
+            "argon2:1:64:x:c2FsdA==:AAAA",
+            "argon2:1:64:1:!!:AAAA",
+            "argon2:1:64:1:c2FsdA==:!!",
+            "argon2:1:0:1:c2FsdA==:AAAA",
+            "argon2:1:64:1:c2E=:AAAA",
+        ] {
+            assert!(!verify_password("x", bad).unwrap(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bcrypt_with_and_without_prefix() {
+        let raw = bcrypt::hash("pw-123", 4).unwrap();
+        assert!(verify_password("pw-123", &raw).unwrap());
+        assert!(!verify_password("nope", &raw).unwrap());
+        assert!(verify_password("pw-123", &format!("bcrypt:{raw}")).unwrap());
+        assert!(!verify_password("pw-123", "$2b$garbage").unwrap());
+        assert!(is_importable_hash(&raw));
+        assert!(!verify_password("pw-123", "md5:abcdef").unwrap());
+        assert!(!is_importable_hash("md5:abcdef"));
+        assert!(!is_importable_hash(""));
+    }
 }
