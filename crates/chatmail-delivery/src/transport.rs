@@ -789,4 +789,49 @@ mod tests {
         }
         assert!(ctx.state.federation_tracker.snapshot().is_empty());
     }
+
+    #[tokio::test]
+    async fn bad_rcpt_and_policy_rejections_are_permanent() {
+        let (ctx, _dir) = test_ctx(NO_SMTP).await;
+        let job = |rcpt: &str| OutboundJob {
+            mail_from: "a@example.org".into(),
+            rcpt_to: rcpt.into(),
+            data: b"x".to_vec(),
+        };
+        match deliver_remote(&ctx, &job("no-at-sign")).await {
+            DeliveryOutcome::Permanent { reason } => assert_eq!(reason, "bad rcpt address"),
+            other => panic!("{other:?}"),
+        }
+        ctx.state
+            .federation_policy
+            .set_global_mode(chatmail_state::PolicyMode::Reject);
+        match deliver_remote(&ctx, &job(&format!("b@{RCPT_DOMAIN}"))).await {
+            DeliveryOutcome::Permanent { reason } => {
+                assert_eq!(reason, "Federation policy rejection")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn https_rewrite_to_a_plain_peer_falls_back_to_http() {
+        let peer = http_peer(200).await;
+        let url = format!("https://{}/mxdeliv", peer.address());
+        let (outcome, ctx, _dir) = deliver_via(NO_SMTP, &url).await;
+        assert!(matches!(outcome, DeliveryOutcome::Success), "{outcome:?}");
+        assert_eq!(requests(&peer).await, 1);
+        assert_eq!(stats(&ctx).success_http, 1);
+
+        // Both fail: the reason names each scheme.
+        let peer = http_peer(500).await;
+        let url = format!("https://{}/mxdeliv", peer.address());
+        let (outcome, _ctx, _dir) = deliver_via(NO_SMTP, &url).await;
+        match outcome {
+            DeliveryOutcome::Temporary { reason } => {
+                assert!(reason.contains("https:"), "{reason}");
+                assert!(reason.contains("http:"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

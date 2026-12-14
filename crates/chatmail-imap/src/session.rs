@@ -2763,6 +2763,11 @@ mod integration_tests {
                         || acc.contains("NO [ENCRYPTED]")
                         || acc.contains("NO [TOOBIG]")
                         || acc.contains("BAD ")
+                        || acc.ends_with("\r\n")
+                            && acc
+                                .lines()
+                                .last()
+                                .is_some_and(|l| l.split(' ').nth(1) == Some("NO"))
                     {
                         break;
                     }
@@ -2774,6 +2779,86 @@ mod integration_tests {
             transcript.push_str(&chunk);
         }
         transcript
+    }
+
+    /// Error and edge replies a client can trigger after login.
+    #[tokio::test]
+    async fn edge_replies_after_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("pw").unwrap();
+        chatmail_db::passwords::create_user(&pool, "u@test", &hash)
+            .await
+            .unwrap();
+        let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
+        let t = imap_dialog(
+            pool,
+            ctx,
+            &[
+                "a01 STARTTLS",
+                "a02 LOGIN u@test pw",
+                "a03 STARTTLS",
+                "a04 CREATE Archive",
+                "a05 FETCH 1 (FLAGS)",
+                "a06 SELECT Nope",
+                "a07 STATUS Nope (MESSAGES)",
+                "a08 SELECT INBOX",
+                "a09 STORE 1 -FLAGS (\\Seen)",
+                "a10 UID COPY 99 Archive",
+                "a11 UID MOVE 99 Archive",
+                "a12 GETMETADATA \"\" (/shared/comment)",
+                "a13 SETMETADATA Archive (/private/devicetoken \"tok\")",
+                "a14 SETMETADATA INBOX (/private/comment \"x\")",
+                "a15 SETMETADATA INBOX (/private/devicetoken NIL )",
+                "a16 SETMETADATA INBOX (/private/devicetoken)",
+                "a17 SETMETADATA INBOX (/private/devicetoken {9000}",
+                "a18 LOGOUT",
+            ],
+        )
+        .await;
+        for want in [
+            "a01 BAD STARTTLS not available",
+            "a02 OK",
+            "a03 BAD STARTTLS",
+            "a04 OK CREATE completed",
+            // Without a selected mailbox FETCH answers OK with no data.
+            "a05 OK FETCH completed",
+            "a06 NO [NONEXISTENT] Mailbox does not exist",
+            "a07 NO Mailbox does not exist",
+            "a09 BAD unsupported STORE mode",
+            "a10 NO [TRYCREATE] No such messages",
+            "a11 NO [TRYCREATE] No such messages",
+            "a12 OK GETMETADATA completed",
+            "a13 NO [CANNOT]",
+            "a14 BAD unsupported metadata key",
+            "a15 OK SETMETADATA completed",
+            "a16 BAD invalid SETMETADATA value",
+            "a17 NO [TOOBIG] device token too long",
+            "* BYE Logging out",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+    }
+
+    /// FINDING: `UID STORE` before `SELECT` ends the connection without a
+    /// tagged reply (other commands answer `BAD No mailbox selected`).
+    #[tokio::test]
+    async fn store_without_select_drops_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("pw").unwrap();
+        chatmail_db::passwords::create_user(&pool, "u@test", &hash)
+            .await
+            .unwrap();
+        let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
+        let t = imap_dialog(
+            pool,
+            ctx,
+            &["b1 LOGIN u@test pw", "b2 UID STORE 1 +FLAGS (\\Seen)"],
+        )
+        .await;
+        assert!(t.contains("b1 OK LOGIN completed"), "{t}");
+        assert!(!t.contains("b2 "), "{t}");
     }
 
     /// TDD `03-imap-server.md`: CAPABILITY → LOGIN → SELECT → FETCH.
