@@ -220,4 +220,102 @@ mod tests {
         assert!(host_matches("Example.COM", "example.com"));
         assert!(!host_matches("a.example.com", "b.example.com"));
     }
+
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    fn free_addr() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    }
+
+    fn http_get(addr: SocketAddr, method: &str, path: &str, host: Option<&str>) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let host_line = host.map(|h| format!("Host: {h}\r\n")).unwrap_or_default();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\n{host_line}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let status = buf[9..12].parse().unwrap();
+        let body = buf.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http01_responder_serves_only_matching_challenges() {
+        let addr = free_addr();
+        let solver = Http01Solver::new();
+        let handle = solver.start(&addr).unwrap();
+        solver.present(
+            "mail.example.org".into(),
+            "tok123".into(),
+            "tok123.keyauth".into(),
+        );
+        solver.present("203.0.113.9".into(), "iptok".into(), "iptok.auth".into());
+
+        let res = tokio::task::spawn_blocking(move || {
+            vec![
+                http_get(
+                    addr,
+                    "GET",
+                    "/.well-known/acme-challenge/tok123",
+                    Some("mail.example.org"),
+                ),
+                http_get(
+                    addr,
+                    "GET",
+                    "/.well-known/acme-challenge/tok123",
+                    Some("MAIL.example.org:80"),
+                ),
+                http_get(
+                    addr,
+                    "GET",
+                    "/.well-known/acme-challenge/tok123",
+                    Some("other.example"),
+                ),
+                http_get(addr, "GET", "/.well-known/acme-challenge/tok123", None),
+                http_get(
+                    addr,
+                    "GET",
+                    "/.well-known/acme-challenge/iptok",
+                    Some("203.0.113.9:80"),
+                ),
+                http_get(
+                    addr,
+                    "GET",
+                    "/.well-known/acme-challenge/missing",
+                    Some("mail.example.org"),
+                ),
+                http_get(addr, "GET", "/index.html", Some("mail.example.org")),
+                http_get(
+                    addr,
+                    "POST",
+                    "/.well-known/acme-challenge/tok123",
+                    Some("mail.example.org"),
+                ),
+            ]
+        })
+        .await
+        .unwrap();
+        assert_eq!(res[0], (200, "tok123.keyauth".into()));
+        assert_eq!(res[1].0, 200);
+        assert_eq!(
+            res[2].0, 404,
+            "wrong Host must not get the key authorization"
+        );
+        assert_eq!(res[3].0, 200, "HTTP/1.1 without Host is still answered");
+        assert_eq!(res[4], (200, "iptok.auth".into()));
+        assert_eq!(res[5].0, 404);
+        assert_eq!(res[6].0, 404);
+        assert_eq!(res[7].0, 405);
+
+        handle.stop().await.unwrap();
+        assert!(
+            TcpStream::connect(addr).is_err(),
+            "listener closed after stop"
+        );
+    }
 }
