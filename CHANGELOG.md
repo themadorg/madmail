@@ -1,3 +1,9 @@
+# [2.49.0](https://github.com/themadorg/madmail/compare/v2.48.0-unstable...v2.49.0-unstable) (2026-12-14)
+
+### Features
+
+* **tls:** use aws-lc-rs to enable PQC certificate negotiation ([c0a2e12](https://github.com/themadorg/madmail/commit/c0a2e1231ddf9df438d0a562c7632f314ef97c24))
+
 # [2.48.0](https://github.com/themadorg/madmail/compare/v2.47.8-unstable...v2.48.0-unstable) (2026-12-10)
 
 ### Features
