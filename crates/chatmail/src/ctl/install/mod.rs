@@ -2296,4 +2296,248 @@ mod tests {
         let conf = render_maddy_conf(&cfg);
         assert!(conf.contains("iroh_relay_url http://$(public_ip):3340"));
     }
+
+    /// Unprivileged install steps (no service account): what lands on disk.
+    #[cfg(unix)]
+    mod local_install_steps {
+        use super::*;
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn local_cfg(root: &std::path::Path) -> InstallConfig {
+            let global = Args {
+                config: root.join("etc/madmail.conf"),
+                state_dir: root.join("state"),
+                boot_once: false,
+                json: false,
+            };
+            let etc = root.join("etc");
+            let state = root.join("state");
+            let bin = root.join("bin/madmail");
+            let args = InstallArgs::try_parse_from([
+                "install",
+                "--local",
+                "--domain",
+                "mail.example.org",
+                "--ip",
+                "127.0.0.1",
+                "--config-dir",
+                etc.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--binary-path",
+                bin.to_str().unwrap(),
+            ])
+            .unwrap();
+            let cfg = InstallConfig::from_args(&global, &args).unwrap();
+            assert!(!cfg.system_install);
+            cfg
+        }
+
+        fn mode(path: &std::path::Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn create_directories_builds_the_state_layout() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = local_cfg(dir.path());
+            create_directories(&cfg, None).unwrap();
+            for sub in ["", "messages", "remote_queue", "autocert", "dkim"] {
+                assert!(cfg.state_dir.join(sub).is_dir(), "missing state/{sub}");
+            }
+            assert!(cfg.config_path.parent().unwrap().is_dir());
+            assert!(cfg.cert_path.parent().unwrap().is_dir());
+            // Only a system install claims the state directory with a marker.
+            assert!(!cfg.state_dir.join(system::STATE_MARKER).exists());
+            // Re-running over an existing tree is fine.
+            create_directories(&cfg, None).unwrap();
+        }
+
+        #[test]
+        fn system_install_without_an_account_marks_a_new_state_dir_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = local_cfg(dir.path());
+            cfg.system_install = true;
+            create_directories(&cfg, None).unwrap();
+            let marker = cfg.state_dir.join(system::STATE_MARKER);
+            assert!(marker.is_file());
+            assert_eq!(mode(&marker), 0o644);
+            // The marker is written only when the directory is new.
+            create_directories(&cfg, None).unwrap();
+
+            let other = tempfile::tempdir().unwrap();
+            let mut existing = local_cfg(other.path());
+            existing.system_install = true;
+            std::fs::create_dir_all(&existing.state_dir).unwrap();
+            create_directories(&existing, None).unwrap();
+            assert!(
+                !existing.state_dir.join(system::STATE_MARKER).exists(),
+                "a pre-existing directory is not claimed"
+            );
+        }
+
+        #[test]
+        fn create_directories_reports_the_path_it_cannot_create() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = local_cfg(dir.path());
+            let blocker = dir.path().join("file");
+            std::fs::write(&blocker, b"x").unwrap();
+            cfg.state_dir = blocker.join("state");
+            let err = create_directories(&cfg, None).unwrap_err().to_string();
+            assert!(err.contains("mkdir"), "{err}");
+            assert!(err.contains(&cfg.state_dir.display().to_string()), "{err}");
+        }
+
+        #[test]
+        fn write_config_renders_with_mode_0640_and_refuses_symlinks() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = local_cfg(dir.path());
+            write_config(&cfg, None).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&cfg.config_path).unwrap(),
+                render_maddy_conf(&cfg)
+            );
+            assert_eq!(mode(&cfg.config_path), 0o640);
+
+            // An existing, looser file is truncated and tightened.
+            std::fs::write(&cfg.config_path, "x".repeat(100_000)).unwrap();
+            std::fs::set_permissions(&cfg.config_path, std::fs::Permissions::from_mode(0o666))
+                .unwrap();
+            write_config(&cfg, None).unwrap();
+            assert_eq!(mode(&cfg.config_path), 0o640);
+            assert_eq!(
+                std::fs::read_to_string(&cfg.config_path).unwrap(),
+                render_maddy_conf(&cfg)
+            );
+
+            // A symlink at the config path is not followed.
+            let target = dir.path().join("elsewhere.conf");
+            std::fs::write(&target, "keep").unwrap();
+            std::fs::remove_file(&cfg.config_path).unwrap();
+            std::os::unix::fs::symlink(&target, &cfg.config_path).unwrap();
+            let err = write_config(&cfg, None).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("write {}", cfg.config_path.display())),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        }
+
+        #[test]
+        fn ensure_secrets_fills_only_enabled_empty_secrets() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = local_cfg(dir.path());
+            cfg.enable_ss = false;
+            cfg.ss_password.clear();
+            cfg.enable_turn = false;
+            cfg.turn_secret.clear();
+            ensure_secrets(&mut cfg).unwrap();
+            assert!(cfg.ss_password.is_empty() && cfg.turn_secret.is_empty());
+
+            cfg.enable_ss = true;
+            cfg.enable_turn = true;
+            ensure_secrets(&mut cfg).unwrap();
+            for secret in [&cfg.ss_password, &cfg.turn_secret] {
+                // 16 random bytes, URL-safe base64 without padding.
+                assert_eq!(secret.len(), 22, "{secret}");
+                assert!(secret
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            }
+            assert_ne!(cfg.ss_password, cfg.turn_secret);
+
+            let (ss, turn) = (cfg.ss_password.clone(), cfg.turn_secret.clone());
+            ensure_secrets(&mut cfg).unwrap();
+            assert_eq!(
+                (cfg.ss_password.as_str(), cfg.turn_secret.as_str()),
+                (ss.as_str(), turn.as_str())
+            );
+        }
+
+        #[test]
+        fn generate_dkim_keys_creates_a_stable_key_pair() {
+            use chatmail_delivery::dkim::{private_key_path, public_txt_path, DKIM_SELECTOR};
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = local_cfg(dir.path());
+            create_directories(&cfg, None).unwrap();
+            generate_dkim_keys(&cfg, None);
+            let private = private_key_path(&cfg.state_dir, DKIM_SELECTOR);
+            let txt = public_txt_path(&cfg.state_dir, DKIM_SELECTOR);
+            let key = std::fs::read(&private).unwrap();
+            assert!(String::from_utf8_lossy(&key).contains("PRIVATE KEY"));
+            assert!(std::fs::read_to_string(&txt).unwrap().contains("p="));
+            // A second install keeps the published key.
+            generate_dkim_keys(&cfg, None);
+            assert_eq!(std::fs::read(&private).unwrap(), key);
+        }
+
+        #[tokio::test]
+        async fn seed_install_language_stores_the_language_in_the_state_database() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = local_cfg(dir.path());
+            cfg.language = "fa".into();
+            create_directories(&cfg, None).unwrap();
+            seed_install_language(&cfg, None).await.unwrap();
+
+            let app_config = AppConfig {
+                state_dir: Some(cfg.state_dir.clone()),
+                ..Default::default()
+            };
+            let database = effective_database_config(&cfg.state_dir, &app_config);
+            let pool = init_db_from_config(&database).await.unwrap();
+            assert_eq!(
+                chatmail_db::get_setting(&pool, settings_keys::LANGUAGE)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("fa")
+            );
+        }
+
+        #[test]
+        fn install_state_dir_prefers_explicit_then_fhs_then_global() {
+            let explicit =
+                InstallArgs::try_parse_from(["install", "--state-dir", "/srv/s"]).unwrap();
+            let plain = InstallArgs::try_parse_from(["install"]).unwrap();
+            let simple = InstallArgs::try_parse_from(["install", "--simple"]).unwrap();
+            let global = |state: &str| Args {
+                config: "/x/madmail.conf".into(),
+                state_dir: state.into(),
+                boot_once: false,
+                json: false,
+            };
+            let other = std::path::Path::new("/opt/conf");
+            let etc = std::path::Path::new("/etc/madmail");
+            let resolve = |g: &Args, a: &InstallArgs, c: &std::path::Path| {
+                resolve_install_state_dir("madmail", g, a, c)
+            };
+            assert_eq!(
+                resolve(&global("/g"), &explicit, etc),
+                PathBuf::from("/srv/s")
+            );
+            assert_eq!(
+                resolve(&global("/g"), &plain, etc),
+                PathBuf::from("/var/lib/madmail")
+            );
+            assert_eq!(
+                resolve(&global("/g"), &simple, other),
+                PathBuf::from("/var/lib/madmail")
+            );
+            assert_eq!(
+                resolve(&global("./data"), &plain, other),
+                PathBuf::from("/var/lib/madmail")
+            );
+            assert_eq!(resolve(&global("/g"), &plain, other), PathBuf::from("/g"));
+
+            // A directory that already holds a dev database is never reused for an install.
+            let dev = tempfile::tempdir().unwrap();
+            std::fs::write(dev.path().join("admin_token"), "t").unwrap();
+            let dev_global = global(dev.path().to_str().unwrap());
+            assert_eq!(
+                resolve(&dev_global, &plain, other),
+                PathBuf::from("/var/lib/madmail")
+            );
+        }
+    }
 }

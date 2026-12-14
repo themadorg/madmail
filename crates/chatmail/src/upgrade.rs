@@ -2810,4 +2810,298 @@ httpd.handle_request()
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    /// Upgrade state transitions that need no root or systemd.
+    #[cfg(unix)]
+    mod state_transitions {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn script(path: &Path, body: &str) {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn leftovers(dir: &Path, prefix: &str) -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(prefix))
+                .collect()
+        }
+
+        #[test]
+        fn activation_that_fails_the_smoke_check_restores_the_previous_version() {
+            use crate::version_manager::resolve_active_version;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("opt");
+            let stable = dir.path().join("bin/madmail");
+            fs::create_dir_all(stable.parent().unwrap()).unwrap();
+
+            let good = dir.path().join("good");
+            write_version_script(&good, "2.40.0", "GOOD");
+            apply_versioned_install_and_activate(&good, "2.40.0", &root, &stable).unwrap();
+
+            let broken = dir.path().join("broken");
+            script(&broken, "echo 'GLIBC_2.39 not found' >&2\nexit 1");
+            let err = apply_versioned_install_and_activate(&broken, "2.41.0", &root, &stable)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("installed binary failed smoke check"), "{err}");
+            assert!(err.contains("GLIBC_2.39 not found"), "{err}");
+            assert!(err.contains("restored previous version 2.40.0"), "{err}");
+            assert!(err.contains("The installed binary cannot run."), "{err}");
+
+            // The pointer and the PATH entry are back on the good build; the bad
+            // build stays archived for inspection.
+            assert_eq!(
+                resolve_active_version(&root).unwrap().as_deref(),
+                Some("2.40.0")
+            );
+            let out = Command::new(&stable).arg("version").output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("GOOD"));
+            assert!(crate::version_manager::version_binary_path(&root, "2.41.0").is_file());
+        }
+
+        #[test]
+        fn activating_a_version_that_is_not_installed_changes_nothing() {
+            use crate::version_manager::resolve_active_version;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("opt");
+            let stable = dir.path().join("bin/madmail");
+            fs::create_dir_all(stable.parent().unwrap()).unwrap();
+            let good = dir.path().join("good");
+            write_version_script(&good, "2.40.0", "GOOD");
+            apply_versioned_install_and_activate(&good, "2.40.0", &root, &stable).unwrap();
+
+            let err = activate_versioned_install("9.9.9", &root, &stable)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("failed to activate version 9.9.9"), "{err}");
+            assert_eq!(
+                resolve_active_version(&root).unwrap().as_deref(),
+                Some("2.40.0")
+            );
+        }
+
+        #[test]
+        fn rollback_restores_the_backup_and_reports_why() {
+            let dir = tempfile::tempdir().unwrap();
+            let live = dir.path().join("madmail");
+            script(&live, "echo OLD");
+            let backup = backup_current_binary(&live).unwrap();
+            script(&live, "echo NEW-BROKEN");
+
+            // No units: nothing to restart, only the binary is restored.
+            let err = rollback_on_broken_install(&live, &backup, &[], "smoke check failed")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("upgrade rolled back: smoke check failed"),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("restored from {}", backup.display())),
+                "{err}"
+            );
+            assert!(fs::read_to_string(&live).unwrap().contains("echo OLD"));
+            assert_eq!(
+                fs::metadata(&live).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert!(backup.is_file(), "the backup is kept");
+            assert!(leftovers(dir.path(), ".chatmail-rollback-").is_empty());
+        }
+
+        #[test]
+        fn backup_and_restore_fail_cleanly_without_partial_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("missing");
+            let err = backup_current_binary(&missing).unwrap_err().to_string();
+            assert!(err.contains("failed to back up current binary"), "{err}");
+            assert!(!backup_path_for(&missing).exists());
+
+            let live = dir.path().join("madmail");
+            script(&live, "echo LIVE");
+            let err = restore_backup(&dir.path().join("nope.prev"), &live)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("failed to stage rollback binary"), "{err}");
+            assert!(fs::read_to_string(&live).unwrap().contains("LIVE"));
+            assert!(leftovers(dir.path(), ".chatmail-rollback-").is_empty());
+
+            // Renaming onto a directory fails after staging; the stage is removed.
+            let backup = dir.path().join("madmail.prev");
+            script(&backup, "echo PREV");
+            let target_dir = dir.path().join("as-dir");
+            fs::create_dir_all(target_dir.join("child")).unwrap();
+            let err = restore_backup(&backup, &target_dir)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("failed to restore previous binary"), "{err}");
+            assert!(leftovers(dir.path(), ".chatmail-rollback-").is_empty());
+        }
+
+        #[test]
+        fn after_start_assessment_without_units() {
+            let bin = Path::new("/nonexistent/madmail");
+            assert!(matches!(
+                assess_after_start(&[], bin, false, true),
+                AfterStart::Healthy
+            ));
+            assert!(matches!(
+                assess_after_start(&[], bin, false, false),
+                AfterStart::Unconfirmed
+            ));
+            assert!(matches!(
+                assess_after_start(&[], bin, true, true),
+                AfterStart::Healthy
+            ));
+            match assess_after_start(&[], bin, true, false) {
+                AfterStart::Rollback(reason) => {
+                    assert!(
+                        reason.contains("did not start on /nonexistent/madmail"),
+                        "{reason}"
+                    )
+                }
+                _ => panic!("a unit edit that does not start must roll back"),
+            }
+            // With nothing to start, `start` trivially succeeds.
+            assert!(start_upgrade_units(&[]));
+        }
+
+        #[test]
+        fn preflight_error_messages_name_the_cause_and_the_install_state() {
+            let dir = tempfile::tempdir().unwrap();
+
+            let stdout_only = dir.path().join("stdout-only");
+            script(&stdout_only, "echo 'bad build'\nexit 3");
+            let err = preflight_new_binary(&stdout_only, BinaryExecLocation::Staging)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("bad build"), "{err}");
+            assert!(err.contains("The live binary was NOT replaced."), "{err}");
+            assert!(err.contains("madmail-linux-amd64-legacy.tar.gz"), "{err}");
+
+            let silent = dir.path().join("silent");
+            script(&silent, "exit 4");
+            let err = preflight_new_binary(&silent, BinaryExecLocation::Installed)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exit status"), "{err}");
+            assert!(err.contains("The installed binary cannot run."), "{err}");
+
+            // Not an executable format at all: the loader refuses it.
+            let garbage = dir.path().join("garbage");
+            fs::write(&garbage, [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+            let err = preflight_new_binary(&garbage, BinaryExecLocation::Staging)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("binary failed to execute"), "{err}");
+            assert!(err.contains("The live binary was NOT replaced."), "{err}");
+
+            let missing = dir.path().join("missing");
+            let err = preflight_new_binary(&missing, BinaryExecLocation::Staging)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("failed to set executable bit"), "{err}");
+            assert_eq!(
+                run_version_retrying_etxtbsy(&missing).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        #[test]
+        fn version_id_falls_back_to_this_build_when_the_binary_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            let failing = dir.path().join("failing");
+            script(&failing, "exit 1");
+            let expected = crate::version_manager::parse_version_from_preflight_output(env!(
+                "CARGO_PKG_VERSION"
+            ));
+            assert_eq!(capture_version_id(&failing), expected);
+            assert_eq!(capture_version_id(&dir.path().join("missing")), expected);
+        }
+
+        #[test]
+        fn post_upgrade_www_migrate_runs_the_new_binary_only_when_safe() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("argv.log");
+            let new_bin = dir.path().join("new-madmail");
+            script(
+                &new_bin,
+                &format!("echo \"$@\" >> {}\nexit 0", log.display()),
+            );
+
+            // Missing config: skipped.
+            run_post_upgrade_www_migrate(&new_bin, &test_args());
+            assert!(!log.exists());
+
+            let config = dir.path().join("madmail.conf");
+            fs::write(&config, "hostname example.org\n").unwrap();
+            let mut args = test_args();
+            args.config = config.clone();
+
+            // --json: a child would print a second JSON envelope, so skipped.
+            args.json = true;
+            run_post_upgrade_www_migrate(&new_bin, &args);
+            assert!(!log.exists());
+
+            args.json = false;
+            run_post_upgrade_www_migrate(&new_bin, &args);
+            assert_eq!(
+                fs::read_to_string(&log).unwrap().trim(),
+                format!("--config {} html-migrate", config.display())
+            );
+
+            // A failing or missing binary only warns; the upgrade is not undone.
+            let failing = dir.path().join("failing");
+            script(&failing, "exit 2");
+            run_post_upgrade_www_migrate(&failing, &args);
+            run_post_upgrade_www_migrate(&dir.path().join("missing"), &args);
+        }
+
+        #[test]
+        fn private_temp_files_are_owner_only_and_unique() {
+            let (a, file_a) = create_private_temp_file("madmail-test", ".bin").unwrap();
+            let (b, _file_b) = create_private_temp_file("madmail-test", "").unwrap();
+            drop(file_a);
+            assert_ne!(a, b);
+            assert_eq!(
+                fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(a
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("madmail-test"));
+            assert!(a.to_string_lossy().ends_with(".bin"));
+            assert!(!b.to_string_lossy().ends_with(".bin"));
+            let _ = fs::remove_file(&a);
+            let _ = fs::remove_file(&b);
+        }
+
+        #[test]
+        fn url_and_member_helpers() {
+            assert_eq!(
+                url_path("https://h/x/madmail-linux-amd64.tar.gz?sig=1#frag"),
+                "https://h/x/madmail-linux-amd64.tar.gz"
+            );
+            assert_eq!(tar_member_basename("./a/b/madmail"), "madmail");
+            assert_eq!(tar_member_basename("madmail"), "madmail");
+            assert!(chrono_like_now().parse::<u64>().unwrap() > 1_700_000_000);
+            assert!(systemd_service_name().ends_with(".service"));
+            // Advisory only: must not panic for any asset name.
+            for url in [
+                "https://h/madmail-linux-amd64.tar.gz",
+                "https://h/madmail-linux-arm64-legacy.tar.gz",
+                "https://h/madmail-linux-riscv64.tar.gz",
+                "https://h/other.tar.gz",
+            ] {
+                warn_if_default_linux_asset(url);
+            }
+        }
+    }
 }
