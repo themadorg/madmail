@@ -1234,4 +1234,77 @@ document.getElementById('result-qr').src = `/qr?data=${encodeURIComponent(curren
             r#"document.getElementById("result-qr").src = `/qr?data=${encodeURIComponent(currentLink)}`;"#
         ));
     }
+
+    #[test]
+    fn scan_and_migrate_refuse_a_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.html");
+        std::fs::write(&file, "<html></html>").unwrap();
+        let err = scan_www_dir_for_go_templates(&file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        let err = migrate_www_dir(&file, false).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+    }
+
+    #[test]
+    fn migrate_counts_unchanged_files_and_reports_legacy_qr() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plain.html"), "<html><p>hi</p></html>").unwrap();
+        std::fs::write(
+            dir.path().join("qr.html"),
+            "<img src=\"/qr?data={{ .Url }}\"><script src=\"/main.js\"></script>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.js"),
+            "document.getElementById('qr').src = `/qr?data=${encodeURIComponent(url)}`;\n",
+        )
+        .unwrap();
+        let dry = migrate_www_dir(dir.path(), false).unwrap();
+        assert!(dry.unchanged >= 1, "{dry:?}");
+        assert!(!dry.qr_legacy_files.is_empty(), "{dry:?}");
+        assert!(dry.dry_needs_apply(), "{dry:?}");
+
+        let applied = migrate_www_dir(dir.path(), true).unwrap();
+        assert!(applied.errors.is_empty(), "{applied:?}");
+        assert!(applied.qrcode_js_copied, "{applied:?}");
+        let js = std::fs::read_to_string(dir.path().join("main.js")).unwrap();
+        // FINDING: the closing backtick of the template literal is left
+        // behind, so the rewritten main.js has a syntax error. This pins the
+        // current output; fixing the rewrite should drop the stray backtick.
+        assert!(
+            js.contains("setQrCodeImage(document.getElementById('qr'), url)`;"),
+            "{js}"
+        );
+        assert!(dir.path().join("qrcode.min.js").is_file());
+
+        // A second run has nothing left to do.
+        let again = migrate_www_dir(dir.path(), true).unwrap();
+        assert!(!again.dry_needs_apply(), "{again:?}");
+    }
+
+    #[test]
+    fn backtick_qr_rewrite_skips_shapes_it_cannot_prove() {
+        // Each of these must come back unchanged.
+        for src in [
+            "x = `/qr?data=${encodeURIComponent(a + b)}`;",
+            "x = `/qr?data=${encodeURIComponent(url)}&s=1`;",
+            "x = \"/qr?data=${encodeURIComponent(url)}\";",
+            "el.href = `/qr?data=${encodeURIComponent(url)}`;",
+            "foo.src = `/qr?data=${encodeURIComponent(url)}`;",
+            "document.getElementById('a').b(c).src = `/qr?data=${encodeURIComponent(url)}`;",
+            "`/qr?data=${encodeURIComponent(url)}`",
+            "/qr?data=${encodeURIComponent(url",
+        ] {
+            assert_eq!(rewrite_legacy_qr_js(src), src, "{src}");
+        }
+        // Without a trailing semicolon the rewrite adds none. The stray
+        // backtick is the same finding as above.
+        assert_eq!(
+            rewrite_legacy_qr_js(
+                "document.getElementById(\"q\").src = `/qr?data=${encodeURIComponent(link)}`"
+            ),
+            "setQrCodeImage(document.getElementById(\"q\"), link)`"
+        );
+    }
 }

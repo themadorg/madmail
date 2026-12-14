@@ -1593,3 +1593,417 @@ fn the_colour_mode_bootstrap_sets_both_classes() {
         );
     }
 }
+
+/// Public pages, docs, static assets, contact sharing, and `/new` through the
+/// real router.
+mod router_tour {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    struct Site {
+        app: axum::Router,
+        pool: chatmail_db::DbPool,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn site_with(cfg: AppConfig) -> Site {
+        let pool = init_memory_db().await.unwrap();
+        chatmail_db::seed_install_defaults(&pool).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+        app_state.auth.hydrate(&pool).await.unwrap();
+        let st = crate::WwwState::new(pool.clone(), app_state, cfg, dir.path());
+        Site {
+            app: crate::www_router(st),
+            pool,
+            _dir: dir,
+        }
+    }
+
+    async fn site() -> Site {
+        let mut cfg = AppConfig::default();
+        cfg.hostname = Some("mail.example.org".into());
+        site_with(cfg).await
+    }
+
+    impl Site {
+        async fn send(&self, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+            let resp = self.app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        async fn get(&self, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+            self.send(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "mail.example.org")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        }
+
+        async fn post_form(&self, uri: &str, form: &str) -> (StatusCode, String) {
+            let (s, _, b) = self
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form.to_string()))
+                        .unwrap(),
+                )
+                .await;
+            (s, b)
+        }
+
+        async fn post_json(&self, uri: &str, json: &str) -> (StatusCode, String) {
+            let (s, _, b) = self
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json.to_string()))
+                        .unwrap(),
+                )
+                .await;
+            (s, b)
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_pages_and_redirects() {
+        let site = site().await;
+        let (status, headers, _) = site.get("/docs").await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(headers[header::LOCATION], "/docs/");
+        let (status, _, body) = site.get("/docs/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<html"), "{body}");
+        for page in [
+            "general", "serve", "database", "docker", "relay", "domain", "tls", "admin",
+        ] {
+            let (status, _, body) = site.get(&format!("/docs/{page}")).await;
+            assert_eq!(status, StatusCode::OK, "/docs/{page}");
+            assert!(body.contains("<html"), "/docs/{page}");
+        }
+        assert_eq!(site.get("/docs/nope").await.0, StatusCode::NOT_FOUND);
+
+        set_setting(&site.pool, settings_keys::LANGUAGE, "fa")
+            .await
+            .unwrap();
+        let (status, _, _) = site.get("/docs/general").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn app_invite_template_and_catch_all() {
+        let site = site().await;
+        for uri in [
+            "/app",
+            "/inv/abc123",
+            "/index.html",
+            "/info.html",
+            "/security.html",
+        ] {
+            let (status, _, body) = site.get(uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                body.contains("<html") || body.contains("<!DOCTYPE"),
+                "{uri}"
+            );
+        }
+        // An unknown template is a render error (500), not a 404.
+        assert_eq!(
+            site.get("/nope.html").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(site.get("/no/such/asset").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn static_assets_have_mime_and_cache_headers() {
+        let site = site().await;
+        for (path, mime) in [
+            ("/main.css", "text/css"),
+            ("/main.js", "application/javascript"),
+            ("/logo.svg", "image/svg+xml"),
+        ] {
+            let (status, headers, _) = site.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers[header::CONTENT_TYPE], mime, "{path}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=86400",
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn external_www_dir_serves_live_files_without_caching() {
+        let www = tempfile::tempdir().unwrap();
+        std::fs::write(www.path().join("index.html"), "<html>custom index</html>").unwrap();
+        std::fs::write(www.path().join("site.css"), "body{}").unwrap();
+        std::fs::write(www.path().join("pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(www.path().join("photo.jpg"), [0xff, 0xd8]).unwrap();
+        std::fs::write(www.path().join("favicon.ico"), [0, 0, 1, 0]).unwrap();
+        std::fs::write(www.path().join("data.bin"), [1, 2, 3]).unwrap();
+        std::fs::write(
+            www.path().join("general_docs.html"),
+            "<html>legacy docs</html>",
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.www_dir = Some(www.path().to_path_buf());
+        let site = site_with(cfg).await;
+
+        let (status, _, body) = site.get("/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("custom index"), "{body}");
+        for (path, mime) in [
+            ("/site.css", "text/css"),
+            ("/pic.png", "image/png"),
+            ("/photo.jpg", "image/jpeg"),
+            ("/favicon.ico", "image/x-icon"),
+            ("/data.bin", "application/octet-stream"),
+        ] {
+            let (status, headers, _) = site.get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers[header::CONTENT_TYPE], mime, "{path}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "no-cache, must-revalidate",
+                "{path}"
+            );
+        }
+        // The embedded tree has docs/en/general.html, so the handler picks that
+        // name, then fails to render it from the custom tree, which lacks it.
+        // The legacy general_docs.html in the custom tree is never reached.
+        let (status, _, _) = site.get("/docs/general").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // A localized docs/en page wins over the legacy name.
+        std::fs::create_dir_all(www.path().join("docs/en")).unwrap();
+        std::fs::write(
+            www.path().join("docs/en/general.html"),
+            "<html>en docs</html>",
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.www_dir = Some(www.path().to_path_buf());
+        let site = site_with(cfg).await;
+        let (_, _, body) = site.get("/docs/general").await;
+        assert!(body.contains("en docs"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn binary_download_only_answers_get() {
+        let site = site().await;
+        let (status, _, _) = site
+            .send(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/madmail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let resp = site
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/madmail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let disposition = resp.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(
+            disposition.starts_with("attachment; filename="),
+            "{disposition}"
+        );
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "no-cache, no-store, must-revalidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn autoconfig_xml_names_the_mail_domain() {
+        let site = site().await;
+        let (status, headers, body) = site
+            .get("/.well-known/autoconfig/mail/config-v1.1.xml")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/xml"));
+        assert!(body.contains("clientConfig"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn contact_sharing_form_validation_and_view() {
+        let site = site().await;
+        // Off by default: the pages are hidden.
+        assert_eq!(site.get("/share").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            site.post_form("/share", "url=x").await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        set_setting(&site.pool, settings_keys::CONTACT_SHARING_ENABLED, "true")
+            .await
+            .unwrap();
+        assert_eq!(site.get("/share").await.0, StatusCode::OK);
+
+        for (form, want) in [
+            ("url=", "Invite URL is required"),
+            ("url=https%3A%2F%2Fevil.example%2F", "Only Delta Chat"),
+            (
+                "url=https%3A%2F%2Fi.delta.chat%2F%23abc&slug=ab",
+                "at least 3 characters",
+            ),
+            (
+                "url=https%3A%2F%2Fi.delta.chat%2F%23abc&slug=bad%2Fslug",
+                "",
+            ),
+            (
+                "url=https%3A%2F%2Fi.delta.chat%2F%23abc&slug=share",
+                "reserved",
+            ),
+        ] {
+            let (status, body) = site.post_form("/share", form).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{form}: {body}");
+            assert!(body.contains(want), "{form}: {body}");
+        }
+
+        let (status, body) = site
+            .post_form(
+                "/share",
+                "url=https%3A%2F%2Fi.delta.chat%2F%23ABCD&name=Alice&slug=aliceteam",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("aliceteam"), "{body}");
+        let (status, body) = site
+            .post_form(
+                "/share",
+                "url=https%3A%2F%2Fi.delta.chat%2F%23EFGH&slug=aliceteam",
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("already taken"), "{body}");
+        // A random slug when none is given.
+        let (status, _) = site
+            .post_form("/share", "url=https%3A%2F%2Fi.delta.chat%2F%23IJKL")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, body) = site.get("/aliceteam").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("ABCD"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn new_account_token_and_closed_registration() {
+        let site = site().await;
+        set_setting(&site.pool, settings_keys::REGISTRATION_OPEN, "true")
+            .await
+            .unwrap();
+        let (status, body) = site.post_json("/new", "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("@"), "{body}");
+
+        // An invalid token is refused, by query or body.
+        let (status, body) = site.post_json("/new?token=nope", "{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, _) = site.post_json("/new", r#"{"token":"nope"}"#).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        set_setting(
+            &site.pool,
+            settings_keys::REGISTRATION_TOKEN_REQUIRED,
+            "true",
+        )
+        .await
+        .unwrap();
+        let (status, body) = site.post_json("/new", "{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("token is required"), "{body}");
+
+        let token = "tour-token-0001";
+        chatmail_db::db_execute!(
+            &site.pool,
+            "INSERT INTO registration_tokens (token, max_uses, used_count, comment) VALUES (?, 1, 0, '')",
+            token
+        )
+        .unwrap();
+        let (status, body) = site
+            .post_json("/new", &format!(r#"{{"token":"{token}"}}"#))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        delete_setting(&site.pool, settings_keys::REGISTRATION_TOKEN_REQUIRED)
+            .await
+            .unwrap();
+        set_setting(&site.pool, settings_keys::REGISTRATION_OPEN, "false")
+            .await
+            .unwrap();
+        let (status, body) = site.post_json("/new", "{}").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("closed"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn webimap_send_requires_service_and_credentials() {
+        let site = site().await;
+        let (status, _) = site.post_json("/webimap/send", "{}").await;
+        assert_ne!(status, StatusCode::OK);
+        set_setting(&site.pool, settings_keys::WEBIMAP_ENABLED, "true")
+            .await
+            .unwrap();
+        set_setting(&site.pool, settings_keys::WEBSMTP_ENABLED, "true")
+            .await
+            .unwrap();
+        let send = r#"{"from":"ghost@example.org","to":["x@example.org"],"body":"hi"}"#;
+        let (status, body) = site.post_json("/websmtp/send", send).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, body) = site
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/websmtp/send")
+                    .header("X-Email", "ghost@example.org")
+                    .header("X-Password", "wrong-password-1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(send))
+                    .unwrap(),
+            )
+            .await
+            .then_status_body();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+
+    trait StatusBody {
+        fn then_status_body(self) -> (StatusCode, String);
+    }
+    impl StatusBody for (StatusCode, axum::http::HeaderMap, String) {
+        fn then_status_body(self) -> (StatusCode, String) {
+            (self.0, self.2)
+        }
+    }
+}

@@ -1011,4 +1011,184 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         }
     }
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-email", USER)
+            .header("x-password", PASS);
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        app.clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn every_endpoint_is_hidden_when_disabled() {
+        let (st, _dir) = test_www_state(false).await;
+        let app = www_router(st);
+        let flags = serde_json::json!({"mailbox": "INBOX", "uid": 1, "flags": [], "op": "add"});
+        for (method, uri, body) in [
+            ("GET", "/webimap/messages", None),
+            ("GET", "/webimap/message/1", None),
+            ("DELETE", "/webimap/message/1", None),
+            ("DELETE", "/webimap/messages/INBOX/1", None),
+            ("POST", "/webimap/message/flags", Some(flags)),
+        ] {
+            assert_eq!(
+                send(&app, method, uri, body).await,
+                StatusCode::NOT_FOUND,
+                "{method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_mailbox_missing_message_and_bad_op() {
+        let (st, _dir) = test_www_state(true).await;
+        seed_inbox(&st).await;
+        let app = www_router(st);
+        for (method, uri) in [
+            ("GET", "/webimap/messages?mailbox=Nope&wait=0"),
+            ("GET", "/webimap/message/1?mailbox=Nope"),
+            ("DELETE", "/webimap/message/1?mailbox=Nope"),
+            ("DELETE", "/webimap/messages/Nope/1"),
+        ] {
+            assert_eq!(
+                send(&app, method, uri, None).await,
+                StatusCode::BAD_REQUEST,
+                "{method} {uri}"
+            );
+        }
+        assert_eq!(
+            send(&app, "GET", "/webimap/message/999", None).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/webimap/messages/INBOX/999", None).await,
+            StatusCode::NOT_FOUND
+        );
+        let bad = |mailbox: &str, op: &str| {
+            Some(serde_json::json!({"mailbox": mailbox, "uid": 1, "flags": ["\\Seen"], "op": op}))
+        };
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/webimap/message/flags",
+                bad("INBOX", "toggle")
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, "POST", "/webimap/message/flags", bad("Nope", "add")).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // since_uid past the last message, with a short long-poll.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/webimap/messages?since_uid=100&wait=1")
+                    .header("x-email", USER)
+                    .header("x-password", PASS)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"[]");
+
+        // Delete by mailbox path.
+        assert_eq!(
+            send(&app, "DELETE", "/webimap/messages/INBOX/1", None).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn authentication_failures() {
+        let (st, _dir) = test_www_state(true).await;
+        let app = www_router(st.clone());
+        let anon = |uri: &str, email: Option<&str>, pass: Option<&str>| {
+            let mut b = Request::builder().uri(uri);
+            if let Some(e) = email {
+                b = b.header("x-email", e);
+            }
+            if let Some(p) = pass {
+                b = b.header("x-password", p);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        for (email, pass) in [
+            (None, Some(PASS)),
+            (Some(USER), None),
+            (Some(USER), Some("wrong-password")),
+            (Some("ghost@example.org"), Some(PASS)),
+        ] {
+            let status = app
+                .clone()
+                .oneshot(anon("/webimap/mailboxes", email, pass))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{email:?} {pass:?}");
+        }
+        st.app.auth.block(USER);
+        let status = app
+            .clone()
+            .oneshot(anon("/webimap/mailboxes", Some(USER), Some(PASS)))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn preflight_answers_options() {
+        let (st, _dir) = test_www_state(true).await;
+        let app = www_router(st);
+        for uri in [
+            "/webimap/mailboxes",
+            "/webimap/messages",
+            "/webimap/message/1",
+            "/webimap/message/flags",
+            "/webimap/messages/INBOX/1",
+            "/webimap/send",
+            "/websmtp/send",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri(uri)
+                        .header("origin", "https://app.example")
+                        .header("access-control-request-method", "GET")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "{uri}: {}", resp.status());
+        }
+    }
 }

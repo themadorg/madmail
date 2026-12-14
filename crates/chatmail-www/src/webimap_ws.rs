@@ -755,4 +755,526 @@ mod tests {
             .unwrap()
             .contains("unknown action: bogus"));
     }
+
+    fn bare_req(action: &str, data: Option<Value>) -> WsRequest {
+        WsRequest {
+            req_id: None,
+            action: action.into(),
+            data,
+        }
+    }
+
+    async fn first_uid(st: &WwwState, mailbox: &str) -> u32 {
+        let list = handle_ws_request(
+            st,
+            USER,
+            &ws_req(
+                "list_messages",
+                json!({ "mailbox": mailbox, "since_uid": 0 }),
+            ),
+        )
+        .await;
+        list.data[0]["uid"].as_u64().unwrap() as u32
+    }
+
+    async fn count(st: &WwwState, mailbox: &str) -> usize {
+        handle_ws_request(
+            st,
+            USER,
+            &ws_req(
+                "list_messages",
+                json!({ "mailbox": mailbox, "since_uid": 0 }),
+            ),
+        )
+        .await
+        .data
+        .as_array()
+        .unwrap()
+        .len()
+    }
+
+    #[tokio::test]
+    async fn every_action_rejects_a_malformed_payload() {
+        let (st, _dir) = test_www_state().await;
+        set_setting(&st.pool, settings_keys::WEBSMTP_ENABLED, "true")
+            .await
+            .unwrap();
+        for action in [
+            "send",
+            "fetch",
+            "list_messages",
+            "flags",
+            "delete",
+            "search",
+            "create_mailbox",
+            "delete_mailbox",
+            "rename_mailbox",
+            "copy",
+            "move",
+        ] {
+            // Missing `data` is treated as `{}`, which lacks required fields.
+            for data in [None, Some(json!({ "uid": "not-a-number", "to": "x" }))] {
+                let resp = handle_ws_request(&st, USER, &bare_req(action, data.clone())).await;
+                assert_eq!(resp.action, "error", "{action} {data:?}");
+                assert_eq!(resp.req_id, "", "{action}");
+                let msg = resp.data.as_str().unwrap();
+                assert!(
+                    msg.starts_with(&format!("invalid {action} payload: ")),
+                    "{action}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_without_req_id_omit_it_on_the_wire() {
+        let (st, _dir) = test_www_state().await;
+        let resp = handle_ws_request(&st, USER, &bare_req("list_mailboxes", None)).await;
+        let wire = serde_json::to_value(&resp).unwrap();
+        assert!(wire.get("req_id").is_none(), "{wire}");
+        assert_eq!(wire["action"], "result");
+
+        let with_id = handle_ws_request(&st, USER, &ws_req("list_mailboxes", json!({}))).await;
+        assert_eq!(serde_json::to_value(&with_id).unwrap()["req_id"], "req-1");
+    }
+
+    #[tokio::test]
+    async fn flags_accepts_only_add_remove_and_set() {
+        let (st, _dir) = test_www_state().await;
+        for op in ["add", "remove", "set"] {
+            let resp = handle_ws_request(&st, USER, &ws_req("flags", json!({ "op": op }))).await;
+            assert_eq!(resp.action, "result", "{op}");
+            assert_eq!(resp.data["status"], "ok");
+        }
+        let resp = handle_ws_request(&st, USER, &ws_req("flags", json!({ "op": "toggle" }))).await;
+        assert_eq!(resp.action, "error");
+        assert_eq!(resp.data, json!("invalid op: must be add, remove, or set"));
+    }
+
+    #[tokio::test]
+    async fn fetch_and_delete_report_missing_messages_and_mailboxes() {
+        let (st, _dir) = test_www_state().await;
+        seed_inbox(&st).await;
+        for action in ["fetch", "delete"] {
+            let resp = handle_ws_request(&st, USER, &ws_req(action, json!({ "uid": 9999 }))).await;
+            assert_eq!(
+                (resp.action.as_str(), resp.data.clone()),
+                ("error", json!("message not found")),
+                "{action}"
+            );
+            let resp = handle_ws_request(
+                &st,
+                USER,
+                &ws_req(action, json!({ "mailbox": "Nope", "uid": 1 })),
+            )
+            .await;
+            assert_eq!(resp.action, "error", "{action}");
+            assert_eq!(resp.data, json!("unknown mailbox"), "{action}");
+        }
+        assert_eq!(count(&st, "INBOX").await, 1, "nothing was deleted");
+    }
+
+    #[tokio::test]
+    async fn mailbox_management_rejects_unknown_and_duplicate_names() {
+        let (st, _dir) = test_www_state().await;
+        let created = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("create_mailbox", json!({ "name": "Archive" })),
+        )
+        .await;
+        assert_eq!(created.action, "result");
+        // Creating an existing mailbox is currently idempotent.
+        let again = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("create_mailbox", json!({ "name": "Archive" })),
+        )
+        .await;
+        assert_eq!(again.action, "result");
+        for (action, data, msg) in [
+            (
+                "create_mailbox",
+                json!({ "name": "  " }),
+                "missing mailbox name",
+            ),
+            (
+                "create_mailbox",
+                json!({ "name": "inbox" }),
+                "cannot create INBOX",
+            ),
+            (
+                "delete_mailbox",
+                json!({ "name": "INBOX" }),
+                "cannot delete INBOX",
+            ),
+        ] {
+            let resp = handle_ws_request(&st, USER, &ws_req(action, data)).await;
+            assert_eq!(resp.action, "error", "{action}");
+            assert_eq!(resp.data, json!(msg), "{action}");
+        }
+        handle_ws_request(
+            &st,
+            USER,
+            &ws_req("create_mailbox", json!({ "name": "Saved" })),
+        )
+        .await;
+        let clash = handle_ws_request(
+            &st,
+            USER,
+            &ws_req(
+                "rename_mailbox",
+                json!({ "old_name": "Archive", "new_name": "Saved" }),
+            ),
+        )
+        .await;
+        assert_eq!(clash.action, "error");
+        assert_eq!(clash.data, json!("mailbox already exists"));
+
+        let renamed = handle_ws_request(
+            &st,
+            USER,
+            &ws_req(
+                "rename_mailbox",
+                json!({ "oldName": "Missing", "newName": "Other" }),
+            ),
+        )
+        .await;
+        assert_eq!(renamed.action, "error");
+        assert_eq!(renamed.data, json!("unknown mailbox"));
+
+        let deleted = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("delete_mailbox", json!({ "name": "Missing" })),
+        )
+        .await;
+        assert_eq!(deleted.action, "error");
+        assert_eq!(deleted.data, json!("unknown mailbox"));
+    }
+
+    #[tokio::test]
+    async fn copy_and_move_require_a_destination_and_relocate_messages() {
+        let (st, _dir) = test_www_state().await;
+        seed_inbox(&st).await;
+        handle_ws_request(
+            &st,
+            USER,
+            &ws_req("create_mailbox", json!({ "name": "Archive" })),
+        )
+        .await;
+        let uid = first_uid(&st, "INBOX").await;
+
+        for action in ["copy", "move"] {
+            for data in [
+                json!({ "uid": uid }),
+                json!({ "uid": uid, "dest_mailbox": "" }),
+            ] {
+                let resp = handle_ws_request(&st, USER, &ws_req(action, data)).await;
+                assert_eq!(resp.action, "error", "{action}");
+                assert_eq!(resp.data, json!("missing dest_mailbox"));
+            }
+            let resp = handle_ws_request(
+                &st,
+                USER,
+                &ws_req(action, json!({ "uid": 9999, "destination": "Archive" })),
+            )
+            .await;
+            assert_eq!(resp.data, json!("message not found"), "{action}");
+        }
+
+        let copied = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("copy", json!({ "uid": uid, "destination": "Archive" })),
+        )
+        .await;
+        assert_eq!(copied.action, "result");
+        assert_eq!(copied.data["status"], "copied");
+        assert_eq!(count(&st, "INBOX").await, 1);
+        assert_eq!(count(&st, "Archive").await, 1);
+
+        let moved = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("move", json!({ "uid": uid, "dest_mailbox": "Archive" })),
+        )
+        .await;
+        assert_eq!(moved.action, "result");
+        assert_eq!(moved.data["status"], "moved");
+        assert_eq!(count(&st, "INBOX").await, 0);
+        assert_eq!(count(&st, "Archive").await, 2);
+
+        let archived = first_uid(&st, "Archive").await;
+        let fetched = handle_ws_request(
+            &st,
+            USER,
+            &ws_req("fetch", json!({ "mailbox": "Archive", "uid": archived })),
+        )
+        .await;
+        assert_eq!(fetched.action, "result");
+        assert!(fetched.data["body"]
+            .as_str()
+            .unwrap()
+            .contains("WebSocket body"));
+    }
+
+    #[tokio::test]
+    async fn send_with_websmtp_enabled_validates_recipients_and_encryption() {
+        let (st, _dir) = test_www_state().await;
+        set_setting(&st.pool, settings_keys::WEBSMTP_ENABLED, "true")
+            .await
+            .unwrap();
+        let resp =
+            handle_ws_request(&st, USER, &ws_req("send", json!({ "to": [], "body": "x" }))).await;
+        assert_eq!(resp.data, json!("missing recipients"));
+
+        let plaintext = format!(
+            "From: {USER}\r\nTo: bob@remote.example\r\nSubject: hi\r\n\
+             Message-ID: <plain@x.org>\r\nDate: Thu, 1 Feb 2024 10:00:00 +0000\r\n\r\nhello\r\n"
+        );
+        let resp = handle_ws_request(
+            &st,
+            USER,
+            &ws_req(
+                "send",
+                json!({ "to": ["bob@remote.example"], "body": plaintext }),
+            ),
+        )
+        .await;
+        assert_eq!(resp.action, "error");
+        let msg = resp.data.as_str().unwrap();
+        assert!(msg.starts_with("Encryption Needed"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn ws_authenticate_rejects_bad_credentials_and_header_values() {
+        let (st, _dir) = test_www_state().await;
+        assert_eq!(
+            ws_authenticate(&st.app, &st.pool, USER, PASS)
+                .await
+                .unwrap(),
+            USER
+        );
+        let err = ws_authenticate(&st.app, &st.pool, USER, "wrong")
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("auth failed ("), "{err}");
+        // Control characters cannot be carried in the synthetic auth headers.
+        assert!(ws_authenticate(&st.app, &st.pool, "u@x.org\n", PASS)
+            .await
+            .is_err());
+        assert!(ws_authenticate(&st.app, &st.pool, USER, "pa\nss")
+            .await
+            .is_err());
+    }
+
+    /// Live socket tests: a real `/webimap/ws` upgrade served by the www router.
+    mod socket {
+        use std::time::Duration;
+
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+
+        use super::*;
+
+        type Client = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn serve(st: WwwState) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = crate::www_router(st);
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            addr
+        }
+
+        fn url(addr: std::net::SocketAddr, query: &str) -> String {
+            format!("ws://{addr}/webimap/ws?{query}")
+        }
+
+        async fn connect(addr: std::net::SocketAddr, query: &str) -> Client {
+            tokio_tungstenite::connect_async(url(addr, query))
+                .await
+                .expect("websocket upgrade")
+                .0
+        }
+
+        /// Next JSON text frame, skipping control frames.
+        async fn next_json(client: &mut Client) -> Value {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+                    .await
+                    .expect("frame before timeout")
+                    .expect("stream open")
+                    .expect("valid frame");
+                if let Frame::Text(text) = frame {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+
+        /// Next JSON frame whose `action` is not a push notification.
+        async fn next_reply(client: &mut Client) -> Value {
+            loop {
+                let v = next_json(client).await;
+                if v["action"] != "new_message" {
+                    return v;
+                }
+            }
+        }
+
+        async fn send(client: &mut Client, v: Value) {
+            client
+                .send(Frame::Text(v.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        /// The server ends the session: a close frame, EOF, or a reset.
+        async fn assert_closed(client: &mut Client) {
+            let end = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match client.next().await {
+                        None | Some(Err(_)) | Some(Ok(Frame::Close(_))) => return,
+                        Some(Ok(_)) => continue,
+                    }
+                }
+            })
+            .await;
+            assert!(end.is_ok(), "server kept the socket open");
+        }
+
+        #[tokio::test]
+        async fn bad_credentials_or_mailbox_close_the_socket() {
+            let (st, _dir) = test_www_state().await;
+            let addr = serve(st).await;
+            for query in [
+                format!("email={USER}&password=wrong"),
+                format!("email={USER}&password={PASS}&mailbox=Archive"),
+            ] {
+                let mut client = connect(addr, &query).await;
+                assert_closed(&mut client).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn disabled_webimap_refuses_the_upgrade() {
+            let (st, _dir) = test_www_state().await;
+            set_setting(&st.pool, settings_keys::WEBIMAP_ENABLED, "false")
+                .await
+                .unwrap();
+            let addr = serve(st).await;
+            let err = tokio_tungstenite::connect_async(url(
+                addr,
+                &format!("email={USER}&password={PASS}"),
+            ))
+            .await
+            .unwrap_err();
+            match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    assert!(!resp.status().is_success(), "{}", resp.status());
+                }
+                other => panic!("expected an HTTP refusal, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn ping_invalid_json_and_commands_round_trip() {
+            let (st, _dir) = test_www_state().await;
+            let addr = serve(st).await;
+            let mut client = connect(addr, &format!("email={USER}&password={PASS}")).await;
+
+            for ping in [r#"{"type":"ping"}"#, r#"{"type": "ping"}"#] {
+                client.send(Frame::Text(ping.into())).await.unwrap();
+                assert_eq!(
+                    next_reply(&mut client).await,
+                    json!({ "action": "pong", "data": {} })
+                );
+            }
+
+            client.send(Frame::Text("{not json".into())).await.unwrap();
+            assert_eq!(
+                next_reply(&mut client).await,
+                json!({ "action": "error", "data": "invalid JSON" })
+            );
+
+            // Binary frames are ignored, not answered.
+            client
+                .send(Frame::Binary(vec![1, 2, 3].into()))
+                .await
+                .unwrap();
+            send(
+                &mut client,
+                json!({ "req_id": "r7", "action": "list_mailboxes" }),
+            )
+            .await;
+            let reply = next_reply(&mut client).await;
+            assert_eq!(reply["req_id"], "r7");
+            assert_eq!(reply["action"], "result");
+            assert_eq!(reply["data"][0]["name"], "INBOX");
+
+            send(&mut client, json!({ "req_id": "r8", "action": "nope" })).await;
+            let reply = next_reply(&mut client).await;
+            assert_eq!(
+                reply,
+                json!({ "req_id": "r8", "action": "error", "data": "unknown action: nope" })
+            );
+
+            client.send(Frame::Close(None)).await.unwrap();
+            assert_closed(&mut client).await;
+        }
+
+        #[tokio::test]
+        async fn new_inbox_messages_are_pushed_once() {
+            let (st, _dir) = test_www_state().await;
+            seed_inbox(&st).await;
+            let addr = serve(st.clone()).await;
+
+            // since_uid=0: the existing message is pushed on the first tick.
+            let mut client = connect(addr, &format!("email={USER}&password={PASS}")).await;
+            let first = next_json(&mut client).await;
+            assert_eq!(first["action"], "new_message");
+            assert_eq!(first["data"]["envelope"]["subject"], "WS test");
+            let first_uid = first["data"]["uid"].as_u64().unwrap();
+
+            write_blob(&st.app.mailbox_store, USER, "ws-msg-2", &sample_message())
+                .await
+                .unwrap();
+            let second = next_json(&mut client).await;
+            assert_eq!(second["action"], "new_message");
+            assert!(second["data"]["uid"].as_u64().unwrap() > first_uid);
+
+            // A command still answers between pushes, and nothing is pushed twice.
+            send(
+                &mut client,
+                json!({ "req_id": "after", "action": "list_mailboxes" }),
+            )
+            .await;
+            let reply = next_json(&mut client).await;
+            assert_eq!(reply["req_id"], "after", "unexpected frame {reply}");
+            client.close(None).await.unwrap();
+
+            // since_uid past the newest message: nothing old is replayed.
+            let mut client = connect(
+                addr,
+                &format!("email={USER}&password={PASS}&since_uid={}", u32::MAX),
+            )
+            .await;
+            send(
+                &mut client,
+                json!({ "req_id": "q", "action": "list_mailboxes" }),
+            )
+            .await;
+            let reply = next_json(&mut client).await;
+            assert_eq!(reply["req_id"], "q", "unexpected frame {reply}");
+            let quiet =
+                tokio::time::timeout(Duration::from_millis(2500), next_json(&mut client)).await;
+            assert!(quiet.is_err(), "unexpected push {:?}", quiet.ok());
+        }
+    }
 }
