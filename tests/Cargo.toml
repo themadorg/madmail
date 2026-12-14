@@ -12,7 +12,7 @@ path = "lib.rs"
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
 chatmail-fed = { workspace = true }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 assert_cmd = "2"
 predicates = "3"
 base64 = "0.22"

@@ -18,8 +18,13 @@
 use chatmail::boot;
 use chatmail::ctl::{self, print_error_json};
 use chatmail_config::{Cli, Command};
+use rustls::crypto::aws_lc_rs::default_provider;
 
 fn main() {
+    // reqwest and the ACME client take the process default;
+    // without one reqwest falls back to ring.
+    let _ = default_provider().install_default();
+
     // Retain identity strings before the Windows service dispatcher returns.
     ctl::retain_build_version_marker();
     chatmail_admin_web::retain_admin_web_generation();

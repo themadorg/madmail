@@ -30,6 +30,6 @@ tokio-rustls = { workspace = true }
 chatmail-auth = { workspace = true }
 chatmail-db = { workspace = true }
 imap-proto = "0.16"
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }

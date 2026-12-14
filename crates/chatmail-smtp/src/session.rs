@@ -2457,14 +2457,18 @@ mod tests {
 
     fn loopback_tls_configs() -> (Arc<ServerConfig>, Arc<rustls::ClientConfig>) {
         use rcgen::generate_simple_self_signed;
+        use rustls::crypto::aws_lc_rs::default_provider;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::{ClientConfig, RootCertStore};
 
         let rc = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = CertificateDer::from(rc.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(rc.key_pair.serialize_der().into());
+        let provider = Arc::new(default_provider());
         let server = Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone()], key)
                 .unwrap(),
@@ -2472,7 +2476,9 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
         let client = Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

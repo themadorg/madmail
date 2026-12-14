@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chatmail_types::{ChatmailError, Result};
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use rustls_pemfile::{certs, private_key};
@@ -44,9 +45,9 @@ pub fn load_server_config_with_alpn(
 ) -> Result<Arc<ServerConfig>> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
+    let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
         .map_err(|e| ChatmailError::config(format!("TLS server config: {e}")))?;
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(Arc::new(config))
@@ -172,20 +173,14 @@ BCsnj4xR6GA3R0A=\n\
         (cert, key)
     }
 
-    fn init_crypto() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     #[test]
     fn loads_sec1_ecdsa_p256() {
-        init_crypto();
         let (cert, key) = write_pair(EC_CERT, EC_SEC1_KEY);
         load_server_config(cert.path(), key.path()).expect("SEC1 EC key must load");
     }
 
     #[test]
     fn loads_rsa_pkcs1() {
-        init_crypto();
         let (cert, key) = write_pair(RSA_CERT, RSA_PKCS1_KEY);
         load_server_config(cert.path(), key.path()).expect("PKCS#1 RSA key must load");
     }
@@ -202,7 +197,6 @@ BCsnj4xR6GA3R0A=\n\
     /// P12-UT03: ALPN tokens land in the built ServerConfig, in the given order.
     #[test]
     fn p12_ut03_alpn_tokens_reach_server_config() {
-        init_crypto();
         let (cert, key) = write_pair(EC_CERT, EC_SEC1_KEY);
         let cfg = load_server_config_with_alpn(
             cert.path(),
@@ -220,7 +214,6 @@ BCsnj4xR6GA3R0A=\n\
     /// and must keep negotiating with no ALPN extension.
     #[test]
     fn p12_ut04_plain_loader_advertises_no_alpn() {
-        init_crypto();
         let (cert, key) = write_pair(EC_CERT, EC_SEC1_KEY);
         let cfg = load_server_config(cert.path(), key.path()).expect("plain config must load");
         assert!(cfg.alpn_protocols.is_empty());

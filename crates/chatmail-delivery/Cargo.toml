@@ -33,7 +33,7 @@ hickory-resolver = { version = "0.26.2", default-features = false, features = ["
 chatmail-db = { workspace = true }
 chatmail-smtp = { path = "../chatmail-smtp" }
 chatmail-state = { workspace = true }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"

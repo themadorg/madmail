@@ -515,8 +515,9 @@ mod tests {
     use std::time::Duration;
 
     use chatmail_config::CredentialPolicy;
+    use rustls::crypto::aws_lc_rs::default_provider;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use rustls::{ClientConfig, RootCertStore};
+    use rustls::{ClientConfig, NamedGroup, RootCertStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -584,7 +585,9 @@ mod tests {
             &self,
             alpn: &[Vec<u8>],
         ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-            let mut cfg = ClientConfig::builder()
+            let mut cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(self.roots.clone())
                 .with_no_client_auth();
             cfg.alpn_protocols = alpn.to_vec();
@@ -611,8 +614,6 @@ mod tests {
     }
 
     async fn harness() -> Harness {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let rc = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = CertificateDer::from(rc.cert.der().to_vec());
         let mut roots = RootCertStore::empty();
@@ -759,6 +760,16 @@ mod tests {
         h.cancel.cancel();
     }
 
+    /// A client offering the hybrid post-quantum key exchange gets it.
+    #[tokio::test]
+    async fn handshake_negotiates_x25519mlkem768() {
+        let h = harness().await;
+        let stream = h.connect(&[]).await.expect("handshake");
+        let group = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
+        h.cancel.cancel();
+    }
+
     /// P12-IT09: an admin toggle changes what the port does, on the next
     /// connection, without restarting or rebinding.
     ///
@@ -821,12 +832,12 @@ mod tests {
     async fn imap_only_listener(
         alpn: &[&[u8]],
     ) -> (std::net::SocketAddr, RootCertStore, CancellationToken) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let rc = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = CertificateDer::from(rc.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(rc.key_pair.serialize_der().into());
-        let mut server = ServerConfig::builder()
+        let mut server = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();
@@ -877,7 +888,9 @@ mod tests {
         roots: &RootCertStore,
         alpn: &[Vec<u8>],
     ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let mut cfg = ClientConfig::builder()
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots.clone())
             .with_no_client_auth();
         cfg.alpn_protocols = alpn.to_vec();
@@ -1087,8 +1100,6 @@ mod tests {
     /// Shared-port harness whose certificate also covers the mail hostnames, so a
     /// client can present them as SNI.
     async fn sni_harness() -> Harness {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let rc = rcgen::generate_simple_self_signed(vec![
             "localhost".into(),
             "imap.localhost".into(),
@@ -1148,7 +1159,9 @@ mod tests {
     /// Connect presenting `host` as SNI and offering `alpn`, then return the first
     /// bytes the server sends after `send`.
     async fn probe_sni(h: &Harness, host: &str, alpn: &[Vec<u8>], send: &[u8]) -> String {
-        let mut cfg = ClientConfig::builder()
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(h.roots.clone())
             .with_no_client_auth();
         cfg.alpn_protocols = alpn.to_vec();
