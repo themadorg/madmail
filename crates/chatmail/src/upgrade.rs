@@ -982,7 +982,7 @@ fn stop_upgrade_units(units: &[String]) {
         run_systemctl(&["stop", unit]);
     }
     // Stopping a unit that does not exist prints "Unit ... not loaded" (#242).
-    if legacy_iroh_unit_installed(&legacy_install::system_roots()) {
+    if legacy_iroh_unit_loaded() {
         run_systemctl(&["stop", LEGACY_IROH_UNIT]);
     }
     thread::sleep(Duration::from_secs(1));
@@ -998,19 +998,30 @@ fn start_upgrade_units(units: &[String]) -> bool {
 /// the relay as a subprocess, so most hosts never have this unit.
 const LEGACY_IROH_UNIT: &str = "iroh-relay.service";
 
-/// Whether a legacy `iroh-relay.service` unit file exists. Upgrade stops and
-/// starts the unit only then, so hosts without it see no systemctl error.
-/// A masked unit (a link to `/dev/null`) is not a file and counts as absent.
-fn legacy_iroh_unit_installed(roots: &legacy_install::Roots) -> bool {
-    std::iter::once(&roots.etc_unit_dir)
-        .chain(&roots.vendor_unit_dirs)
-        .any(|dir| dir.join(LEGACY_IROH_UNIT).is_file())
+/// Whether systemd has a legacy `iroh-relay.service` loaded. Upgrade stops
+/// and starts the unit only then, so hosts without it see no systemctl error.
+///
+/// systemd decides, not a unit-file lookup: a masked unit (a `/dev/null` link
+/// in `/etc` over a vendor file) reports `masked` and is left alone, and units
+/// in any search path (`/run`, `/usr/local/lib`, ...) are found. Without
+/// systemctl the unit counts as absent.
+fn legacy_iroh_unit_loaded() -> bool {
+    Command::new("systemctl")
+        .args(["show", "--property=LoadState", "--value", LEGACY_IROH_UNIT])
+        .output()
+        .map(|out| out.status.success() && load_state_is_loaded(&out.stdout))
+        .unwrap_or(false)
+}
+
+/// `systemctl show --property=LoadState --value` prints `loaded` for a unit
+/// with a usable unit file; `not-found`, `masked`, `bad-setting` and `error`
+/// mean there is nothing to stop or start.
+fn load_state_is_loaded(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout).trim() == "loaded"
 }
 
 fn start_iroh_if_present() {
-    if legacy_iroh_unit_installed(&legacy_install::system_roots())
-        && !systemctl_succeeded(&["start", LEGACY_IROH_UNIT])
-    {
+    if legacy_iroh_unit_loaded() && !systemctl_succeeded(&["start", LEGACY_IROH_UNIT]) {
         eprintln!(
             "⚠️ Warning: failed to start {LEGACY_IROH_UNIT}; try: systemctl start {LEGACY_IROH_UNIT}"
         );
@@ -3122,44 +3133,21 @@ httpd.handle_request()
         }
     }
 
-    /// #242: upgrade touches `iroh-relay.service` only when its unit file exists.
+    /// #242: upgrade touches `iroh-relay.service` only when systemd has it loaded.
     #[test]
-    fn legacy_iroh_unit_is_detected_only_when_a_unit_file_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let etc = dir.path().join("etc/systemd/system");
-        let lib = dir.path().join("lib/systemd/system");
-        let usr_lib = dir.path().join("usr/lib/systemd/system");
-        for d in [&etc, &lib, &usr_lib] {
-            fs::create_dir_all(d).unwrap();
-        }
-        let roots = legacy_install::Roots {
-            bin_dir: dir.path().join("bin"),
-            etc_unit_dir: etc.clone(),
-            vendor_unit_dirs: vec![lib.clone(), usr_lib.clone()],
-            install_root: dir.path().join("opt"),
-        };
-
-        // A v2 install: only the madmail unit.
-        fs::write(etc.join("madmail.service"), "[Service]\n").unwrap();
-        assert!(!legacy_iroh_unit_installed(&roots));
-
-        // A unit file in any systemd unit directory counts.
-        fs::write(usr_lib.join(LEGACY_IROH_UNIT), "[Service]\n").unwrap();
-        assert!(legacy_iroh_unit_installed(&roots));
-        fs::remove_file(usr_lib.join(LEGACY_IROH_UNIT)).unwrap();
-        fs::write(etc.join(LEGACY_IROH_UNIT), "[Service]\n").unwrap();
-        assert!(legacy_iroh_unit_installed(&roots));
-        fs::remove_file(etc.join(LEGACY_IROH_UNIT)).unwrap();
-
-        // A directory with the unit's name is not a unit file.
-        fs::create_dir(lib.join(LEGACY_IROH_UNIT)).unwrap();
-        assert!(!legacy_iroh_unit_installed(&roots));
-
-        // A masked unit links to /dev/null and is left alone.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("/dev/null", etc.join(LEGACY_IROH_UNIT)).unwrap();
-            assert!(!legacy_iroh_unit_installed(&roots));
+    fn legacy_iroh_unit_counts_only_when_systemd_has_it_loaded() {
+        assert!(load_state_is_loaded(b"loaded\n"));
+        assert!(load_state_is_loaded(b"loaded"));
+        // No unit (#242), a masked unit, and broken units are left alone.
+        for state in [
+            "not-found\n",
+            "masked\n",
+            "bad-setting\n",
+            "error\n",
+            "",
+            "\n",
+        ] {
+            assert!(!load_state_is_loaded(state.as_bytes()), "{state:?}");
         }
     }
 }
