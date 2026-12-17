@@ -981,7 +981,10 @@ fn stop_upgrade_units(units: &[String]) {
     for unit in units {
         run_systemctl(&["stop", unit]);
     }
-    run_systemctl(&["stop", "iroh-relay.service"]);
+    // Stopping a unit that does not exist prints "Unit ... not loaded" (#242).
+    if legacy_iroh_unit_installed(&legacy_install::system_roots()) {
+        run_systemctl(&["stop", LEGACY_IROH_UNIT]);
+    }
     thread::sleep(Duration::from_secs(1));
 }
 
@@ -991,11 +994,25 @@ fn start_upgrade_units(units: &[String]) -> bool {
         .all(|unit| systemctl_succeeded(&["start", unit]))
 }
 
+/// Separate relay unit from legacy Madmail/cmdeploy installs. Madmail v2 runs
+/// the relay as a subprocess, so most hosts never have this unit.
+const LEGACY_IROH_UNIT: &str = "iroh-relay.service";
+
+/// Whether a legacy `iroh-relay.service` unit file exists. Upgrade stops and
+/// starts the unit only then, so hosts without it see no systemctl error.
+/// A masked unit (a link to `/dev/null`) is not a file and counts as absent.
+fn legacy_iroh_unit_installed(roots: &legacy_install::Roots) -> bool {
+    std::iter::once(&roots.etc_unit_dir)
+        .chain(&roots.vendor_unit_dirs)
+        .any(|dir| dir.join(LEGACY_IROH_UNIT).is_file())
+}
+
 fn start_iroh_if_present() {
-    let iroh_unit = PathBuf::from("/etc/systemd/system/iroh-relay.service");
-    if iroh_unit.is_file() && !systemctl_succeeded(&["start", "iroh-relay.service"]) {
+    if legacy_iroh_unit_installed(&legacy_install::system_roots())
+        && !systemctl_succeeded(&["start", LEGACY_IROH_UNIT])
+    {
         eprintln!(
-            "⚠️ Warning: failed to start iroh-relay.service; try: systemctl start iroh-relay.service"
+            "⚠️ Warning: failed to start {LEGACY_IROH_UNIT}; try: systemctl start {LEGACY_IROH_UNIT}"
         );
     }
 }
@@ -3102,6 +3119,47 @@ httpd.handle_request()
             ] {
                 warn_if_default_linux_asset(url);
             }
+        }
+    }
+
+    /// #242: upgrade touches `iroh-relay.service` only when its unit file exists.
+    #[test]
+    fn legacy_iroh_unit_is_detected_only_when_a_unit_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc/systemd/system");
+        let lib = dir.path().join("lib/systemd/system");
+        let usr_lib = dir.path().join("usr/lib/systemd/system");
+        for d in [&etc, &lib, &usr_lib] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let roots = legacy_install::Roots {
+            bin_dir: dir.path().join("bin"),
+            etc_unit_dir: etc.clone(),
+            vendor_unit_dirs: vec![lib.clone(), usr_lib.clone()],
+            install_root: dir.path().join("opt"),
+        };
+
+        // A v2 install: only the madmail unit.
+        fs::write(etc.join("madmail.service"), "[Service]\n").unwrap();
+        assert!(!legacy_iroh_unit_installed(&roots));
+
+        // A unit file in any systemd unit directory counts.
+        fs::write(usr_lib.join(LEGACY_IROH_UNIT), "[Service]\n").unwrap();
+        assert!(legacy_iroh_unit_installed(&roots));
+        fs::remove_file(usr_lib.join(LEGACY_IROH_UNIT)).unwrap();
+        fs::write(etc.join(LEGACY_IROH_UNIT), "[Service]\n").unwrap();
+        assert!(legacy_iroh_unit_installed(&roots));
+        fs::remove_file(etc.join(LEGACY_IROH_UNIT)).unwrap();
+
+        // A directory with the unit's name is not a unit file.
+        fs::create_dir(lib.join(LEGACY_IROH_UNIT)).unwrap();
+        assert!(!legacy_iroh_unit_installed(&roots));
+
+        // A masked unit links to /dev/null and is left alone.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/null", etc.join(LEGACY_IROH_UNIT)).unwrap();
+            assert!(!legacy_iroh_unit_installed(&roots));
         }
     }
 }
