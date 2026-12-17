@@ -23,7 +23,7 @@ Parts:
 import os
 import time
 import subprocess
-from utils.accounts import account_addr
+from utils.accounts import account_addr, contact_has_key
 
 # Journal: chatmail `maddy install` may use `madmail.service` or `maddy.service` — query both.
 _JOURNAL_MADDY = "journalctl -u maddy.service -u madmail.service"
@@ -233,9 +233,7 @@ def run(rpc, dc, acc1, acc2, remote1, remote2, timestamp, server_info=None):
     # Step 1: Ensure acc1 and acc2 are securely joined
     print("\nStep 1: Ensuring secure join between acc1 and acc2 (cross-server)...")
     contact_on_acc2 = acc2.get_contact_by_addr(acc1_email)
-    already_verified = False
-    if contact_on_acc2:
-        already_verified = contact_on_acc2.get_snapshot().e2ee_avail
+    already_verified = contact_has_key(contact_on_acc2)
 
     if already_verified:
         print("  Secure join already established, skipping.")

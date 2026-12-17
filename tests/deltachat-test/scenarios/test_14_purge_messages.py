@@ -4,7 +4,7 @@ import requests
 
 from scenarios import test_03_secure_join
 from utils.ssh import run_ssh_command
-from utils.accounts import account_addr
+from utils.accounts import account_addr, contact_has_key
 
 
 def _get_admin_token(remote):
@@ -145,7 +145,7 @@ def run(rpc, dc, acc_sender, acc_receiver, remote1, remote2):
     receiver_addr = account_addr(acc_receiver)
 
     contact = acc_sender.get_contact_by_addr(receiver_addr)
-    if not contact or not contact.get_snapshot().e2ee_avail:
+    if not contact_has_key(contact):
         print(f"Secure-joining {sender_addr} <-> {receiver_addr}...")
         test_03_secure_join.run(rpc, acc_sender, acc_receiver)
         time.sleep(2)
