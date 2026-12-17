@@ -4,7 +4,7 @@ import requests
 
 from scenarios import test_03_secure_join
 from utils.ssh import run_ssh_command
-from utils.accounts import account_addr, contact_has_key
+from utils.accounts import account_addr, contact_has_key, restart_accounts_io
 
 
 def _get_admin_token(remote):
@@ -119,7 +119,9 @@ def _mark_some_messages_seen_on_server(remote, username, count=2):
 
 
 def _wait_for_messages(receiver, count=5, timeout=90):
-    receiver.configure()
+    # Reconnect to fetch now. configure() needs a transport since Delta Chat 2.63
+    # and fails with "Missing email address" on an already configured account.
+    restart_accounts_io(receiver, settle_seconds=0)
     deadline = time.time() + timeout
     while time.time() < deadline:
         for chat in receiver.get_chatlist():

@@ -23,7 +23,7 @@ Parts:
 import os
 import time
 import subprocess
-from utils.accounts import account_addr, contact_has_key
+from utils.accounts import account_addr, contact_has_key, restart_accounts_io
 
 # Journal: chatmail `maddy install` may use `madmail.service` or `maddy.service` — query both.
 _JOURNAL_MADDY = "journalctl -u maddy.service -u madmail.service"
@@ -277,8 +277,7 @@ def run(rpc, dc, acc1, acc2, remote1, remote2, timestamp, server_info=None):
     print(f"  Acc2: {acc2_email}  |  Acc3: {acc3_email}")
 
     print(f"\nStep 5: Secure join between acc2 and acc3 (both on server 2)...")
-    acc2.configure()
-    time.sleep(2)
+    restart_accounts_io(acc2, settle_seconds=2)
 
     try:
         test_03_secure_join.run(rpc, acc2, acc3)
