@@ -1,3 +1,10 @@
+# [2.49.1](https://github.com/themadorg/madmail/compare/v2.49.0-unstable...v2.49.1-unstable) (2026-12-18)
+
+### Bug Fixes
+
+* **upgrade:** ask systemd whether iroh-relay.service is loaded ([a23b627](https://github.com/themadorg/madmail/commit/a23b62749d468e3e86427a75919ac12a580cb0d3))
+* **upgrade:** skip iroh-relay.service when its unit is not installed ([da8f2d2](https://github.com/themadorg/madmail/commit/da8f2d25f0a84cbb60e70194a97ba81f6143a370)), [#242](https://github.com/themadorg/madmail/issues/242)
+
 # [2.49.0](https://github.com/themadorg/madmail/compare/v2.48.0-unstable...v2.49.0-unstable) (2026-12-14)
 
 ### Features
