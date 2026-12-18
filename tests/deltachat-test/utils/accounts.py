@@ -62,6 +62,18 @@ def account_password(account) -> str:
     )
 
 
+def contact_has_key(contact) -> bool:
+    """Whether this account knows the contact's public key.
+
+    Delta Chat 2.71 removed ``Contact.e2ee_avail`` from contact snapshots.
+    A contact's vCard carries a ``KEY`` line exactly when core has the key,
+    and ``make_vcard`` works on older clients too.
+    """
+    if contact is None:
+        return False
+    return any(line.startswith("KEY:") for line in contact.make_vcard().splitlines())
+
+
 def restart_accounts_io(*accounts, settle_seconds: float = 3.0) -> None:
     """Restart client I/O after a server-side madmail restart."""
     for account in accounts:

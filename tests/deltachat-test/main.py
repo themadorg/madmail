@@ -70,7 +70,7 @@ from scenarios import (
 )
 from utils.lxc import LXCManager
 from stress import run_stress
-from utils.accounts import account_addr, account_password
+from utils.accounts import account_addr, account_password, contact_has_key
 
 REMOTE1 = os.getenv("REMOTE1", "127.0.0.1")
 REMOTE2 = os.getenv("REMOTE2", "127.0.0.1")
@@ -100,7 +100,7 @@ def _ensure_secure_join(rpc, inviter, joiner) -> None:
     """Secure-join joiner to inviter when cross-server E2E is required."""
     joiner_email = account_addr(joiner)
     contact = inviter.get_contact_by_addr(joiner_email)
-    if contact and contact.get_snapshot().e2ee_avail:
+    if contact_has_key(contact):
         return
     print(f"  Secure-joining {account_addr(inviter)} <-> {joiner_email}...")
     test_03_secure_join.run(rpc, inviter, joiner)

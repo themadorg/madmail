@@ -200,7 +200,16 @@ class StableSourceTests(unittest.TestCase):
         self.assertIn("prerelease == false", job["if"])
         self.assertIn("stable_source.py", source)
         self.assertIn("--checkout", source)
-        self.assertIn("git submodule update --init --recursive", source)
+        submodules = next(
+            step
+            for step in job["steps"]
+            if step.get("name") == "Check out submodules at the stable commit"
+        )
+        self.assertIn("submodule update --init --recursive", submodules["run"])
+        # .gitmodules uses SSH URLs; the runner has no SSH key.
+        self.assertIn(
+            'url."https://github.com/".insteadOf=git@github.com:', submodules["run"]
+        )
         self.assertNotIn("pinned to a full commit SHA", source)
         self.assertNotIn("v${VERSION}-unstable^{commit}", source)
         build = next(
