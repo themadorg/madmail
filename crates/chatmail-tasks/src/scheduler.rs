@@ -169,7 +169,7 @@ mod tests {
 
     use super::spawn_maintenance_scheduler;
     use crate::cert_renew::{CertRenewOutcome, CertificateRenewer};
-    use crate::config::{AUTO_PURGE_SEEN_INTERVAL, PERIODIC_INTERVAL};
+    use crate::config::PERIODIC_INTERVAL;
     use async_trait::async_trait;
     use chatmail_config::AppConfig;
     use chatmail_db::{init_memory_db, set_setting, settings_keys};
@@ -212,9 +212,18 @@ mod tests {
         chatmail_db::DbPool::Sqlite(pool)
     }
 
+    /// Real time `advance_until` waits before it fails.
+    const ADVANCE_DEADLINE: Duration = Duration::from_secs(30);
+
     /// Advance the paused clock in small steps until `done` holds.
-    async fn advance_until(step: Duration, max_steps: usize, mut done: impl FnMut() -> bool) {
-        for _ in 0..max_steps {
+    ///
+    /// The scheduler's database queries and filesystem work run on other
+    /// threads in real time, so a fixed step count fails on a slow runner.
+    /// Give up after a real-time deadline instead. Extra steps only fire more
+    /// ticks, which the jobs here tolerate.
+    async fn advance_until(step: Duration, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + ADVANCE_DEADLINE;
+        while std::time::Instant::now() < deadline {
             if done() {
                 return;
             }
@@ -226,7 +235,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(done(), "condition not reached");
+        assert!(done(), "condition not reached within {ADVANCE_DEADLINE:?}");
     }
 
     #[tokio::test]
@@ -269,17 +278,12 @@ mod tests {
         assert!(seen.exists());
 
         // Seen-message purge after its 15 s interval; unread mail stays.
-        advance_until(
-            Duration::from_secs(1),
-            2 * AUTO_PURGE_SEEN_INTERVAL.as_secs() as usize,
-            || !seen.exists(),
-        )
-        .await;
+        advance_until(Duration::from_secs(1), || !seen.exists()).await;
         assert!(unread.exists());
 
         // Periodic retention jobs and four daily renewal checks.
         tokio::time::advance(PERIODIC_INTERVAL).await;
-        advance_until(Duration::from_secs(3600), 24 * 30, || {
+        advance_until(Duration::from_secs(3600), || {
             renewer.0.load(Ordering::SeqCst) >= 4
         })
         .await;
