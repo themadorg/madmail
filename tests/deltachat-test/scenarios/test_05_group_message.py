@@ -1,5 +1,5 @@
 import time
-from utils.accounts import account_addr
+from utils.accounts import account_addr, contact_has_key
 
 def run(admin, member, group_name):
     print(f"Creating group: {group_name}")
@@ -18,7 +18,7 @@ def run(admin, member, group_name):
     snap = existing_contact.get_snapshot()
     print(f"  Member contact ID: {existing_contact.id}")
     print(f"  Contact address: {snap.address}")
-    print(f"  e2ee_avail: {snap.e2ee_avail}")
+    print(f"  Has key: {contact_has_key(existing_contact)}")
     
     # Create the group
     group = admin.create_group(group_name)
