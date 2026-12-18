@@ -36,7 +36,7 @@ madmail upgrade <PATH_OR_URL> [--accept-unsafe-https] [--approve-unverified]
 3. Verifies an **Ed25519 signature** in the last 64 bytes of the binary.
 4. **Host preflight:** runs the new binary with `version` on this machine. If it cannot execute (wrong glibc / loader error), the upgrade **aborts** — services stay up and the live binary is not touched.
 5. Copies the current executable to a sibling `*.prev` backup (e.g. `/usr/local/bin/madmail.prev`).
-6. Stops the systemd service (and iroh-relay when present).
+6. Stops the systemd service. A separate `iroh-relay.service` from a legacy install is stopped too when systemd has it loaded (installed and not masked). Madmail v2 runs the relay itself, so most hosts have no such unit and this step is skipped.
 7. Replaces the current executable.
 8. Re-runs the smoke check on the installed path; on failure, **restores `*.prev`**, restarts services, and errors out.
 9. **Custom www templates:** runs the new binary’s [`html-migrate`](html-migrate.md) against `--config`. If `www_dir` points at a custom site that still uses Go `html/template` syntax and/or legacy `/qr?data=` QR image URLs, you are prompted to convert (Minijinja + client-side QR; backups as `*.go-template.bak` / `main.js.qr-compat.bak`). Decline or non-interactive sessions leave files unchanged; re-run `madmail html-migrate --yes` later if needed.

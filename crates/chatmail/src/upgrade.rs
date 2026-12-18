@@ -981,7 +981,10 @@ fn stop_upgrade_units(units: &[String]) {
     for unit in units {
         run_systemctl(&["stop", unit]);
     }
-    run_systemctl(&["stop", "iroh-relay.service"]);
+    // Stopping a unit that does not exist prints "Unit ... not loaded" (#242).
+    if legacy_iroh_unit_loaded() {
+        run_systemctl(&["stop", LEGACY_IROH_UNIT]);
+    }
     thread::sleep(Duration::from_secs(1));
 }
 
@@ -991,11 +994,36 @@ fn start_upgrade_units(units: &[String]) -> bool {
         .all(|unit| systemctl_succeeded(&["start", unit]))
 }
 
+/// Separate relay unit from legacy Madmail/cmdeploy installs. Madmail v2 runs
+/// the relay as a subprocess, so most hosts never have this unit.
+const LEGACY_IROH_UNIT: &str = "iroh-relay.service";
+
+/// Whether systemd has a legacy `iroh-relay.service` loaded. Upgrade stops
+/// and starts the unit only then, so hosts without it see no systemctl error.
+///
+/// systemd decides, not a unit-file lookup: a masked unit (a `/dev/null` link
+/// in `/etc` over a vendor file) reports `masked` and is left alone, and units
+/// in any search path (`/run`, `/usr/local/lib`, ...) are found. Without
+/// systemctl the unit counts as absent.
+fn legacy_iroh_unit_loaded() -> bool {
+    Command::new("systemctl")
+        .args(["show", "--property=LoadState", "--value", LEGACY_IROH_UNIT])
+        .output()
+        .map(|out| out.status.success() && load_state_is_loaded(&out.stdout))
+        .unwrap_or(false)
+}
+
+/// `systemctl show --property=LoadState --value` prints `loaded` for a unit
+/// with a usable unit file; `not-found`, `masked`, `bad-setting` and `error`
+/// mean there is nothing to stop or start.
+fn load_state_is_loaded(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout).trim() == "loaded"
+}
+
 fn start_iroh_if_present() {
-    let iroh_unit = PathBuf::from("/etc/systemd/system/iroh-relay.service");
-    if iroh_unit.is_file() && !systemctl_succeeded(&["start", "iroh-relay.service"]) {
+    if legacy_iroh_unit_loaded() && !systemctl_succeeded(&["start", LEGACY_IROH_UNIT]) {
         eprintln!(
-            "⚠️ Warning: failed to start iroh-relay.service; try: systemctl start iroh-relay.service"
+            "⚠️ Warning: failed to start {LEGACY_IROH_UNIT}; try: systemctl start {LEGACY_IROH_UNIT}"
         );
     }
 }
@@ -3124,6 +3152,24 @@ httpd.handle_request()
             ] {
                 warn_if_default_linux_asset(url);
             }
+        }
+    }
+
+    /// #242: upgrade touches `iroh-relay.service` only when systemd has it loaded.
+    #[test]
+    fn legacy_iroh_unit_counts_only_when_systemd_has_it_loaded() {
+        assert!(load_state_is_loaded(b"loaded\n"));
+        assert!(load_state_is_loaded(b"loaded"));
+        // No unit (#242), a masked unit, and broken units are left alone.
+        for state in [
+            "not-found\n",
+            "masked\n",
+            "bad-setting\n",
+            "error\n",
+            "",
+            "\n",
+        ] {
+            assert!(!load_state_is_loaded(state.as_bytes()), "{state:?}");
         }
     }
 }
