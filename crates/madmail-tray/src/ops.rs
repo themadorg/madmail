@@ -235,22 +235,43 @@ mod tests {
         );
     }
 
+    /// Write an executable stub without holding a write handle in this process.
+    ///
+    /// A test thread that forks while this process has the file open for writing
+    /// passes the handle to its child until that child execs, and running the stub
+    /// in that window fails with ETXTBSY ("Text file busy"). A `sh` child does the
+    /// write here, so this process never has the file open.
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, contents: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "write {}", path.display());
+    }
+
     #[cfg(unix)]
     #[test]
     fn service_actions_run_madmail_with_config_and_state() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
         let fake = dir.path().join("madmail");
-        std::fs::write(
+        write_executable(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$@\" > {}\n[ \"$6\" = stop ] && exit 3\nexit 0\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let cfg = dir.path().join("m.conf");
         let state = dir.path().join("state");
 

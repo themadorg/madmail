@@ -196,9 +196,31 @@ mod tests {
 
     fn stub(state_dir: &Path, body: &str) -> PathBuf {
         let p = state_dir.join("iroh-relay");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
         p
+    }
+
+    /// Write an executable stub without holding a write handle in this process.
+    ///
+    /// A test thread that forks while this process has the file open for writing
+    /// passes the handle to its child until that child execs, and running the stub
+    /// in that window fails with ETXTBSY ("Text file busy"). A `sh` child does the
+    /// write here, so this process never has the file open.
+    fn write_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/cat > \"$1\" && /bin/chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "write {}", path.display());
     }
 
     #[test]
