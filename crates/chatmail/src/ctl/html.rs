@@ -17,8 +17,8 @@
 
 //! `chatmail html-export` / `html-serve` / `html-migrate` (Madmail `ctl/html.go`).
 
-use std::io::IsTerminal;
-use std::path::Path;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 
 use chatmail_config::{load_config, update_config_www_dir, Args};
 use chatmail_types::{ChatmailError, Result};
@@ -29,19 +29,32 @@ use super::output::CtlOut;
 use super::util::confirm;
 
 pub async fn html_export(args: &Args, dest: &Path) -> Result<()> {
-    let _ = CtlContext::from_args(args)?;
+    let ctx = CtlContext::from_args(args)?;
     let out = CtlOut::from_args(args, "html-export");
-    let n = export_www_files(dest)?;
+    let in_container = running_in_container();
+    let n = export_www_files(dest)
+        .map_err(|e| export_write_error(e, dest, &ctx.state_dir, in_container))?;
+    let warning = in_container
+        .then(|| volume_warning(dest, &ctx.state_dir, &args.config))
+        .flatten();
+    if let Some(w) = &warning {
+        out.line(format!("Warning: {w}"));
+    }
     out.done_msg(
         format!("Successfully exported {n} files to {}", dest.display()),
-        serde_json::json!({ "dest": dest.display().to_string(), "files": n }),
+        serde_json::json!({
+            "dest": dest.display().to_string(),
+            "files": n,
+            "warning": warning,
+        }),
         format!("Exported {n} files"),
     )
 }
 
 pub async fn html_serve(args: &Args, www_dir: &str) -> Result<()> {
-    let _ctx = CtlContext::from_args(args)?;
+    let ctx = CtlContext::from_args(args)?;
     let out = CtlOut::from_args(args, "html-serve");
+    let in_container = running_in_container();
 
     let embedded = matches!(
         www_dir.trim().to_ascii_lowercase().as_str(),
@@ -68,7 +81,13 @@ pub async fn html_serve(args: &Args, www_dir: &str) -> Result<()> {
         )));
     }
 
-    update_config_www_dir(&args.config, www_path.as_deref())?;
+    update_config_www_dir(&args.config, www_path.as_deref())
+        .map_err(|e| config_write_error(e, &args.config, in_container))?;
+
+    let warning = match (&www_path, in_container) {
+        (Some(p), true) => volume_warning(p, &ctx.state_dir, &args.config),
+        _ => None,
+    };
 
     if out.is_json() {
         return out.done_msg(
@@ -77,6 +96,7 @@ pub async fn html_serve(args: &Args, www_dir: &str) -> Result<()> {
                 "config": args.config.display().to_string(),
                 "embedded": embedded,
                 "www_dir": www_path.as_ref().map(|p| p.display().to_string()),
+                "warning": warning,
             }),
             if embedded {
                 "Updated config to use embedded HTML".into()
@@ -101,16 +121,127 @@ pub async fn html_serve(args: &Args, www_dir: &str) -> Result<()> {
             args.config.display(),
             p.display()
         ));
+        if let Some(w) = &warning {
+            out.blank();
+            out.line(format!("Warning: {w}"));
+        }
         out.blank();
-        out.line("Ensure the madmail service user can read this directory.");
-        out.line(format!(
-            "Example: sudo chown -R madmail:madmail {}",
-            p.display()
-        ));
+        if in_container {
+            out.line("Ensure the madmail process can read this directory.");
+            out.line("The Compose setup runs madmail as uid 999.");
+        } else {
+            out.line("Ensure the madmail service user can read this directory.");
+            out.line(format!(
+                "Example: sudo chown -R madmail:madmail {}",
+                p.display()
+            ));
+        }
     }
     out.blank();
-    out.line("Restart madmail to apply: sudo systemctl restart madmail");
+    if in_container {
+        out.line("Restart the madmail container to apply, for example: docker restart madmail");
+    } else {
+        out.line("Restart madmail to apply: sudo systemctl restart madmail");
+    }
     Ok(())
+}
+
+/// Whether madmail runs inside a container: Docker creates `/.dockerenv`,
+/// Podman creates `/run/.containerenv`, and other runtimes set `container`.
+fn running_in_container() -> bool {
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("container").is_some_and(|v| !v.is_empty())
+}
+
+/// The I/O error inside `err` when it means the path cannot be written.
+fn write_denied(err: &ChatmailError) -> Option<&io::Error> {
+    match err {
+        ChatmailError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Some(e)
+        }
+        _ => None,
+    }
+}
+
+/// Name the destination and say what to do when `html-export` cannot write it.
+fn export_write_error(
+    err: ChatmailError,
+    dest: &Path,
+    state_dir: &Path,
+    in_container: bool,
+) -> ChatmailError {
+    let Some(e) = write_denied(&err) else {
+        return err;
+    };
+    let suggested = state_dir.join("www");
+    let hint = if in_container {
+        format!(
+            "Inside a container only mounted volumes are writable and kept. \
+             Export to the state volume instead: madmail html-export {}",
+            suggested.display()
+        )
+    } else {
+        format!(
+            "Choose a directory you can write to, such as {}, or run the command with sudo.",
+            suggested.display()
+        )
+    };
+    ChatmailError::Io(io::Error::new(
+        e.kind(),
+        format!("cannot write to {}: {e}. {hint}", dest.display()),
+    ))
+}
+
+/// Name the config file and say what to do when `html-serve` cannot rewrite it.
+fn config_write_error(err: ChatmailError, config: &Path, in_container: bool) -> ChatmailError {
+    let Some(e) = write_denied(&err) else {
+        return err;
+    };
+    let hint = if in_container {
+        "The config directory is probably mounted read-only (:ro). \
+         Run html-serve once with it mounted writable, then restart the madmail container."
+    } else {
+        "Run the command with sudo or as the owner of the config file."
+    };
+    ChatmailError::Io(io::Error::new(
+        e.kind(),
+        format!("cannot update {}: {e}. {hint}", config.display()),
+    ))
+}
+
+/// A warning when `dir` is outside the state and config directories. In a
+/// container those are the mounted volumes, so files anywhere else are lost
+/// when the container is recreated and the madmail container cannot see them.
+fn volume_warning(dir: &Path, state_dir: &Path, config: &Path) -> Option<String> {
+    let dir = resolve(dir);
+    let state = resolve(state_dir);
+    let config_dir = config.parent().map(resolve);
+    let on_volume =
+        dir.starts_with(&state) || config_dir.as_ref().is_some_and(|c| dir.starts_with(c));
+    if on_volume {
+        return None;
+    }
+    Some(format!(
+        "{} is outside the state directory ({}). Unless it is on a mounted volume, \
+         the files are lost when the container is recreated and madmail cannot read them. \
+         Use {} instead.",
+        dir.display(),
+        state.display(),
+        state.join("www").display()
+    ))
+}
+
+/// An absolute form of `p`, with symlinks resolved when it exists.
+fn resolve(p: &Path) -> PathBuf {
+    p.canonicalize()
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Convert custom `www_dir` Go templates to Minijinja and fix legacy QR/static assets.
@@ -363,5 +494,110 @@ fn print_literal_brace_warnings(out: &CtlOut, warnings: &[String]) {
             break;
         }
         out.line(format!("  - {w}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io_err(kind: io::ErrorKind) -> ChatmailError {
+        ChatmailError::Io(io::Error::from(kind))
+    }
+
+    #[test]
+    fn export_error_in_container_names_path_and_state_volume() {
+        let err = export_write_error(
+            io_err(io::ErrorKind::ReadOnlyFilesystem),
+            Path::new("www"),
+            Path::new("/var/lib/madmail"),
+            true,
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("cannot write to www"), "{msg}");
+        assert!(
+            msg.contains("madmail html-export /var/lib/madmail/www"),
+            "{msg}"
+        );
+        assert!(
+            matches!(&err, ChatmailError::Io(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem)
+        );
+    }
+
+    #[test]
+    fn export_error_on_host_suggests_sudo() {
+        let msg = export_write_error(
+            io_err(io::ErrorKind::PermissionDenied),
+            Path::new("/srv/www"),
+            Path::new("/var/lib/madmail"),
+            false,
+        )
+        .to_string();
+        assert!(msg.contains("cannot write to /srv/www"), "{msg}");
+        assert!(msg.contains("sudo"), "{msg}");
+        assert!(!msg.contains("container"), "{msg}");
+    }
+
+    #[test]
+    fn other_errors_pass_through() {
+        let err = export_write_error(
+            io_err(io::ErrorKind::NotFound),
+            Path::new("/x"),
+            Path::new("/var/lib/madmail"),
+            true,
+        );
+        assert!(!err.to_string().contains("cannot write"));
+        let err = config_write_error(
+            ChatmailError::config("invalid TOML: x"),
+            Path::new("/etc/madmail/madmail.conf"),
+            true,
+        );
+        assert_eq!(err.to_string(), "configuration error: invalid TOML: x");
+    }
+
+    #[test]
+    fn config_error_in_container_mentions_read_only_mount() {
+        let msg = config_write_error(
+            io_err(io::ErrorKind::ReadOnlyFilesystem),
+            Path::new("/etc/madmail/madmail.conf"),
+            true,
+        )
+        .to_string();
+        assert!(
+            msg.contains("cannot update /etc/madmail/madmail.conf"),
+            "{msg}"
+        );
+        assert!(msg.contains("(:ro)"), "{msg}");
+        let host = config_write_error(
+            io_err(io::ErrorKind::PermissionDenied),
+            Path::new("/etc/madmail/madmail.conf"),
+            false,
+        )
+        .to_string();
+        assert!(host.contains("sudo"), "{host}");
+    }
+
+    #[test]
+    fn volume_warning_only_outside_state_and_config_dirs() {
+        let state = tempfile::tempdir().unwrap();
+        let etc = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let config = etc.path().join("madmail.conf");
+        assert!(volume_warning(&state.path().join("www"), state.path(), &config).is_none());
+        assert!(volume_warning(&etc.path().join("www"), state.path(), &config).is_none());
+        let w = volume_warning(other.path(), state.path(), &config).unwrap();
+        assert!(w.contains("lost when the container is recreated"), "{w}");
+        assert!(
+            w.contains(
+                &state
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("www")
+                    .display()
+                    .to_string()
+            ),
+            "{w}"
+        );
     }
 }
