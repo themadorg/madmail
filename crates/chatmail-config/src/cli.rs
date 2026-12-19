@@ -970,7 +970,8 @@ pub const FIREWALL_RULE_PREFIX: &str = "Madmail";
 pub enum FirewallCommand {
     /// Create named inbound allow rules for mail/HTTP ports.
     Apply {
-        /// Also open TURN: UDP/TCP 3478 (control) and UDP 49152–65535 (media relay).
+        /// Also open TURN: UDP/TCP 3478 (control) and the media relay UDP range
+        /// (`turn_relay_port_min`–`turn_relay_port_max` from the config, default 49152–65535).
         #[arg(long)]
         turn: bool,
         /// Also open Shadowsocks (TCP 8388).

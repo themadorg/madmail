@@ -191,6 +191,8 @@ Get-NetFirewallRule -DisplayName "Madmail*TURN*" | Format-Table DisplayName, Ena
 # madmail firewall apply --turn
 ```
 
+`firewall apply --turn` opens the relay range the server allocates from: `turn_relay_port_min` / `turn_relay_port_max` in the config file, or 49152–65535 when they are not set. Run it again after changing that range. See [`firewall`](../../docs/guide/cli/firewall.md).
+
 ## CI
 
 GitHub Actions workflow [`.github/workflows/windows.yml`](../../.github/workflows/windows.yml):

@@ -60,8 +60,8 @@ Parsed from `storage.imapsql` in `maddy.conf` (see [`13-configuration.md`](13-co
 
 | `mail_fsync` | Behaviour |
 |--------------|-----------|
-| `always` (default) | `sync_data` + directory fsync on every write |
-| `optimized` | Per-file fsync; directory fsyncs batched via `FsyncCoordinator` |
+| `always` | `sync_data` + directory fsync on every write |
+| `optimized` (default, as in Dovecot) | Per-file fsync; directory fsyncs batched via `FsyncCoordinator` (on Linux, four or more directories within 50 ms become one `syncfs(2)` per filesystem) |
 | `never` | Skip fsync (relay throughput); uses `DeliveryBatcher` to serialize visibility steps per mailbox |
 
 | `blob_dedup` | Behaviour |
@@ -69,7 +69,7 @@ Parsed from `storage.imapsql` in `maddy.conf` (see [`13-configuration.md`](13-co
 | `on` (default) | Identical payloads stored once in `blobs/`; maildir entries hardlink |
 | `off` | Every message written as a distinct maildir file |
 
-Large APPEND bodies (≥ 64 KiB) stream socket → `tmp/` instead of buffering in RAM. PGP policy scans the first 64 KiB during streaming (`cas::HEADER_SCAN_PREFIX`).
+Large APPEND bodies (≥ 64 KiB) stream socket → `tmp/` instead of buffering in RAM. PGP policy scans the first 64 KiB during streaming (`cas::HEADER_SCAN_PREFIX`). SMTP DATA over 256 KiB is spooled to a staged file, checked by the streaming PGP validator, then renamed (one recipient) or hard-linked (group fan-out) into the recipients' maildirs without copying the body through RAM. IMAP FETCH streams bodies from disk in 64 KiB chunks; bodies up to 4 MiB can be served from a shared in-memory cache capped at 16 MiB.
 
 When committing a streamed file with CAS disabled, reopen it with write access
 for the durability flush, then close the handle before renaming it into `new/`.
