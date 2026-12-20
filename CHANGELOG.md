@@ -1,3 +1,13 @@
+# [2.49.2](https://github.com/themadorg/madmail/compare/v2.49.1-unstable...v2.49.2-unstable) (2026-12-20)
+
+### Bug Fixes
+
+* **storage:** gate unix-only fsync helpers for Windows -D warnings builds ([f15b97f](https://github.com/themadorg/madmail/commit/f15b97fa2ba63e131ecf6bfeb9d743ed79504d65))
+
+### Performance Improvements
+
+* **storage,delivery,imap,smtp,fed,push:** optimize big-group local and federated messaging ([6e054f6](https://github.com/themadorg/madmail/commit/6e054f6e8aea949c1033edf5c2ce3c97680bcc7f))
+
 # [2.49.1](https://github.com/themadorg/madmail/compare/v2.49.0-unstable...v2.49.1-unstable) (2026-12-18)
 
 ### Bug Fixes
