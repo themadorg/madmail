@@ -23,8 +23,10 @@ use chatmail_types::{ChatmailError, Result};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufWriter};
 
 /// Payloads larger than this threshold stream directly to an ephemeral spool file on disk
-/// instead of growing multi-megabyte `Vec<u8>` buffers in RAM.
-pub const SMTP_SPOOL_THRESHOLD: u64 = 256 * 1024;
+/// instead of growing multi-megabyte `Vec<u8>` buffers in RAM. Aligned with the 512 KiB
+/// streaming PGP threshold so 256-512 KiB big-group messages stay in zero-copy `BodyCache`
+/// without a redundant disk write + re-read round-trip.
+pub const SMTP_SPOOL_THRESHOLD: u64 = 512 * 1024;
 /// Maximum header prefix retained in RAM for spooled uploads (used for `From` validation).
 const MAX_SPOOLED_HEADER_PREFIX: usize = 64 * 1024;
 
@@ -188,9 +190,12 @@ where
     Ok(data)
 }
 
-/// Constant-memory SMTP DATA reader: keeps messages `<= SMTP_SPOOL_THRESHOLD` (256 KiB) in
+/// Constant-memory SMTP DATA reader: keeps messages `<= SMTP_SPOOL_THRESHOLD` (512 KiB) in
 /// memory for lowest latency, and seamlessly spills larger uploads directly to an ephemeral
 /// staging file under `stage_dir` using a 64 KiB `BufWriter`.
+///
+/// Scans complete lines directly inside `reader.fill_buf()` to avoid per-line async poll
+/// overhead and double-buffering on large base64 PGP payloads.
 pub async fn read_smtp_data_spooled<R>(
     reader: &mut R,
     max_bytes: u64,
@@ -226,11 +231,77 @@ where
     }
 
     let read_res: Result<()> = async {
-        loop {
-            line_buf.clear();
+        'outer: loop {
+            // Fast path: process every complete line already sitting in `BufReader`'s buffer
+            // with zero intermediate copy into `line_buf` and only one `consume()` per chunk.
+            let mut consumed = 0usize;
+            let mut done = false;
+            let mut spill_needed = false;
+            {
+                let buf = reader.fill_buf().await?;
+                if buf.is_empty() {
+                    break 'outer;
+                }
+                if spooled_writer.is_none() && line_buf.is_empty() {
+                    let mut pos = 0usize;
+                    while let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') {
+                        let line_end = pos + rel_nl;
+                        let mut line = &buf[pos..line_end];
+                        if line.ends_with(b"\r") {
+                            line = &line[..line.len() - 1];
+                        }
+                        pos = line_end + 1;
+                        if line == b"." {
+                            consumed = pos;
+                            done = true;
+                            break;
+                        }
+                        if over_limit {
+                            consumed = pos;
+                            continue;
+                        }
+                        let unstuffed = unstuff_smtp_data_bytes(line);
+                        let add = u64::try_from(unstuffed.len())
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(2);
+                        if total_bytes.saturating_add(add) > max_bytes {
+                            over_limit = true;
+                            consumed = pos;
+                            continue;
+                        }
+                        if total_bytes.saturating_add(add) > SMTP_SPOOL_THRESHOLD {
+                            // Pause fast loop right before this line so we can spill async.
+                            spill_needed = true;
+                            break;
+                        }
+                        in_mem.extend_from_slice(unstuffed);
+                        in_mem.extend_from_slice(b"\r\n");
+                        total_bytes = total_bytes.saturating_add(add);
+                        consumed = pos;
+                    }
+                    // If we consumed some lines and hit a partial tail line (not done/spill),
+                    // save that partial tail into `line_buf` and consume the whole buffer so
+                    // the next `fill_buf` refills cleanly.
+                    if !done && !spill_needed && consumed > 0 && consumed < buf.len() {
+                        line_buf.extend_from_slice(&buf[consumed..]);
+                        consumed = buf.len();
+                    }
+                }
+            }
+            if consumed > 0 {
+                reader.consume(consumed);
+                if done {
+                    break 'outer;
+                }
+                if !spill_needed {
+                    continue 'outer;
+                }
+            }
+
+            // Fallback / spooled / partial-line path: finish one line via `read_until`.
             let n = reader.read_until(b'\n', &mut line_buf).await?;
-            if n == 0 {
-                break;
+            if n == 0 && line_buf.is_empty() {
+                break 'outer;
             }
             let mut line = line_buf.as_slice();
             if line.ends_with(b"\n") {
@@ -240,10 +311,15 @@ where
                 line = &line[..line.len() - 1];
             }
             if line == b"." {
-                break;
+                line_buf.clear();
+                break 'outer;
             }
             if over_limit {
-                continue;
+                line_buf.clear();
+                if n == 0 {
+                    break 'outer;
+                }
+                continue 'outer;
             }
             let unstuffed = unstuff_smtp_data_bytes(line);
             let add = u64::try_from(unstuffed.len())
@@ -251,7 +327,11 @@ where
                 .saturating_add(2);
             if total_bytes.saturating_add(add) > max_bytes {
                 over_limit = true;
-                continue;
+                line_buf.clear();
+                if n == 0 {
+                    break 'outer;
+                }
+                continue 'outer;
             }
 
             if spooled_writer.is_none() && total_bytes.saturating_add(add) > SMTP_SPOOL_THRESHOLD {
@@ -287,6 +367,10 @@ where
                 in_mem.extend_from_slice(b"\r\n");
             }
             total_bytes = total_bytes.saturating_add(add);
+            line_buf.clear();
+            if n == 0 {
+                break 'outer;
+            }
         }
         Ok(())
     }

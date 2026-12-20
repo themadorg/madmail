@@ -21,10 +21,14 @@ use chatmail_auth::normalize_username;
 use chatmail_state::policy::{FederationPolicyCache, PolicyMode};
 use chatmail_types::{address_domain, address_is_local, ChatmailError, Result};
 
-/// Extract a message header value (headers section only).
+/// Extract a message header value (headers section only — never scans or UTF-8 validates body).
 pub fn header_value(raw: &[u8], name: &str) -> Option<String> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let want = name.to_ascii_lowercase();
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..hdr_end]).ok()?;
     for line in text.lines() {
         if line.is_empty() {
             break;
@@ -33,7 +37,7 @@ pub fn header_value(raw: &[u8], name: &str) -> Option<String> {
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(&want) {
+            if k.trim().eq_ignore_ascii_case(name) {
                 return Some(v.trim().to_string());
             }
         }

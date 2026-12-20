@@ -44,6 +44,13 @@ pub struct EnforceOptions {
 /// Rejects unencrypted mail, including messages that only mention
 /// `application/pgp-encrypted` in headers, body text, or MIME parameters.
 pub fn enforce_encryption(raw: &[u8], opts: &EnforceOptions) -> Result<()> {
+    // Fast zero-copy path for the 99.9% valid RFC 3156 `multipart/encrypted` case:
+    // parses only the tiny header blocks (~1 KiB) instead of allocating a full MIME AST
+    // across a 32–512 KiB encrypted group payload.
+    if let Some(res) = fast_check_pgp_mime_slice(raw) {
+        return res;
+    }
+
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Err(ChatmailError::EncryptionNeeded(
             "unparseable message".into(),
@@ -72,6 +79,175 @@ pub fn enforce_encryption(raw: &[u8], opts: &EnforceOptions) -> Result<()> {
     Err(ChatmailError::EncryptionNeeded(
         "Invalid Unencrypted Mail".into(),
     ))
+}
+
+/// Fast slice-based RFC 3156 `multipart/encrypted` validator.
+///
+/// Returns `Some(Ok(()))` for a strict two-part `application/pgp-encrypted` +
+/// `application/octet-stream` message with no smuggled 3rd part, `Some(Err(..))` if the root
+/// declares `multipart/encrypted` with invalid structure, or `None` to fall back to the full
+/// `mail_parser` path (bounces, Secure-Join, non-encrypted rejection).
+fn fast_check_pgp_mime_slice(raw: &[u8]) -> Option<Result<()>> {
+    let (hdr_end, body_start) = find_header_body_split(raw)?;
+    if hdr_end > MAX_HEADER_BLOCK_BYTES {
+        return None;
+    }
+    let root_msg = MessageParser::default().parse(&raw[..body_start])?;
+    if !is_multipart_encrypted_root(&root_msg) {
+        return None;
+    }
+    let Some(boundary) = root_msg
+        .content_type()
+        .and_then(|ct| ct.attribute("boundary"))
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return Some(Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        )));
+    };
+
+    let dash_boundary = format!("--{boundary}");
+    let close_boundary = format!("--{boundary}--");
+    let db = dash_boundary.as_bytes();
+    let cb = close_boundary.as_bytes();
+
+    let mut rest = &raw[body_start..];
+    // 1. Scan preamble to Part 1 boundary.
+    match scan_slice_to_boundary(&mut rest, db, cb) {
+        BoundaryHit::Part => {}
+        BoundaryHit::Close | BoundaryHit::Eof => {
+            return Some(Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            )));
+        }
+    }
+
+    // 2. Part 1 headers must be `application/pgp-encrypted`.
+    let (p1_hdr_len, p1_body_start) = match find_header_body_split(rest) {
+        Some(v) => v,
+        None => {
+            return Some(Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            )));
+        }
+    };
+    if p1_hdr_len > 32 * 1024 {
+        return None;
+    }
+    let part1_ok = MessageParser::default()
+        .parse(&rest[..p1_body_start])
+        .is_some_and(|m| m.is_content_type("application", "pgp-encrypted"));
+    if !part1_ok {
+        return Some(Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        )));
+    }
+    rest = &rest[p1_body_start..];
+
+    // 3. Advance to Part 2 boundary.
+    match scan_slice_to_boundary(&mut rest, db, cb) {
+        BoundaryHit::Part => {}
+        BoundaryHit::Close | BoundaryHit::Eof => {
+            return Some(Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            )));
+        }
+    }
+
+    // 4. Part 2 headers must be `application/octet-stream`.
+    let (p2_hdr_len, p2_body_start) = match find_header_body_split(rest) {
+        Some(v) => v,
+        None => {
+            return Some(Err(ChatmailError::EncryptionNeeded(
+                "invalid PGP/MIME structure".into(),
+            )));
+        }
+    };
+    if p2_hdr_len > 32 * 1024 {
+        return None;
+    }
+    let part2_ok = MessageParser::default()
+        .parse(&rest[..p2_body_start])
+        .is_some_and(|m| m.is_content_type("application", "octet-stream"));
+    if !part2_ok {
+        return Some(Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        )));
+    }
+    rest = &rest[p2_body_start..];
+
+    // 5. Scan Part 2 body to closing boundary / EOF, rejecting any smuggled 3rd part.
+    match scan_slice_to_boundary(&mut rest, db, cb) {
+        BoundaryHit::Part => Some(Err(ChatmailError::EncryptionNeeded(
+            "invalid PGP/MIME structure".into(),
+        ))),
+        BoundaryHit::Close | BoundaryHit::Eof => Some(Ok(())),
+    }
+}
+
+/// Find `(header_end_exclusive, body_start)` at the first blank line (`\r\n\r\n` or `\n\n`).
+fn find_header_body_split(raw: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    let len = raw.len();
+    while i < len {
+        let b = raw[i];
+        if b == b'\n' {
+            if i == 0 || (i == 1 && raw[0] == b'\r') {
+                return Some((0, i + 1));
+            }
+            if i + 1 < len && raw[i + 1] == b'\n' {
+                return Some((i + 1, i + 2));
+            }
+            if i + 2 < len && raw[i + 1] == b'\r' && raw[i + 2] == b'\n' {
+                return Some((i + 1, i + 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-allocation line-start boundary scanner over an in-memory slice.
+fn scan_slice_to_boundary(
+    rest: &mut &[u8],
+    dash_boundary: &[u8],
+    close_boundary: &[u8],
+) -> BoundaryHit {
+    let buf = *rest;
+    let mut pos = 0usize;
+    let len = buf.len();
+    let min_len = dash_boundary.len();
+    while pos < len {
+        // Fast check line start before searching for newline.
+        if len - pos >= min_len && buf[pos] == b'-' && buf[pos + 1] == b'-' {
+            let line_end = buf[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|off| pos + off + 1)
+                .unwrap_or(len);
+            let trimmed = trim_trailing_lwsp(trim_crlf(&buf[pos..line_end]));
+            if trimmed == close_boundary {
+                *rest = &buf[line_end..];
+                return BoundaryHit::Close;
+            }
+            if trimmed == dash_boundary {
+                *rest = &buf[line_end..];
+                return BoundaryHit::Part;
+            }
+            pos = line_end;
+            continue;
+        }
+        match buf[pos..].iter().position(|&b| b == b'\n') {
+            Some(off) => pos += off + 1,
+            None => {
+                *rest = &buf[len..];
+                return BoundaryHit::Eof;
+            }
+        }
+    }
+    *rest = &buf[len..];
+    BoundaryHit::Eof
 }
 
 /// Constant-memory (~64 KiB) streaming PGP-only policy gate for staged files on disk.

@@ -2,17 +2,20 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chatmail_db::DbPool;
+use dashmap::DashMap;
 use reqwest::Client;
 use tokio::sync::Mutex;
 
 use crate::mode::{record_delivery_failure, record_delivery_success};
 use crate::stats::record_successful_delivery;
-use crate::store::{list_device_tokens, remove_device_token};
+use crate::store::{list_all_device_tokens, list_device_tokens, remove_device_token};
 use crate::DEFAULT_NOTIFY_URL;
 
 /// Per-request timeout; deliveries slower than this count as failures.
@@ -25,6 +28,10 @@ struct Inner {
     url: String,
     client: Client,
     pool: DbPool,
+    /// In-memory cache of registered device tokens per user so large-group fan-out never
+    /// spawns K SQLite queries per message.
+    token_cache: DashMap<String, Arc<[String]>>,
+    hydrated: AtomicBool,
 }
 
 /// Queues device-token POSTs with exponential backoff (persistent crash recovery).
@@ -47,8 +54,60 @@ impl PushNotifier {
                 url: url.unwrap_or_else(|| DEFAULT_NOTIFY_URL.to_string()),
                 client,
                 pool,
+                token_cache: DashMap::new(),
+                hydrated: AtomicBool::new(false),
             }),
             requeue_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Hydrate all active device tokens into RAM once at startup/reload.
+    pub async fn hydrate(&self) -> chatmail_types::Result<()> {
+        let rows = list_all_device_tokens(&self.inner.pool).await?;
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        for (user, tok) in rows {
+            grouped.entry(user).or_default().push(tok);
+        }
+        self.inner.token_cache.clear();
+        for (user, toks) in grouped {
+            self.inner.token_cache.insert(user, Arc::from(toks));
+        }
+        self.inner.hydrated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Update the in-memory cache after `SETMETADATA /private/devicetoken` writes to DB.
+    pub fn record_device_token(&self, username: &str, token: &str) {
+        if let Some(mut entry) = self.inner.token_cache.get_mut(username) {
+            if entry.iter().any(|t| t == token) {
+                return;
+            }
+            let mut next = entry.to_vec();
+            next.push(token.to_string());
+            *entry = Arc::from(next);
+        } else {
+            self.inner
+                .token_cache
+                .insert(username.to_string(), Arc::from(vec![token.to_string()]));
+        }
+    }
+
+    /// Remove a stale token from the in-memory cache (e.g. after 410 Gone).
+    pub fn evict_device_token(&self, username: &str, token: &str) {
+        let mut empty = false;
+        if let Some(mut entry) = self.inner.token_cache.get_mut(username) {
+            let next: Vec<String> = entry
+                .iter()
+                .filter(|t| t.as_str() != token)
+                .cloned()
+                .collect();
+            empty = next.is_empty();
+            if !empty {
+                *entry = Arc::from(next);
+            }
+        }
+        if empty {
+            self.inner.token_cache.remove(username);
         }
     }
 
@@ -96,7 +155,26 @@ impl PushNotifier {
     }
 
     /// Notify all registered devices for `username` after inbound mail (not self-sent).
+    ///
+    /// Fast path: when hydrated (normal daemon operation), checks the in-memory `token_cache`
+    /// with zero allocations, zero task spawns, and zero SQLite queries for users without tokens.
     pub fn notify_inbound(&self, username: &str) {
+        if let Some(cached) = self.inner.token_cache.get(username) {
+            if cached.is_empty() {
+                return;
+            }
+            let tokens = Arc::clone(cached.value());
+            let n = self.clone();
+            let user = username.to_string();
+            tokio::spawn(async move {
+                n.new_message_for_user(&user, &tokens).await;
+            });
+            return;
+        }
+        if self.inner.hydrated.load(Ordering::Acquire) {
+            // Hydrated cache knows every user with tokens; absence means zero tokens.
+            return;
+        }
         let n = self.clone();
         let user = username.to_string();
         let pool = self.inner.pool.clone();
@@ -104,10 +182,14 @@ impl PushNotifier {
             let Ok(tokens) = list_device_tokens(&pool, &user).await else {
                 return;
             };
-            if tokens.is_empty() {
+            let shared: Arc<[String]> = Arc::from(tokens);
+            n.inner
+                .token_cache
+                .insert(user.clone(), Arc::clone(&shared));
+            if shared.is_empty() {
                 return;
             }
-            n.new_message_for_user(&user, &tokens).await;
+            n.new_message_for_user(&user, &shared).await;
         });
     }
 
@@ -184,6 +266,7 @@ impl PushNotifier {
                     if code == reqwest::StatusCode::GONE {
                         let _ =
                             remove_device_token(&self.inner.pool, &job.username, &job.token).await;
+                        self.evict_device_token(&job.username, &job.token);
                         let _ = tokio::fs::remove_file(&job.path).await;
                         tracing::info!(user = %job.username, "removed stale push token (410 Gone)");
                         record_delivery_failure(&self.inner.pool).await;
@@ -246,5 +329,58 @@ mod tests {
         notifier.notify_inbound("alice@test");
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(push_stats_snapshot(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn hydrated_token_cache_record_and_410_eviction() {
+        let _guard = crate::stats::test_lock().await;
+        crate::stats::reset_for_test();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/notify"))
+            .respond_with(ResponseTemplate::new(410))
+            .mount(&server)
+            .await;
+
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        upsert_device_token(&pool, "alice@test", "stale-tok-1")
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let notify_url = format!("{}/notify", server.uri());
+        let notifier = PushNotifier::new(pool.clone(), dir.path().to_path_buf(), Some(notify_url));
+        notifier.hydrate().await.unwrap();
+
+        // Hydrated cache contains alice's token; unknown user hits zero-DB fast path.
+        assert!(notifier.inner.token_cache.contains_key("alice@test"));
+        assert!(!notifier.inner.token_cache.contains_key("bob@test"));
+
+        // `record_device_token` updates the in-memory cache immediately.
+        notifier.record_device_token("bob@test", "bob-tok-1");
+        assert!(notifier
+            .inner
+            .token_cache
+            .get("bob@test")
+            .is_some_and(|v| v.as_ref() == ["bob-tok-1"]));
+
+        // 410 Gone evicts alice's stale token from both SQLite and in-memory cache.
+        notifier.notify_inbound("alice@test");
+        for _ in 0..40 {
+            if !notifier.inner.token_cache.contains_key("alice@test") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !notifier.inner.token_cache.contains_key("alice@test"),
+            "410 Gone must evict token from in-memory cache"
+        );
+        let remaining = list_device_tokens(&pool, "alice@test").await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "410 Gone must delete token from SQLite"
+        );
     }
 }

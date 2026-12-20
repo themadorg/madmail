@@ -16,6 +16,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use chatmail_types::{ChatmailError, Result};
@@ -107,20 +108,170 @@ pub struct MailboxListing {
     pub uid_next: u32,
 }
 
-/// List messages in a mailbox, ordered by stable UID (oldest first).
+/// Compact threshold: fold `tail` into `base` once it grows this large so reads remain fast.
+const TAIL_COMPACT_THRESHOLD: usize = 32;
+
+/// Immutable two-tier mailbox snapshot (`base` prefix + small `tail` delta).
 ///
-/// Backed by the persistent [`crate::uidlist`] index: an unchanged mailbox is served from the
-/// in-memory [`crate::maildir_cache`] fast path (no `readdir`), and on a real change the uidlist
-/// reconciles the directory while only statting never-before-seen files.
-pub async fn list_mailbox_messages(
+/// Appending a newly delivered message or deleting a recent message only mutates `tail`
+/// (0..32 items), keeping `base` (100..10,000+ backlog messages) untouched with O(1)
+/// `Arc::clone` instead of copying hundreds of pointers on every delivery and delete.
+#[derive(Debug, Clone, Default)]
+pub struct MailboxMessages {
+    base: Arc<Vec<Arc<StoredMessage>>>,
+    tail: Arc<Vec<Arc<StoredMessage>>>,
+}
+
+impl MailboxMessages {
+    pub fn from_vec(messages: Vec<StoredMessage>) -> Self {
+        Self {
+            base: Arc::new(messages.into_iter().map(Arc::new).collect()),
+            tail: Arc::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.base.len() + self.tail.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.tail.is_empty()
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&StoredMessage> {
+        self.tail
+            .last()
+            .or_else(|| self.base.last())
+            .map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&StoredMessage> {
+        let base_len = self.base.len();
+        if idx < base_len {
+            self.base.get(idx).map(Arc::as_ref)
+        } else {
+            self.tail.get(idx - base_len).map(Arc::as_ref)
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &StoredMessage> {
+        self.base.iter().chain(self.tail.iter()).map(Arc::as_ref)
+    }
+
+    /// Binary search by ascending UID across `base` and `tail`, returning the first logical
+    /// index where `msg.uid >= target_uid`.
+    pub fn partition_point_uid(&self, target_uid: u32) -> usize {
+        if self.base.last().is_some_and(|m| m.uid >= target_uid) {
+            self.base.partition_point(|m| m.uid < target_uid)
+        } else {
+            self.base.len() + self.tail.partition_point(|m| m.uid < target_uid)
+        }
+    }
+
+    /// O(1) append for strictly ascending UID (the steady-state delivery path); falls back to
+    /// merging and sorting if an out-of-order UID arrives.
+    pub(crate) fn push_ordered(&mut self, msg: StoredMessage) {
+        if self.last().is_none_or(|last| last.uid < msg.uid) {
+            let tail = Arc::make_mut(&mut self.tail);
+            tail.push(Arc::new(msg));
+            if tail.len() >= TAIL_COMPACT_THRESHOLD {
+                self.compact_tail();
+            }
+            return;
+        }
+        if self.iter().any(|m| m.base_id == msg.base_id) {
+            return;
+        }
+        self.compact_tail();
+        let base = Arc::make_mut(&mut self.base);
+        base.push(Arc::new(msg));
+        base.sort_by_key(|m| m.uid);
+    }
+
+    /// Remove messages by `base_id`, checking `tail` first so deleting recent relay messages
+    /// is O(1) and never clones or mutates `base`.
+    pub(crate) fn remove_by_base_ids(&mut self, removed_base_ids: &[&str]) {
+        if removed_base_ids.len() == 1 {
+            let target = removed_base_ids[0];
+            if let Some(pos) = self.tail.iter().rposition(|m| m.base_id == target) {
+                Arc::make_mut(&mut self.tail).remove(pos);
+                return;
+            }
+            if let Some(pos) = self.base.iter().rposition(|m| m.base_id == target) {
+                Arc::make_mut(&mut self.base).remove(pos);
+            }
+            return;
+        }
+        let mut any_in_tail = false;
+        let mut any_in_base = false;
+        for &id in removed_base_ids {
+            if self.tail.iter().any(|m| m.base_id == id) {
+                any_in_tail = true;
+            } else {
+                any_in_base = true;
+            }
+        }
+        if any_in_tail {
+            Arc::make_mut(&mut self.tail)
+                .retain(|m| !removed_base_ids.contains(&m.base_id.as_str()));
+        }
+        if any_in_base {
+            Arc::make_mut(&mut self.base)
+                .retain(|m| !removed_base_ids.contains(&m.base_id.as_str()));
+        }
+    }
+
+    /// Remove messages by UID (fallback path in IMAP `STORE \Deleted`).
+    pub fn retain_excluding_uids(&mut self, excluded_uids: &[u32]) {
+        if self.tail.iter().any(|m| excluded_uids.contains(&m.uid)) {
+            Arc::make_mut(&mut self.tail).retain(|m| !excluded_uids.contains(&m.uid));
+        }
+        if self.base.iter().any(|m| excluded_uids.contains(&m.uid)) {
+            Arc::make_mut(&mut self.base).retain(|m| !excluded_uids.contains(&m.uid));
+        }
+    }
+
+    fn compact_tail(&mut self) {
+        if self.tail.is_empty() {
+            return;
+        }
+        let base = Arc::make_mut(&mut self.base);
+        base.extend(self.tail.iter().cloned());
+        self.tail = Arc::new(Vec::new());
+    }
+}
+
+impl std::ops::Index<usize> for MailboxMessages {
+    type Output = StoredMessage;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.get(idx).expect("MailboxMessages index out of bounds")
+    }
+}
+
+/// Zero-clone shared view of a mailbox listing for hot IMAP paths (`IDLE`, `FETCH`, `SELECT`).
+#[derive(Debug, Clone, Default)]
+pub struct SharedMailboxListing {
+    pub messages: MailboxMessages,
+    pub uid_next: u32,
+}
+
+/// List messages in a mailbox as a shared [`SharedMailboxListing`], avoiding per-command
+/// Vec and String clones on large mailboxes.
+pub async fn list_mailbox_messages_shared(
     store: &MailboxStore,
     user: &str,
     mailbox: &str,
-) -> Result<MailboxListing> {
-    let paths = store.maildir_for_mailbox(user, mailbox);
+) -> Result<SharedMailboxListing> {
+    let paths = store.maildir_paths_shared(user, mailbox);
     if let Some(cached) = store
         .list_cache()
-        .get_if_fresh(user, mailbox, &paths.new, &paths.cur)
+        .get_if_fresh_shared(user, mailbox, &paths.new, &paths.cur)
         .await
     {
         return Ok(cached);
@@ -139,18 +290,43 @@ pub async fn list_mailbox_messages(
         let (new_mtime_after, cur_mtime_after) =
             crate::maildir_cache::MaildirListCache::dir_mtime_pair(&paths.new, &paths.cur).await;
         let gen_after = store.list_cache().generation(user, mailbox);
+        let shared = SharedMailboxListing {
+            messages: MailboxMessages::from_vec(messages),
+            uid_next,
+        };
         if gen_after == gen && new_mtime_after == new_mtime && cur_mtime_after == cur_mtime {
-            let listing = MailboxListing { messages, uid_next };
-            store
-                .list_cache()
-                .store(user, mailbox, gen, new_mtime, cur_mtime, listing.clone());
-            return Ok(listing);
+            store.list_cache().store_shared(
+                user,
+                mailbox,
+                gen,
+                new_mtime,
+                cur_mtime,
+                shared.clone(),
+            );
+            return Ok(shared);
         }
         if attempt == 1 {
-            return Ok(MailboxListing { messages, uid_next });
+            return Ok(shared);
         }
     }
     unreachable!("loop returns on attempt 0 or 1")
+}
+
+/// List messages in a mailbox, ordered by stable UID (oldest first).
+///
+/// Backed by the persistent [`crate::uidlist`] index: an unchanged mailbox is served from the
+/// in-memory [`crate::maildir_cache`] fast path (no `readdir`), and on a real change the uidlist
+/// reconciles the directory while only statting never-before-seen files.
+pub async fn list_mailbox_messages(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+) -> Result<MailboxListing> {
+    let shared = list_mailbox_messages_shared(store, user, mailbox).await?;
+    Ok(MailboxListing {
+        messages: shared.messages.iter().cloned().collect(),
+        uid_next: shared.uid_next,
+    })
 }
 
 pub(crate) async fn locate_message(
@@ -229,106 +405,248 @@ pub async fn store_add_flags_known(
     store_add_flags(store, user, mailbox, base_id, add_seen, add_deleted).await
 }
 
-/// Fast O(N) batch deletion for `UID STORE <range> +FLAGS (\Deleted)`: unlinks all known files
-/// in one `spawn_blocking` call, evicts their shared body-cache entries, records O(1) uidlist
-/// tombstones, and updates the listing cache incrementally.
+/// Fast O(N) batch deletion for `UID STORE <range> +FLAGS (\Deleted)`: unlinks known files
+/// without unnecessary `stat(cur)` or `spawn_blocking` hops on single-message deletes, evicts
+/// shared body-cache entries in O(1), coalesces uidlist tombstones, and updates the listing
+/// cache incrementally.
 pub async fn delete_known_messages(
     store: &MailboxStore,
     user: &str,
     mailbox: &str,
     items: &[(String, String)], // (base_id, filename)
 ) -> Result<usize> {
+    let refs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(id, f)| (id.as_str(), f.as_str()))
+        .collect();
+    let (deleted, _) = delete_known_messages_and_list(store, user, mailbox, &refs).await?;
+    Ok(deleted)
+}
+
+/// Zero-allocation variant of [`delete_known_messages`] that accepts borrowed `(base_id, filename)`
+/// slices and returns the incrementally updated [`SharedMailboxListing`] when the cache stayed
+/// warm, letting IMAP `handle_store` skip cloning `self.messages`.
+pub async fn delete_known_messages_and_list(
+    store: &MailboxStore,
+    user: &str,
+    mailbox: &str,
+    items: &[(&str, &str)], // (base_id, filename)
+) -> Result<(usize, Option<SharedMailboxListing>)> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
     }
-    let paths = store.maildir_for_mailbox(user, mailbox);
-    let paths_io = paths.clone();
-    let owned_items: Vec<(String, String)> = items.to_vec();
+    let paths = store.maildir_paths_shared(user, mailbox);
+    let snap = store.list_cache().begin_mutation(user, mailbox);
+    let has_cached = snap.has_cached;
+    let need_stat = has_cached && !snap.skip_stat;
+    struct DeleteGuard<'a> {
+        store: &'a MailboxStore,
+        user: &'a str,
+        mailbox: &'a str,
+        snap: crate::maildir_cache::DeliveryCacheSnapshot,
+        armed: bool,
+    }
+    impl Drop for DeleteGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.store
+                    .list_cache()
+                    .end_mutation(self.user, self.mailbox, self.snap);
+            }
+        }
+    }
+    let mut guard = DeleteGuard {
+        store,
+        user,
+        mailbox,
+        snap,
+        armed: has_cached,
+    };
 
     struct DeleteBatchOutcome {
-        removed: Vec<String>,
-        missed: Vec<String>,
+        removed_indices: Vec<usize>,
+        missed_indices: Vec<usize>,
+        touched_cur: bool,
         prev_new: Option<DirMtime>,
         prev_cur: Option<DirMtime>,
         after_new: Option<DirMtime>,
         after_cur: Option<DirMtime>,
     }
 
+    // Fast inline path for small hot-dcache deletes (1–8 messages: the 99.9% IMAP relay cycle)
+    // avoids Tokio blocking-pool scheduling overhead and intermediate String clones.
     let DeleteBatchOutcome {
-        removed: mut removed_owned,
-        missed: missed_ids,
+        mut removed_indices,
+        missed_indices,
+        mut touched_cur,
         prev_new,
         prev_cur,
         mut after_new,
         mut after_cur,
-    } = tokio::task::spawn_blocking(move || -> Result<DeleteBatchOutcome> {
-        let prev_new = DirMtime::from_std_path(&paths_io.new);
-        let prev_cur = DirMtime::from_std_path(&paths_io.cur);
-        let mut removed = Vec::with_capacity(owned_items.len());
-        let mut missed = Vec::new();
-        for (base_id, filename) in owned_items {
-            let mut deleted = false;
-            for dir in [&paths_io.new, &paths_io.cur] {
-                match std::fs::remove_file(dir.join(&filename)) {
+    } = if items.len() <= 8 {
+        let prev_new = if need_stat {
+            DirMtime::from_std_path(&paths.new)
+        } else {
+            None
+        };
+        let mut prev_cur = None;
+        let mut touched_cur = false;
+        let mut removed_indices = Vec::with_capacity(items.len());
+        let mut missed_indices = Vec::new();
+        for (idx, &(_, filename)) in items.iter().enumerate() {
+            match std::fs::remove_file(paths.new.join(filename)) {
+                Ok(()) => {
+                    removed_indices.push(idx);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+            if need_stat && !touched_cur {
+                prev_cur = DirMtime::from_std_path(&paths.cur);
+            }
+            match std::fs::remove_file(paths.cur.join(filename)) {
+                Ok(()) => {
+                    touched_cur = true;
+                    removed_indices.push(idx);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missed_indices.push(idx);
+                }
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        }
+        let after_new = if need_stat {
+            DirMtime::from_std_path(&paths.new)
+        } else {
+            None
+        };
+        let after_cur = if need_stat && touched_cur {
+            DirMtime::from_std_path(&paths.cur)
+        } else {
+            None
+        };
+        DeleteBatchOutcome {
+            removed_indices,
+            missed_indices,
+            touched_cur,
+            prev_new,
+            prev_cur,
+            after_new,
+            after_cur,
+        }
+    } else {
+        let paths_io = Arc::clone(&paths);
+        let filenames: Vec<String> = items.iter().map(|(_, f)| (*f).to_string()).collect();
+        tokio::task::spawn_blocking(move || -> Result<DeleteBatchOutcome> {
+            let prev_new = if need_stat {
+                DirMtime::from_std_path(&paths_io.new)
+            } else {
+                None
+            };
+            let mut prev_cur = None;
+            let mut touched_cur = false;
+            let mut removed_indices = Vec::with_capacity(filenames.len());
+            let mut missed_indices = Vec::new();
+            for (idx, filename) in filenames.iter().enumerate() {
+                match std::fs::remove_file(paths_io.new.join(filename)) {
                     Ok(()) => {
-                        deleted = true;
-                        break;
+                        removed_indices.push(idx);
+                        continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(ChatmailError::from(e)),
+                }
+                if need_stat && !touched_cur {
+                    prev_cur = DirMtime::from_std_path(&paths_io.cur);
+                }
+                match std::fs::remove_file(paths_io.cur.join(filename)) {
+                    Ok(()) => {
+                        touched_cur = true;
+                        removed_indices.push(idx);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missed_indices.push(idx);
+                    }
                     Err(e) => return Err(ChatmailError::from(e)),
                 }
             }
-            if deleted {
-                removed.push(base_id);
+            let after_new = if need_stat {
+                DirMtime::from_std_path(&paths_io.new)
             } else {
-                missed.push(base_id);
-            }
-        }
-        let after_new = DirMtime::from_std_path(&paths_io.new);
-        let after_cur = DirMtime::from_std_path(&paths_io.cur);
-        Ok(DeleteBatchOutcome {
-            removed,
-            missed,
-            prev_new,
-            prev_cur,
-            after_new,
-            after_cur,
+                None
+            };
+            let after_cur = if need_stat && touched_cur {
+                DirMtime::from_std_path(&paths_io.cur)
+            } else {
+                None
+            };
+            Ok(DeleteBatchOutcome {
+                removed_indices,
+                missed_indices,
+                touched_cur,
+                prev_new,
+                prev_cur,
+                after_new,
+                after_cur,
+            })
         })
-    })
-    .await
-    .map_err(|e| ChatmailError::storage(format!("delete join: {e}")))??;
+        .await
+        .map_err(|e| ChatmailError::storage(format!("delete join: {e}")))??
+    };
 
     // Fallback scan only for files concurrently renamed between new/ and cur/.
-    if !missed_ids.is_empty() {
-        for base_id in missed_ids {
-            if let Ok((p, _, _)) = locate_message(store, user, mailbox, &base_id).await {
+    if !missed_indices.is_empty() {
+        for idx in missed_indices {
+            let base_id = items[idx].0;
+            if let Ok((p, _, in_cur)) = locate_message(store, user, mailbox, base_id).await {
                 if fs::remove_file(&p).await.is_ok() {
-                    removed_owned.push(base_id);
+                    if in_cur {
+                        touched_cur = true;
+                    }
+                    removed_indices.push(idx);
                 }
             }
         }
-        (after_new, after_cur) =
-            crate::maildir_cache::MaildirListCache::dir_mtime_pair(&paths.new, &paths.cur).await;
+        if need_stat {
+            (after_new, after_cur) =
+                crate::maildir_cache::MaildirListCache::dir_mtime_pair(&paths.new, &paths.cur)
+                    .await;
+        }
     }
 
-    if !removed_owned.is_empty() {
-        let removed_refs: Vec<&str> = removed_owned.iter().map(String::as_str).collect();
+    let mut updated_listing = None;
+    if !removed_indices.is_empty() {
+        let removed_refs: Vec<&str> = removed_indices.iter().map(|&i| items[i].0).collect();
         store.body_cache().remove_many(user, &removed_refs);
         let _ = store
             .uidlist()
-            .remove_batch(user, mailbox, &paths, &removed_refs)
+            .remove_batch_with_mode(
+                user,
+                mailbox,
+                &paths,
+                &removed_refs,
+                store.policy().fsync_mode,
+            )
             .await;
-        store.list_cache().record_deleted(
-            user,
-            mailbox,
-            prev_new,
-            prev_cur,
-            after_new,
-            after_cur,
-            &removed_refs,
-        );
+        if has_cached {
+            guard.armed = false;
+            updated_listing = store.list_cache().record_deleted_snap(
+                user,
+                mailbox,
+                snap,
+                touched_cur,
+                prev_new,
+                prev_cur,
+                after_new,
+                after_cur,
+                &removed_refs,
+            );
+        } else {
+            store.invalidate_mailbox_listing(user, mailbox);
+        }
     }
-    Ok(removed_owned.len())
+    Ok((removed_indices.len(), updated_listing))
 }
 
 /// Apply `+FLAGS (\Seen)` / `+FLAGS (\Deleted)` (Delta Chat core paths).

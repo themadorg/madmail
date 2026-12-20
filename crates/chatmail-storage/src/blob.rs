@@ -15,9 +15,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chatmail_types::{ChatmailError, Result};
@@ -28,10 +29,103 @@ use crate::cas::{
     BlobHash,
 };
 use crate::delivery_batch::PendingDelivery;
+use crate::fsync_batch::PendingInode;
 use crate::maildir::{MailboxStore, MaildirPaths};
-use crate::maildir_cache::DirMtime;
+use crate::maildir_cache::{DeliveryCacheSnapshot, DirMtime};
 use crate::maildir_message::{split_maildir_filename, MaildirFlags, StoredMessage};
 use crate::storage_policy::FsyncMode;
+
+const PARALLEL_FANOUT_THRESHOLD: usize = 64;
+const PARALLEL_FANOUT_THREADS: usize = 8;
+
+type FanoutJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Persistent thread pool for parallel maildir `hard_link` fan-out, avoiding `clone(2)` OS
+/// thread spawn/join overhead (~0.5 ms) on every big-group message.
+struct FanoutPool {
+    queue: Arc<(StdMutex<VecDeque<FanoutJob>>, Condvar)>,
+}
+
+impl FanoutPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<FanoutPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::new(PARALLEL_FANOUT_THREADS - 1))
+    }
+
+    fn new(worker_threads: usize) -> Self {
+        let queue = Arc::new((StdMutex::new(VecDeque::<FanoutJob>::new()), Condvar::new()));
+        for i in 0..worker_threads {
+            let q = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("maildir-fanout-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let (lock, cv) = &*q;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(f) = job {
+                        f();
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn execute_chunks<T, R, F>(&self, chunks: Vec<Vec<T>>, work: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(Vec<T>) -> R + Send + Sync + 'static,
+    {
+        let total = chunks.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut iter = chunks.into_iter();
+        let first_chunk = iter.next().expect("non-empty chunks");
+        if total == 1 {
+            return vec![work(first_chunk)];
+        }
+        let work = Arc::new(work);
+        let done = Arc::new((
+            StdMutex::new((0usize, Vec::<R>::with_capacity(total))),
+            Condvar::new(),
+        ));
+        {
+            let (lock, cv) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for chunk in iter {
+                let w = Arc::clone(&work);
+                let d = Arc::clone(&done);
+                q.push_back(Box::new(move || {
+                    let res = w(chunk);
+                    let (dlock, dcv) = &*d;
+                    let mut g = dlock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.1.push(res);
+                    g.0 += 1;
+                    if g.0 == total {
+                        dcv.notify_one();
+                    }
+                }));
+            }
+            cv.notify_all();
+        }
+        // Calling thread executes chunk 0 directly (saves one thread wakeup/context switch).
+        let first_res = work(first_chunk);
+        let (dlock, dcv) = &*done;
+        let mut g = dlock.lock().unwrap_or_else(|e| e.into_inner());
+        g.1.push(first_res);
+        g.0 += 1;
+        while g.0 < total {
+            g = dcv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        std::mem::take(&mut g.1)
+    }
+}
 
 // Very simple global per-mailbox batcher for the Never relaxed path experiment.
 // This serializes the final "make visible" steps per mailbox so that 15-30
@@ -58,6 +152,22 @@ pub struct DeliveryOutcome {
 impl DeliveryOutcome {
     pub fn all_failed(&self) -> bool {
         self.delivered.is_empty() && !self.failed.is_empty()
+    }
+}
+
+struct BatchMutationGuard<'a> {
+    store: &'a MailboxStore,
+    mailbox: &'a str,
+    entries: Vec<(String, DeliveryCacheSnapshot)>,
+}
+
+impl Drop for BatchMutationGuard<'_> {
+    fn drop(&mut self) {
+        for (user, snap) in &self.entries {
+            self.store
+                .list_cache()
+                .end_mutation(user, self.mailbox, *snap);
+        }
     }
 }
 
@@ -121,92 +231,173 @@ pub async fn deliver_local_messages(
     struct FanoutTarget {
         user: String,
         msg_id: String,
-        paths: MaildirPaths,
+        paths: Arc<MaildirPaths>,
         known_init: bool,
-        mutation_epoch: u64,
+        cache_snap: DeliveryCacheSnapshot,
     }
     struct FanoutLinkOk {
         user: String,
         msg_id: String,
-        paths: MaildirPaths,
+        paths: Arc<MaildirPaths>,
+        dest: PathBuf,
         newly_init: bool,
-        mutation_epoch: u64,
+        cross_device: bool,
+        cache_snap: DeliveryCacheSnapshot,
         prev_new_mtime: Option<DirMtime>,
         after_new_mtime: Option<DirMtime>,
     }
 
+    let mut guard_entries = Vec::with_capacity(deliveries.len());
     let targets: Vec<FanoutTarget> = deliveries
         .iter()
-        .map(|(user, msg_id)| FanoutTarget {
-            user: user.clone(),
-            msg_id: msg_id.clone(),
-            paths: store.maildir_for_mailbox(user, "INBOX"),
-            known_init: store.is_dir_initialized(user, "INBOX"),
-            mutation_epoch: store.list_cache().mutation_epoch(user, "INBOX"),
+        .map(|(user, msg_id)| {
+            let cache_snap = store.list_cache().begin_mutation(user, "INBOX");
+            if cache_snap.has_cached {
+                guard_entries.push((user.clone(), cache_snap));
+            }
+            FanoutTarget {
+                user: user.clone(),
+                msg_id: msg_id.clone(),
+                paths: store.maildir_paths_shared(user, "INBOX"),
+                known_init: store.is_dir_initialized(user, "INBOX"),
+                cache_snap,
+            }
         })
         .collect();
+    let mut mutation_guard = BatchMutationGuard {
+        store,
+        mailbox: "INBOX",
+        entries: guard_entries,
+    };
 
     struct FanoutBatchResult {
         linked_ok: Vec<FanoutLinkOk>,
         linked_err: Vec<(String, String, String)>,
+        stage_dir_created: bool,
     }
 
     let fsync = store.fsync().clone();
+    let stage_known_init = store.is_stage_dir_initialized();
     let body_for_io = Arc::clone(&shared_body);
-    let FanoutBatchResult {
-        linked_ok,
-        linked_err,
-    } = tokio::task::spawn_blocking(move || -> Result<FanoutBatchResult> {
-        std::fs::create_dir_all(&stage_dir)?;
-        {
-            let mut f = std::fs::File::create(&stage_path)?;
-            f.write_all(&body_for_io)?;
+    let do_fanout_io = move || -> Result<FanoutBatchResult> {
+        let mut stage_dir_created = false;
+        let mut f = if stage_known_init {
+            match std::fs::File::create(&stage_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(&stage_dir)?;
+                    stage_dir_created = true;
+                    std::fs::File::create(&stage_path)?
+                }
+                Err(e) => return Err(ChatmailError::from(e)),
+            }
+        } else {
+            std::fs::create_dir_all(&stage_dir)?;
+            stage_dir_created = true;
+            std::fs::File::create(&stage_path)?
+        };
+        f.write_all(&body_for_io)?;
+        if fsync.sync_file_inline() {
             fsync.sync_file_data_std(&f)?;
         }
+        drop(f);
 
-        let mut ok_list = Vec::with_capacity(targets.len());
-        let mut err_list = Vec::new();
-        for t in targets {
+        fn link_one(
+            t: FanoutTarget,
+            stage: &Path,
+        ) -> std::result::Result<FanoutLinkOk, (String, String, String)> {
             let mut newly_init = false;
             if !t.known_init {
                 if let Err(e) = ensure_maildir_dirs_std(&t.paths) {
-                    err_list.push((t.user, t.msg_id, e.to_string()));
-                    continue;
+                    return Err((t.user, t.msg_id, e.to_string()));
                 }
                 newly_init = true;
             }
-            let prev_new_mtime = DirMtime::from_std_path(&t.paths.new);
+            let need_stat = t.cache_snap.has_cached && !t.cache_snap.skip_stat;
+            let prev_new_mtime = if need_stat {
+                DirMtime::from_std_path(&t.paths.new)
+            } else {
+                None
+            };
             let dest = t.paths.new.join(&t.msg_id);
-            let link_res = match std::fs::hard_link(&stage_path, &dest) {
+            let link_res = match std::fs::hard_link(stage, &dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
                     if let Err(ce) = ensure_maildir_dirs_std(&t.paths) {
                         Err(ce)
                     } else {
                         newly_init = true;
-                        std::fs::hard_link(&stage_path, &dest)
+                        std::fs::hard_link(stage, &dest)
                     }
                 }
                 other => other,
             };
+            let mut cross_device = false;
             let delivered = match link_res {
                 Ok(()) => Ok(()),
-                Err(e) if is_cross_device_link(&e) => std::fs::copy(&stage_path, &dest).map(|_| ()),
+                Err(e) if is_cross_device_link(&e) => {
+                    cross_device = true;
+                    std::fs::copy(stage, &dest).map(|_| ())
+                }
                 Err(e) => Err(e),
             };
             match delivered {
                 Ok(()) => {
-                    let after_new_mtime = DirMtime::from_std_path(&t.paths.new);
-                    ok_list.push(FanoutLinkOk {
+                    let after_new_mtime = if need_stat {
+                        DirMtime::from_std_path(&t.paths.new)
+                    } else {
+                        None
+                    };
+                    Ok(FanoutLinkOk {
                         user: t.user,
                         msg_id: t.msg_id,
                         paths: t.paths,
+                        dest,
                         newly_init,
-                        mutation_epoch: t.mutation_epoch,
+                        cross_device,
+                        cache_snap: t.cache_snap,
                         prev_new_mtime,
                         after_new_mtime,
-                    });
+                    })
                 }
-                Err(e) => err_list.push((t.user, t.msg_id, e.to_string())),
+                Err(e) => Err((t.user, t.msg_id, e.to_string())),
+            }
+        }
+
+        let mut ok_list = Vec::with_capacity(targets.len());
+        let mut err_list = Vec::new();
+        if targets.len() >= PARALLEL_FANOUT_THRESHOLD {
+            let workers = PARALLEL_FANOUT_THREADS.min(targets.len());
+            let chunk_size = targets.len().div_ceil(workers);
+            let mut target_iter = targets.into_iter();
+            let mut chunks: Vec<Vec<FanoutTarget>> = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let c: Vec<FanoutTarget> = target_iter.by_ref().take(chunk_size).collect();
+                if !c.is_empty() {
+                    chunks.push(c);
+                }
+            }
+            let stage_arc = Arc::new(stage_path.clone());
+            let parts = FanoutPool::global().execute_chunks(chunks, move |chunk| {
+                let mut part_ok = Vec::with_capacity(chunk.len());
+                let mut part_err = Vec::new();
+                for t in chunk {
+                    match link_one(t, &stage_arc) {
+                        Ok(ok) => part_ok.push(ok),
+                        Err(err) => part_err.push(err),
+                    }
+                }
+                (part_ok, part_err)
+            });
+            for (pok, perr) in parts {
+                ok_list.extend(pok);
+                err_list.extend(perr);
+            }
+        } else {
+            for t in targets {
+                match link_one(t, &stage_path) {
+                    Ok(ok) => ok_list.push(ok),
+                    Err(err) => err_list.push(err),
+                }
             }
         }
         // Unlink ephemeral staging entry immediately so all K recipients share one inode
@@ -215,10 +406,30 @@ pub async fn deliver_local_messages(
         Ok(FanoutBatchResult {
             linked_ok: ok_list,
             linked_err: err_list,
+            stage_dir_created,
         })
-    })
-    .await
-    .map_err(|e| ChatmailError::storage(format!("fanout join: {e}")))??;
+    };
+
+    // On multi-threaded Tokio runtimes, `block_in_place` runs the sub-millisecond stage+fanout
+    // directly on the current core without a blocking-pool hop or getting queued behind 200-500
+    // runnable IMAP tasks on return; single-threaded runtimes fall back safely to `spawn_blocking`.
+    let FanoutBatchResult {
+        mut linked_ok,
+        linked_err,
+        stage_dir_created,
+    } = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(do_fanout_io)?
+    } else {
+        tokio::task::spawn_blocking(do_fanout_io)
+            .await
+            .map_err(|e| ChatmailError::storage(format!("fanout join: {e}")))??
+    };
+
+    if stage_dir_created {
+        store.mark_stage_dir_initialized();
+    }
 
     outcome.failed = linked_err;
     if linked_ok.is_empty() {
@@ -227,74 +438,118 @@ pub async fn deliver_local_messages(
         ));
     }
 
-    let mut new_dirs: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
-    let mut uid_items: Vec<(String, MaildirPaths, String, u64, u64)> =
-        Vec::with_capacity(linked_ok.len());
-    for item in &linked_ok {
+    let any_cross_device = linked_ok.iter().any(|item| item.cross_device);
+    let same_device = !any_cross_device;
+    let single_journal = same_device && store.fsync().is_single_journal_fs();
+
+    let mut candidate_paths: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
+    let mut new_dirs: Vec<PathBuf> = if single_journal {
+        Vec::with_capacity(1)
+    } else {
+        Vec::with_capacity(linked_ok.len())
+    };
+    for item in &mut linked_ok {
         if item.newly_init {
             store.mark_dir_initialized(&item.user, "INBOX");
         }
-        new_dirs.push(item.paths.new.clone());
-        uid_items.push((
-            item.user.clone(),
-            item.paths.clone(),
-            item.msg_id.clone(),
-            size,
-            internal_secs,
-        ));
+        if !single_journal || new_dirs.is_empty() {
+            new_dirs.push(item.paths.new.clone());
+        }
+        candidate_paths.push(std::mem::take(&mut item.dest));
         outcome
             .delivered
             .push((item.user.clone(), item.msg_id.clone()));
     }
 
-    // 1. Coalesce all K directory fsyncs in ONE lock acquisition.
-    store.fsync().commit_directories(&new_dirs).await?;
+    // 1. Coalesce surviving inode file-data sync + target directory fsyncs in ONE lock acquisition.
+    store
+        .fsync()
+        .commit_inode_and_directories(
+            Some(PendingInode::Fanout(candidate_paths)),
+            &new_dirs,
+            same_device,
+        )
+        .await?;
 
     // 2. Populate shared zero-copy body cache BEFORE updating listings / notifying IMAP.
     store
         .body_cache()
         .insert_shared(&outcome.delivered, shared_body);
 
-    // 3. Batch-allocate UIDs and persist all K uidlist appends in ONE blocking hop.
-    let uid_results = store
-        .uidlist()
-        .pre_register_batch("INBOX", &uid_items, store.policy().fsync_mode)
-        .await;
-
-    // 4. Incrementally update MaildirListCache (or invalidate on cold/changed cache).
-    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
-    for (item, uid_res) in linked_ok.into_iter().zip(uid_results) {
-        if let Some((uid, uid_next)) = uid_res {
-            store.list_cache().record_delivered(
-                &item.user,
-                "INBOX",
-                item.mutation_epoch,
-                item.prev_new_mtime,
-                item.after_new_mtime,
-                StoredMessage {
-                    uid,
-                    base_id: item.msg_id.clone(),
-                    filename: item.msg_id,
-                    size,
-                    internal_date,
-                    flags: MaildirFlags::default(),
-                },
-                uid_next,
-            );
-        } else {
-            store.invalidate_mailbox_listing(&item.user, "INBOX");
+    // 3 & 4. Batch-allocate UIDs AND publish into MaildirListCache atomically under each
+    // mailbox's uidlist lock so concurrent multi-sender deliveries can never publish UID N+1
+    // before UID N (RFC 3501 ascending UID visibility).
+    if !outcome.failed.is_empty() {
+        for (user, snap) in &mutation_guard.entries {
+            if outcome.failed.iter().any(|(fu, _, _)| fu == user) {
+                store.list_cache().end_mutation(user, "INBOX", *snap);
+            }
         }
     }
+    mutation_guard.entries.clear();
+
+    let uid_items: Vec<(&str, &MaildirPaths, &str, u64, u64)> = linked_ok
+        .iter()
+        .map(|item| {
+            (
+                item.user.as_str(),
+                item.paths.as_ref(),
+                item.msg_id.as_str(),
+                size,
+                internal_secs,
+            )
+        })
+        .collect();
+    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
+    store
+        .uidlist()
+        .pre_register_batch_with_publish(
+            "INBOX",
+            &uid_items,
+            store.policy().fsync_mode,
+            |idx, uid_res| {
+                let item = &linked_ok[idx];
+                if let Some((uid, uid_next)) = uid_res {
+                    if item.cache_snap.has_cached {
+                        store.list_cache().record_delivered_snap(
+                            &item.user,
+                            "INBOX",
+                            item.cache_snap,
+                            item.prev_new_mtime,
+                            item.after_new_mtime,
+                            StoredMessage {
+                                uid,
+                                base_id: item.msg_id.clone(),
+                                filename: item.msg_id.clone(),
+                                size,
+                                internal_date,
+                                flags: MaildirFlags::default(),
+                            },
+                            uid_next,
+                        );
+                    } else {
+                        store.invalidate_mailbox_listing(&item.user, "INBOX");
+                    }
+                } else {
+                    store
+                        .list_cache()
+                        .end_mutation(&item.user, "INBOX", item.cache_snap);
+                    store.invalidate_mailbox_listing(&item.user, "INBOX");
+                }
+            },
+        )
+        .await;
 
     Ok(outcome)
 }
 
 /// Zero-copy local delivery from an already-written ephemeral staging file on disk
-/// (used for large SMTP `DATA` uploads > 256 KiB so multi-megabyte files never sit in RAM).
+/// (used for large SMTP `DATA` uploads > 512 KiB so multi-megabyte files never sit in RAM).
 ///
-/// Syncs the staging file once, renames directly on 1:1 or hard-links into all `K` recipients'
+/// Renames directly on 1:1 or hard-links (in parallel for large groups) into all `K` recipients'
 /// `new/` directories inside ONE `spawn_blocking`, unlinks the staging path, and batches
-/// `commit_directories`, `uidlist.pre_register_batch`, and incremental `MaildirListCache` updates.
+/// `commit_file_and_directories`, `uidlist.pre_register_batch`, and incremental `MaildirListCache`
+/// updates.
 pub async fn deliver_local_messages_from_staged_file(
     store: &MailboxStore,
     stage_path: &Path,
@@ -315,16 +570,18 @@ pub async fn deliver_local_messages_from_staged_file(
     struct StagedTarget {
         user: String,
         msg_id: String,
-        paths: MaildirPaths,
+        paths: Arc<MaildirPaths>,
         known_init: bool,
-        mutation_epoch: u64,
+        cache_snap: DeliveryCacheSnapshot,
     }
     struct StagedLinkOk {
         user: String,
         msg_id: String,
-        paths: MaildirPaths,
+        paths: Arc<MaildirPaths>,
+        dest: PathBuf,
         newly_init: bool,
-        mutation_epoch: u64,
+        cross_device: bool,
+        cache_snap: DeliveryCacheSnapshot,
         prev_new_mtime: Option<DirMtime>,
         after_new_mtime: Option<DirMtime>,
     }
@@ -333,25 +590,37 @@ pub async fn deliver_local_messages_from_staged_file(
         linked_err: Vec<(String, String, String)>,
     }
 
+    let mut guard_entries = Vec::with_capacity(deliveries.len());
     let targets: Vec<StagedTarget> = deliveries
         .iter()
-        .map(|(user, msg_id)| StagedTarget {
-            user: user.clone(),
-            msg_id: msg_id.clone(),
-            paths: store.maildir_for_mailbox(user, "INBOX"),
-            known_init: store.is_dir_initialized(user, "INBOX"),
-            mutation_epoch: store.list_cache().mutation_epoch(user, "INBOX"),
+        .map(|(user, msg_id)| {
+            let cache_snap = store.list_cache().begin_mutation(user, "INBOX");
+            if cache_snap.has_cached {
+                guard_entries.push((user.clone(), cache_snap));
+            }
+            StagedTarget {
+                user: user.clone(),
+                msg_id: msg_id.clone(),
+                paths: store.maildir_paths_shared(user, "INBOX"),
+                known_init: store.is_dir_initialized(user, "INBOX"),
+                cache_snap,
+            }
         })
         .collect();
+    let mut mutation_guard = BatchMutationGuard {
+        store,
+        mailbox: "INBOX",
+        entries: guard_entries,
+    };
 
     let fsync = store.fsync().clone();
     let stage_owned = stage_path.to_path_buf();
     let is_single = targets.len() == 1;
     let StagedBatchResult {
-        linked_ok,
+        mut linked_ok,
         linked_err,
     } = tokio::task::spawn_blocking(move || -> Result<StagedBatchResult> {
-        if fsync.mode().sync_file_data() {
+        if fsync.sync_file_inline() {
             // Windows FlushFileBuffers requires a writable handle, even when only syncing.
             let f = std::fs::OpenOptions::new().write(true).open(&stage_owned)?;
             fsync.sync_file_data_std(&f)?;
@@ -361,68 +630,162 @@ pub async fn deliver_local_messages_from_staged_file(
         let mut err_list = Vec::new();
         let mut moved_by_rename = false;
 
-        for t in targets {
+        if is_single {
+            let t = targets.into_iter().next().unwrap();
             let mut newly_init = false;
             if !t.known_init {
                 if let Err(e) = ensure_maildir_dirs_std(&t.paths) {
                     err_list.push((t.user, t.msg_id, e.to_string()));
-                    continue;
+                    let _ = std::fs::remove_file(&stage_owned);
+                    return Ok(StagedBatchResult {
+                        linked_ok: ok_list,
+                        linked_err: err_list,
+                    });
                 }
                 newly_init = true;
             }
-            let prev_new_mtime = DirMtime::from_std_path(&t.paths.new);
-            let dest = t.paths.new.join(&t.msg_id);
-            let placed = if is_single {
-                match std::fs::rename(&stage_owned, &dest) {
-                    Ok(()) => {
-                        moved_by_rename = true;
-                        Ok(())
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
-                        ensure_maildir_dirs_std(&t.paths).and_then(|()| {
-                            newly_init = true;
-                            std::fs::rename(&stage_owned, &dest).map(|()| {
-                                moved_by_rename = true;
-                            })
-                        })
-                    }
-                    Err(e) if is_cross_device_link(&e) => {
-                        std::fs::copy(&stage_owned, &dest).map(|_| ())
-                    }
-                    Err(e) => Err(e),
-                }
+            let need_stat = t.cache_snap.has_cached && !t.cache_snap.skip_stat;
+            let prev_new_mtime = if need_stat {
+                DirMtime::from_std_path(&t.paths.new)
             } else {
-                let link_res = match std::fs::hard_link(&stage_owned, &dest) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
-                        ensure_maildir_dirs_std(&t.paths).and_then(|()| {
-                            newly_init = true;
-                            std::fs::hard_link(&stage_owned, &dest)
-                        })
-                    }
-                    other => other,
-                };
-                match link_res {
-                    Ok(()) => Ok(()),
-                    Err(e) if is_cross_device_link(&e) => {
-                        std::fs::copy(&stage_owned, &dest).map(|_| ())
-                    }
-                    Err(e) => Err(e),
+                None
+            };
+            let dest = t.paths.new.join(&t.msg_id);
+            let mut cross_device = false;
+            let placed = match std::fs::rename(&stage_owned, &dest) {
+                Ok(()) => {
+                    moved_by_rename = true;
+                    Ok(())
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
+                    ensure_maildir_dirs_std(&t.paths).and_then(|()| {
+                        newly_init = true;
+                        std::fs::rename(&stage_owned, &dest).map(|()| {
+                            moved_by_rename = true;
+                        })
+                    })
+                }
+                Err(e) if is_cross_device_link(&e) => {
+                    cross_device = true;
+                    std::fs::copy(&stage_owned, &dest).map(|_| ())
+                }
+                Err(e) => Err(e),
             };
             match placed {
                 Ok(()) => {
-                    let after_new_mtime = DirMtime::from_std_path(&t.paths.new);
+                    let after_new_mtime = if need_stat {
+                        DirMtime::from_std_path(&t.paths.new)
+                    } else {
+                        None
+                    };
                     ok_list.push(StagedLinkOk {
                         user: t.user,
                         msg_id: t.msg_id,
                         paths: t.paths,
+                        dest,
                         newly_init,
-                        mutation_epoch: t.mutation_epoch,
+                        cross_device,
+                        cache_snap: t.cache_snap,
                         prev_new_mtime,
                         after_new_mtime,
                     });
                 }
                 Err(e) => err_list.push((t.user, t.msg_id, e.to_string())),
+            }
+        } else {
+            fn link_one(
+                t: StagedTarget,
+                stage: &Path,
+            ) -> std::result::Result<StagedLinkOk, (String, String, String)> {
+                let mut newly_init = false;
+                if !t.known_init {
+                    if let Err(e) = ensure_maildir_dirs_std(&t.paths) {
+                        return Err((t.user, t.msg_id, e.to_string()));
+                    }
+                    newly_init = true;
+                }
+                let need_stat = t.cache_snap.has_cached && !t.cache_snap.skip_stat;
+                let prev_new_mtime = if need_stat {
+                    DirMtime::from_std_path(&t.paths.new)
+                } else {
+                    None
+                };
+                let dest = t.paths.new.join(&t.msg_id);
+                let link_res = match std::fs::hard_link(stage, &dest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !t.paths.new.exists() => {
+                        ensure_maildir_dirs_std(&t.paths).and_then(|()| {
+                            newly_init = true;
+                            std::fs::hard_link(stage, &dest)
+                        })
+                    }
+                    other => other,
+                };
+                let mut cross_device = false;
+                let placed = match link_res {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_cross_device_link(&e) => {
+                        cross_device = true;
+                        std::fs::copy(stage, &dest).map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                };
+                match placed {
+                    Ok(()) => {
+                        let after_new_mtime = if need_stat {
+                            DirMtime::from_std_path(&t.paths.new)
+                        } else {
+                            None
+                        };
+                        Ok(StagedLinkOk {
+                            user: t.user,
+                            msg_id: t.msg_id,
+                            paths: t.paths,
+                            dest,
+                            newly_init,
+                            cross_device,
+                            cache_snap: t.cache_snap,
+                            prev_new_mtime,
+                            after_new_mtime,
+                        })
+                    }
+                    Err(e) => Err((t.user, t.msg_id, e.to_string())),
+                }
+            }
+
+            if targets.len() >= PARALLEL_FANOUT_THRESHOLD {
+                let workers = PARALLEL_FANOUT_THREADS.min(targets.len());
+                let chunk_size = targets.len().div_ceil(workers);
+                let mut target_iter = targets.into_iter();
+                let mut chunks: Vec<Vec<StagedTarget>> = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let c: Vec<StagedTarget> = target_iter.by_ref().take(chunk_size).collect();
+                    if !c.is_empty() {
+                        chunks.push(c);
+                    }
+                }
+                let stage_arc = Arc::new(stage_owned.clone());
+                let parts = FanoutPool::global().execute_chunks(chunks, move |chunk| {
+                    let mut part_ok = Vec::with_capacity(chunk.len());
+                    let mut part_err = Vec::new();
+                    for t in chunk {
+                        match link_one(t, &stage_arc) {
+                            Ok(ok) => part_ok.push(ok),
+                            Err(err) => part_err.push(err),
+                        }
+                    }
+                    (part_ok, part_err)
+                });
+                for (pok, perr) in parts {
+                    ok_list.extend(pok);
+                    err_list.extend(perr);
+                }
+            } else {
+                for t in targets {
+                    match link_one(t, &stage_owned) {
+                        Ok(ok) => ok_list.push(ok),
+                        Err(err) => err_list.push(err),
+                    }
+                }
             }
         }
         if !moved_by_rename {
@@ -443,55 +806,96 @@ pub async fn deliver_local_messages_from_staged_file(
         ));
     }
 
-    let mut new_dirs: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
-    let mut uid_items: Vec<(String, MaildirPaths, String, u64, u64)> =
-        Vec::with_capacity(linked_ok.len());
-    for item in &linked_ok {
+    let same_device = !linked_ok.iter().any(|item| item.cross_device);
+    let single_journal = same_device && store.fsync().is_single_journal_fs();
+
+    let mut candidate_paths: Vec<PathBuf> = Vec::with_capacity(linked_ok.len());
+    let mut new_dirs: Vec<PathBuf> = if single_journal {
+        Vec::with_capacity(1)
+    } else {
+        Vec::with_capacity(linked_ok.len())
+    };
+    for item in &mut linked_ok {
         if item.newly_init {
             store.mark_dir_initialized(&item.user, "INBOX");
         }
-        new_dirs.push(item.paths.new.clone());
-        uid_items.push((
-            item.user.clone(),
-            item.paths.clone(),
-            item.msg_id.clone(),
-            size,
-            internal_secs,
-        ));
+        if !single_journal || new_dirs.is_empty() {
+            new_dirs.push(item.paths.new.clone());
+        }
+        candidate_paths.push(std::mem::take(&mut item.dest));
         outcome
             .delivered
             .push((item.user.clone(), item.msg_id.clone()));
     }
 
-    store.fsync().commit_directories(&new_dirs).await?;
-    let uid_results = store
-        .uidlist()
-        .pre_register_batch("INBOX", &uid_items, store.policy().fsync_mode)
-        .await;
-
-    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
-    for (item, uid_res) in linked_ok.into_iter().zip(uid_results) {
-        if let Some((uid, uid_next)) = uid_res {
-            store.list_cache().record_delivered(
-                &item.user,
-                "INBOX",
-                item.mutation_epoch,
-                item.prev_new_mtime,
-                item.after_new_mtime,
-                StoredMessage {
-                    uid,
-                    base_id: item.msg_id.clone(),
-                    filename: item.msg_id,
-                    size,
-                    internal_date,
-                    flags: MaildirFlags::default(),
-                },
-                uid_next,
-            );
-        } else {
-            store.invalidate_mailbox_listing(&item.user, "INBOX");
+    store
+        .fsync()
+        .commit_inode_and_directories(
+            Some(PendingInode::Fanout(candidate_paths)),
+            &new_dirs,
+            same_device,
+        )
+        .await?;
+    if !outcome.failed.is_empty() {
+        for (user, snap) in &mutation_guard.entries {
+            if outcome.failed.iter().any(|(fu, _, _)| fu == user) {
+                store.list_cache().end_mutation(user, "INBOX", *snap);
+            }
         }
     }
+    mutation_guard.entries.clear();
+
+    let uid_items: Vec<(&str, &MaildirPaths, &str, u64, u64)> = linked_ok
+        .iter()
+        .map(|item| {
+            (
+                item.user.as_str(),
+                item.paths.as_ref(),
+                item.msg_id.as_str(),
+                size,
+                internal_secs,
+            )
+        })
+        .collect();
+    let internal_date = UNIX_EPOCH + Duration::from_secs(internal_secs);
+    store
+        .uidlist()
+        .pre_register_batch_with_publish(
+            "INBOX",
+            &uid_items,
+            store.policy().fsync_mode,
+            |idx, uid_res| {
+                let item = &linked_ok[idx];
+                if let Some((uid, uid_next)) = uid_res {
+                    if item.cache_snap.has_cached {
+                        store.list_cache().record_delivered_snap(
+                            &item.user,
+                            "INBOX",
+                            item.cache_snap,
+                            item.prev_new_mtime,
+                            item.after_new_mtime,
+                            StoredMessage {
+                                uid,
+                                base_id: item.msg_id.clone(),
+                                filename: item.msg_id.clone(),
+                                size,
+                                internal_date,
+                                flags: MaildirFlags::default(),
+                            },
+                            uid_next,
+                        );
+                    } else {
+                        store.invalidate_mailbox_listing(&item.user, "INBOX");
+                    }
+                } else {
+                    store
+                        .list_cache()
+                        .end_mutation(&item.user, "INBOX", item.cache_snap);
+                    store.invalidate_mailbox_listing(&item.user, "INBOX");
+                }
+            },
+        )
+        .await;
 
     Ok(outcome)
 }
@@ -503,9 +907,18 @@ async fn write_direct_maildir_blob(
     msg_id: &str,
     body: &[u8],
 ) -> Result<PathBuf> {
-    let paths = store.maildir_for_mailbox(user, mailbox);
+    let paths = store.maildir_paths_shared(user, mailbox);
     let known_init = store.is_dir_initialized(user, mailbox);
-    let mutation_epoch = store.list_cache().mutation_epoch(user, mailbox);
+    let cache_snap = store.list_cache().begin_mutation(user, mailbox);
+    let mut mutation_guard = BatchMutationGuard {
+        store,
+        mailbox,
+        entries: if cache_snap.has_cached {
+            vec![(user.to_string(), cache_snap)]
+        } else {
+            Vec::new()
+        },
+    };
     let shared_body: Arc<[u8]> = Arc::from(body);
     let size = shared_body.len() as u64;
     let internal_secs = SystemTime::now()
@@ -514,9 +927,10 @@ async fn write_direct_maildir_blob(
         .unwrap_or(0);
 
     let fsync = store.fsync().clone();
-    let paths_io = paths.clone();
+    let paths_io = Arc::clone(&paths);
     let msg_id_io = msg_id.to_string();
     let body_io = Arc::clone(&shared_body);
+    let need_stat = cache_snap.has_cached && !cache_snap.skip_stat;
     let (new_path, newly_init, prev_new_mtime, after_new_mtime) = tokio::task::spawn_blocking(
         move || -> Result<(PathBuf, bool, Option<DirMtime>, Option<DirMtime>)> {
             let mut newly_init = false;
@@ -524,7 +938,11 @@ async fn write_direct_maildir_blob(
                 ensure_maildir_dirs_std(&paths_io)?;
                 newly_init = true;
             }
-            let prev_new_mtime = DirMtime::from_std_path(&paths_io.new);
+            let prev_new_mtime = if need_stat {
+                DirMtime::from_std_path(&paths_io.new)
+            } else {
+                None
+            };
             let tmp_path = paths_io.tmp.join(&msg_id_io);
             let new_path = paths_io.new.join(&msg_id_io);
             let mut file = match std::fs::File::create(&tmp_path) {
@@ -537,10 +955,16 @@ async fn write_direct_maildir_blob(
                 Err(e) => return Err(ChatmailError::from(e)),
             };
             file.write_all(&body_io)?;
-            fsync.sync_file_data_std(&file)?;
+            if fsync.sync_file_inline() {
+                fsync.sync_file_data_std(&file)?;
+            }
             drop(file);
             std::fs::rename(&tmp_path, &new_path)?;
-            let after_new_mtime = DirMtime::from_std_path(&paths_io.new);
+            let after_new_mtime = if need_stat {
+                DirMtime::from_std_path(&paths_io.new)
+            } else {
+                None
+            };
             Ok((new_path, newly_init, prev_new_mtime, after_new_mtime))
         },
     )
@@ -550,13 +974,17 @@ async fn write_direct_maildir_blob(
     if newly_init {
         store.mark_dir_initialized(user, mailbox);
     }
-    store.fsync().commit_directory(&paths.new).await?;
+    store
+        .fsync()
+        .commit_file_and_directories(Some(new_path.clone()), std::slice::from_ref(&paths.new))
+        .await?;
     store
         .body_cache()
         .insert_shared(&[(user.to_string(), msg_id.to_string())], shared_body);
+    let mut published = false;
     match store
         .uidlist()
-        .pre_register_with_next(
+        .pre_register_with_publish(
             user,
             mailbox,
             &paths,
@@ -564,26 +992,36 @@ async fn write_direct_maildir_blob(
             size,
             internal_secs,
             store.policy().fsync_mode,
+            |uid, uid_next| {
+                if cache_snap.has_cached {
+                    published = true;
+                    store.list_cache().record_delivered_snap(
+                        user,
+                        mailbox,
+                        cache_snap,
+                        prev_new_mtime,
+                        after_new_mtime,
+                        StoredMessage {
+                            uid,
+                            base_id: msg_id.to_string(),
+                            filename: msg_id.to_string(),
+                            size,
+                            internal_date: UNIX_EPOCH + Duration::from_secs(internal_secs),
+                            flags: MaildirFlags::default(),
+                        },
+                        uid_next,
+                    );
+                } else {
+                    store.invalidate_mailbox_listing(user, mailbox);
+                }
+            },
         )
         .await
     {
-        Ok((uid, uid_next)) => {
-            store.list_cache().record_delivered(
-                user,
-                mailbox,
-                mutation_epoch,
-                prev_new_mtime,
-                after_new_mtime,
-                StoredMessage {
-                    uid,
-                    base_id: msg_id.to_string(),
-                    filename: msg_id.to_string(),
-                    size,
-                    internal_date: UNIX_EPOCH + Duration::from_secs(internal_secs),
-                    flags: MaildirFlags::default(),
-                },
-                uid_next,
-            );
+        Ok(_) => {
+            if published {
+                mutation_guard.entries.clear();
+            }
         }
         Err(_) => {
             store.invalidate_mailbox_listing(user, mailbox);
@@ -1034,17 +1472,31 @@ pub async fn open_blob_for_stream(
             return Ok(BlobSource::Cached(cached));
         }
     }
-    let paths = store.maildir_for_mailbox(user, mailbox);
+    let paths = store.maildir_paths_shared(user, mailbox);
     if !filename.is_empty() {
-        for dir in [&paths.new, &paths.cur] {
-            match tokio::fs::File::open(dir.join(filename)).await {
-                Ok(file) => {
-                    let len = file.metadata().await.map_err(ChatmailError::from)?.len();
-                    return Ok(BlobSource::File { file, len });
+        let p_new = paths.new.join(filename);
+        let p_cur = paths.cur.join(filename);
+        let opened =
+            tokio::task::spawn_blocking(move || -> Result<Option<(std::fs::File, u64)>> {
+                for p in [p_new, p_cur] {
+                    match std::fs::File::open(&p) {
+                        Ok(file) => {
+                            let len = file.metadata().map_err(ChatmailError::from)?.len();
+                            return Ok(Some((file, len)));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(ChatmailError::from(e)),
+                    }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(ChatmailError::from(e)),
-            }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| ChatmailError::storage(format!("open blob join: {e}")))??;
+        if let Some((file, len)) = opened {
+            return Ok(BlobSource::File {
+                file: tokio::fs::File::from_std(file),
+                len,
+            });
         }
     }
     // Fallback if a concurrent flag change renamed the file between new/ and cur/.
@@ -1831,5 +2283,101 @@ mod tests {
             .unwrap();
         assert!(hdrs.len() < 128, "headers read must not load 512 KiB body");
         assert!(std::str::from_utf8(&hdrs).unwrap().contains("Subject: vid"));
+    }
+
+    /// Regression test for the RFC 3501 multi-sender UID publication race:
+    /// concurrent `deliver_local_messages` fan-outs into warm cached mailboxes must NEVER expose
+    /// UID N+1 to `list_mailbox_messages_shared` before UID N is visible.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multisender_fanout_preserves_monotonic_uids_in_warm_cache() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MailboxStore::new(tmp.path()));
+        let recipients: Vec<String> = (0..20).map(|i| format!("grp{i}@test")).collect();
+
+        // Warm all 20 MaildirListCache + UidListStore entries.
+        for u in &recipients {
+            let listed = crate::list_mailbox_messages_shared(&store, u, "INBOX")
+                .await
+                .unwrap();
+            assert!(listed.messages.is_empty());
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_store = Arc::clone(&store);
+        let reader_rcpts = recipients.clone();
+        let reader_done = Arc::clone(&done);
+        let reader = tokio::spawn(async move {
+            let mut last_seen_uid = vec![0u32; reader_rcpts.len()];
+            while !reader_done.load(Ordering::Relaxed) {
+                for (i, u) in reader_rcpts.iter().enumerate() {
+                    let listed = crate::list_mailbox_messages_shared(&reader_store, u, "INBOX")
+                        .await
+                        .unwrap();
+                    let mut prev = 0u32;
+                    for m in listed.messages.iter() {
+                        assert!(
+                            m.uid > prev,
+                            "non-ascending UID for {u}: prev={prev}, cur={}",
+                            m.uid
+                        );
+                        prev = m.uid;
+                    }
+                    // No UID gaps: since no deletes occur, count must equal last UID and uid_next - 1.
+                    assert_eq!(
+                        listed.messages.len() as u32,
+                        prev,
+                        "out-of-order UID gap observed for {u} (len={}, max_uid={prev}, uid_next={})",
+                        listed.messages.len(),
+                        listed.uid_next
+                    );
+                    assert!(
+                        prev >= last_seen_uid[i],
+                        "UID regressed for {u}: {} -> {prev}",
+                        last_seen_uid[i]
+                    );
+                    last_seen_uid[i] = prev;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut writers = Vec::new();
+        for sender in 0..8usize {
+            let st = Arc::clone(&store);
+            let rcpts = recipients.clone();
+            writers.push(tokio::spawn(async move {
+                let body =
+                    format!("From: s{sender}@test\r\nSubject: storm\r\n\r\npayload").into_bytes();
+                for seq in 0..5usize {
+                    let deliveries: Vec<(String, String)> = rcpts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, u)| (u.clone(), format!("s{sender}-q{seq}-r{i}")))
+                        .collect();
+                    let out = deliver_local_messages(&st, &deliveries, &body)
+                        .await
+                        .unwrap();
+                    assert_eq!(out.delivered.len(), rcpts.len());
+                }
+            }));
+        }
+        for w in writers {
+            w.await.unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.await.unwrap();
+
+        for u in &recipients {
+            let listed = crate::list_mailbox_messages_shared(&store, u, "INBOX")
+                .await
+                .unwrap();
+            assert_eq!(listed.messages.len(), 40);
+            assert_eq!(listed.uid_next, 41);
+            for (idx, m) in listed.messages.iter().enumerate() {
+                assert_eq!(m.uid, (idx + 1) as u32);
+            }
+        }
     }
 }
