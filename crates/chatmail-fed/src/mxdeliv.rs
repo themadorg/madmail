@@ -154,11 +154,12 @@ async fn handle_mxdeliv(
     // An over-quota recipient only fails the request when no other
     // recipient remains; erroring for all would make the remote queue
     // retry (and re-deliver) the message for recipients that are fine.
-    let mut deliveries: Vec<(String, String)> = Vec::new();
+    let batch_prefix = uuid::Uuid::new_v4().to_string();
+    let mut deliveries: Vec<(String, String)> = Vec::with_capacity(rcpts.len());
     let mut quota_err = None;
-    for rcpt in rcpts {
+    for (idx, rcpt) in rcpts.into_iter().enumerate() {
         match st.app.check_quota(&rcpt, body.len() as u64, "mxdeliv") {
-            Ok(()) => deliveries.push((rcpt, uuid::Uuid::new_v4().to_string())),
+            Ok(()) => deliveries.push((rcpt, format!("{batch_prefix}-{idx}"))),
             Err(e) => {
                 tracing::warn!(rcpt = %rcpt, error = %e, "mxdeliv: recipient over quota");
                 quota_err = Some(e);
@@ -173,7 +174,7 @@ async fn handle_mxdeliv(
         body,
         &EnforceOptions {
             mail_from: mail_from.clone(),
-            recipients: deliveries.iter().map(|(rcpt, _)| rcpt.clone()).collect(),
+            recipients: Vec::new(),
         },
     )?;
 
@@ -184,11 +185,14 @@ async fn handle_mxdeliv(
 
     let outcome = deliver_local_messages(&st.app.mailbox_store, &deliveries, body).await?;
     // Notify (and charge quota) only for recipients whose body is durably
-    // on disk, mirroring the SMTP session path.
+    // on disk, mirroring the SMTP session path. Hoist push-enabled check outside the loop.
+    let push_enabled = st.app.is_push_enabled(&st.pool).await;
     for (rcpt, msg_id) in &outcome.delivered {
         st.app.quota.record_write(rcpt, body.len() as u64);
         st.app.events.notify_new_message(rcpt, msg_id);
-        st.app.notify_inbound_push(&st.pool, &mail_from, rcpt).await;
+        if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
+            st.app.push.notify_inbound(rcpt);
+        }
     }
     for (rcpt, _msg_id, err) in &outcome.failed {
         tracing::warn!(rcpt = %rcpt, error = %err, "mxdeliv: local delivery failed for recipient");

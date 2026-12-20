@@ -15,10 +15,20 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use tokio::sync::broadcast;
+
+#[inline]
+fn lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NewMessageEvent {
@@ -73,29 +83,34 @@ impl EventBus {
 
     /// Current INBOX version for `username` (0 if never changed).
     pub fn inbox_version(&self, username: &str) -> u64 {
-        let key = username.to_ascii_lowercase();
+        let key = lowercase_cow(username);
         self.inbox_versions
-            .get(&key)
+            .get(key.as_ref())
             .map(|v| v.load(Ordering::Acquire))
             .unwrap_or(0)
     }
 
-    /// Bump the INBOX version after any local mutation that changes the listing.
-    pub fn bump_inbox_version(&self, username: &str) {
-        let key = username.to_ascii_lowercase();
+    /// Bump the INBOX version after any local mutation that changes the listing and return
+    /// the new version. Uses a read-only DashMap lookup on the steady-state hot path.
+    pub fn bump_inbox_version(&self, username: &str) -> u64 {
+        let key = lowercase_cow(username);
+        if let Some(v) = self.inbox_versions.get(key.as_ref()) {
+            return v.fetch_add(1, Ordering::AcqRel) + 1;
+        }
         self.inbox_versions
-            .entry(key)
+            .entry(key.into_owned())
             .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel);
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
     }
 
     /// Seed a user's INBOX version from a persisted modseq at boot, never lowering an existing
     /// value. Keeps the change-id monotonic across restarts (the CONDSTORE/QRESYNC invariant).
     pub fn seed_inbox_version(&self, username: &str, version: u64) {
-        let key = username.to_ascii_lowercase();
+        let key = lowercase_cow(username);
         let entry = self
             .inbox_versions
-            .entry(key)
+            .entry(key.into_owned())
             .or_insert_with(|| AtomicU64::new(0));
         if entry.load(Ordering::Acquire) < version {
             entry.store(version, Ordering::Release);
@@ -111,9 +126,12 @@ impl EventBus {
     }
 
     fn user_sender(&self, username: &str) -> broadcast::Sender<NewMessageEvent> {
-        let key = username.to_ascii_lowercase();
+        let key = lowercase_cow(username);
+        if let Some(s) = self.users.get(key.as_ref()) {
+            return s.clone();
+        }
         self.users
-            .entry(key)
+            .entry(key.into_owned())
             .or_insert_with(|| {
                 let (tx, _) = broadcast::channel(USER_CHANNEL_CAPACITY);
                 tx
@@ -126,21 +144,24 @@ impl EventBus {
         // even if the live push below reaches no one — notification is best-effort, the version
         // bump is the source of truth.
         self.bump_inbox_version(username);
-        let sender = self.user_sender(username);
-        let result = sender.send(NewMessageEvent {
-            username: username.to_string(),
-            msg_id: msg_id.to_string(),
-        });
-        if result.is_err() {
-            // No active IDLE/WebIMAP subscriber for this user right now; the live wakeup is lost
-            // but the bumped version means the next SELECT/STATUS/IDLE re-check still surfaces it.
-            self.no_receiver_drops.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                user = %username,
-                msg_id = %msg_id,
-                "new-message notification had no live subscriber (recoverable via inbox_version)"
-            );
+        let key = lowercase_cow(username);
+        if let Some(sender) = self.users.get(key.as_ref()) {
+            if sender.receiver_count() > 0 {
+                let _ = sender.send(NewMessageEvent {
+                    username: username.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+                return;
+            }
         }
+        // No active IDLE/WebIMAP subscriber for this user right now; the live wakeup is lost
+        // but the bumped version means the next SELECT/STATUS/IDLE re-check still surfaces it.
+        self.no_receiver_drops.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            user = %username,
+            msg_id = %msg_id,
+            "new-message notification had no live subscriber (recoverable via inbox_version)"
+        );
     }
 
     /// Number of notifications that reached no live subscriber since boot (observability).

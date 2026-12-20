@@ -49,14 +49,27 @@ pub async fn upsert_device_token(pool: &DbPool, username: &str, token: &str) -> 
 
 /// List non-expired device tokens for `username` (space-join for GETMETADATA).
 pub async fn list_device_tokens(pool: &DbPool, username: &str) -> Result<Vec<String>> {
-    prune_stale_tokens(pool, username).await?;
+    let cutoff = now_secs() - TOKEN_MAX_AGE_SECS;
     let rows: Vec<(String,)> = db_fetch_all!(
         pool,
         (String,),
-        "SELECT device_token FROM push_tokens WHERE username = ? ORDER BY updated_at",
-        username
+        "SELECT device_token FROM push_tokens WHERE username = ? AND updated_at >= ? ORDER BY updated_at",
+        username,
+        cutoff
     )?;
     Ok(rows.into_iter().map(|(token,)| token).collect())
+}
+
+/// Bulk-load all non-expired `(username, device_token)` rows for boot hydration.
+pub async fn list_all_device_tokens(pool: &DbPool) -> Result<Vec<(String, String)>> {
+    let cutoff = now_secs() - TOKEN_MAX_AGE_SECS;
+    let rows: Vec<(String, String)> = db_fetch_all!(
+        pool,
+        (String, String),
+        "SELECT username, device_token FROM push_tokens WHERE updated_at >= ? ORDER BY updated_at",
+        cutoff
+    )?;
+    Ok(rows)
 }
 
 /// Remove a token after the notification proxy returns HTTP 410 Gone.

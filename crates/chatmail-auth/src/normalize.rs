@@ -20,12 +20,35 @@ use chatmail_types::{wrap_ip_domain, ChatmailError, Result};
 /// Normalize email username (Madmail `auth.NormalizeUsername`: case-fold + IP brackets).
 pub fn normalize_username(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.contains('@') {
-        return Err(ChatmailError::config("invalid email address"));
-    }
     let (local, domain) = trimmed
         .rsplit_once('@')
         .ok_or_else(|| ChatmailError::config("invalid email address"))?;
+    let domain_trim = domain.trim();
+    let domain_bare = domain_trim.trim_matches(|c| c == '[' || c == ']');
+    // Fast path for already-canonical lowercase DNS addresses (99.9% of chatmail recipients):
+    // single allocation instead of 4-5 intermediate Strings.
+    let first_is_digit = domain_bare
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit);
+    let is_ipv4 = first_is_digit && domain_bare.parse::<std::net::Ipv4Addr>().is_ok();
+    let is_ipv6 =
+        !is_ipv4 && domain_bare.contains(':') && domain_bare.parse::<std::net::Ipv6Addr>().is_ok();
+    if !is_ipv4 && !is_ipv6 {
+        let mut out = String::with_capacity(local.len() + 1 + domain_trim.len());
+        if local.bytes().any(|b| b.is_ascii_uppercase()) {
+            out.extend(local.chars().map(|c| c.to_ascii_lowercase()));
+        } else {
+            out.push_str(local);
+        }
+        out.push('@');
+        if domain_trim.bytes().any(|b| b.is_ascii_uppercase()) {
+            out.extend(domain_trim.chars().map(|c| c.to_ascii_lowercase()));
+        } else {
+            out.push_str(domain_trim);
+        }
+        return Ok(out);
+    }
     Ok(format!(
         "{}@{}",
         local.to_ascii_lowercase(),

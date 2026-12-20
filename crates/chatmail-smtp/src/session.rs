@@ -221,7 +221,8 @@ impl SmtpSession {
             writer.flush().await?;
         }
 
-        let mut raw_line = String::new();
+        let mut raw_line = String::with_capacity(256);
+        let mut rcpt_replies: Vec<u8> = Vec::with_capacity(4096);
         loop {
             raw_line.clear();
             if reader.read_line(&mut raw_line).await? == 0 {
@@ -231,12 +232,131 @@ impl SmtpSession {
             if line.is_empty() {
                 continue;
             }
-            let cmd = line
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_uppercase();
+            let cmd_raw = line.split_whitespace().next().unwrap_or("");
             let mut defer_flush = false;
+            if cmd_raw.eq_ignore_ascii_case("RCPT") {
+                rcpt_replies.clear();
+                // Process the current RCPT line AND any additional pipelined RCPT lines already
+                // buffered in `reader` synchronously in one shot, avoiding Tokio's 128-op
+                // cooperative preemption budget kicking the SMTP task behind 200-500 IMAP tasks.
+                let mut process_rcpt = |rcpt_line: &str, out: &mut Vec<u8>| -> Result<()> {
+                    if !self.mail_accepted {
+                        out.extend_from_slice(b"503 5.5.1 MAIL first\r\n");
+                        chatmail_metrics::record_smtp_failed_command(
+                            self.cfg.module,
+                            "RCPT",
+                            503,
+                            "5.5.1",
+                        );
+                        return Ok(());
+                    }
+                    let rcpt = match parse_path_addr(rcpt_line, "TO:") {
+                        Ok(a) => match normalize_username(&a) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                out.extend_from_slice(b"501 5.5.4 Bad address\r\n");
+                                chatmail_metrics::record_smtp_failed_command(
+                                    self.cfg.module,
+                                    "RCPT",
+                                    501,
+                                    "5.5.4",
+                                );
+                                return Err(e);
+                            }
+                        },
+                        Err(e) => {
+                            out.extend_from_slice(b"501 5.5.4 Bad address\r\n");
+                            chatmail_metrics::record_smtp_failed_command(
+                                self.cfg.module,
+                                "RCPT",
+                                501,
+                                "5.5.4",
+                            );
+                            return Err(e);
+                        }
+                    };
+                    if !self.cfg.require_auth {
+                        if let Err(ChatmailError::Protocol(_)) = check_inbound_rcpt_local(
+                            &rcpt,
+                            &self.cfg.local_domains,
+                            self.ctx.inbound_remote_rcpt.allowed(),
+                        ) {
+                            out.extend_from_slice(b"550 5.7.1 Relaying denied\r\n");
+                            chatmail_metrics::record_smtp_failed_command(
+                                self.cfg.module,
+                                "RCPT",
+                                550,
+                                "5.7.1",
+                            );
+                            return Ok(());
+                        }
+                    }
+                    if let Err(ChatmailError::FederationRejected(_)) =
+                        check_outbound_rcpt_federation(
+                            &self.ctx.federation_policy,
+                            &self.cfg.local_domains,
+                            &rcpt,
+                        )
+                    {
+                        out.extend_from_slice(b"550 5.7.1 Policy Rejection\r\n");
+                        chatmail_metrics::record_smtp_failed_command(
+                            self.cfg.module,
+                            "RCPT",
+                            550,
+                            "5.7.1",
+                        );
+                        return Ok(());
+                    }
+                    self.rcpt_to.push(rcpt);
+                    out.extend_from_slice(b"250 2.1.5 OK\r\n");
+                    Ok(())
+                };
+
+                let mut fatal_err = process_rcpt(line, &mut rcpt_replies).err();
+                if fatal_err.is_none() {
+                    let mut consumed = 0usize;
+                    {
+                        let buf = reader.buffer();
+                        let mut pos = 0usize;
+                        while let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') {
+                            let line_bytes = &buf[pos..pos + rel_nl];
+                            let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                            // Only consume contiguous pipelined RCPT lines; stop before DATA/etc.
+                            let is_rcpt = trimmed.len() >= 4
+                                && trimmed[..4].eq_ignore_ascii_case(b"RCPT")
+                                && (trimmed.len() == 4
+                                    || trimmed[4].is_ascii_whitespace()
+                                    || trimmed[4] == b':');
+                            if !is_rcpt {
+                                break;
+                            }
+                            let Ok(next_line) = std::str::from_utf8(trimmed) else {
+                                break;
+                            };
+                            pos += rel_nl + 1;
+                            consumed = pos;
+                            if let Err(e) = process_rcpt(next_line, &mut rcpt_replies) {
+                                fatal_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if consumed > 0 {
+                        reader.consume(consumed);
+                    }
+                }
+
+                writer.write_all(&rcpt_replies).await?;
+                if let Some(e) = fatal_err {
+                    writer.flush().await?;
+                    return Err(e);
+                }
+                if reader.buffer().is_empty() {
+                    writer.flush().await?;
+                }
+                continue;
+            }
+            let cmd = cmd_raw.to_ascii_uppercase();
             match cmd.as_str() {
                 "EHLO" | "HELO" => {
                     self.seen_ehlo = true;
@@ -430,87 +550,6 @@ impl SmtpSession {
                         }
                     }
                 }
-                "RCPT" => {
-                    if !self.mail_accepted {
-                        writer.write_all(b"503 5.5.1 MAIL first\r\n").await?;
-                        chatmail_metrics::record_smtp_failed_command(
-                            self.cfg.module,
-                            "RCPT",
-                            503,
-                            "5.5.1",
-                        );
-                    } else {
-                        let rcpt = match parse_path_addr(line, "TO:") {
-                            Ok(a) => match normalize_username(&a) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
-                                    writer.flush().await?;
-                                    chatmail_metrics::record_smtp_failed_command(
-                                        self.cfg.module,
-                                        "RCPT",
-                                        501,
-                                        "5.5.4",
-                                    );
-                                    return Err(e);
-                                }
-                            },
-                            Err(e) => {
-                                writer.write_all(b"501 5.5.4 Bad address\r\n").await?;
-                                writer.flush().await?;
-                                chatmail_metrics::record_smtp_failed_command(
-                                    self.cfg.module,
-                                    "RCPT",
-                                    501,
-                                    "5.5.4",
-                                );
-                                return Err(e);
-                            }
-                        };
-                        let mut rcpt_ok = true;
-                        // Unauthenticated inbound must not accept non-local RCPT
-                        // unless the operator explicitly enables open-relay-class mode.
-                        if !self.cfg.require_auth {
-                            if let Err(ChatmailError::Protocol(_)) = check_inbound_rcpt_local(
-                                &rcpt,
-                                &self.cfg.local_domains,
-                                self.ctx.inbound_remote_rcpt.allowed(),
-                            ) {
-                                writer.write_all(b"550 5.7.1 Relaying denied\r\n").await?;
-                                chatmail_metrics::record_smtp_failed_command(
-                                    self.cfg.module,
-                                    "RCPT",
-                                    550,
-                                    "5.7.1",
-                                );
-                                rcpt_ok = false;
-                            }
-                        }
-                        if rcpt_ok {
-                            if let Err(ChatmailError::FederationRejected(_)) =
-                                check_outbound_rcpt_federation(
-                                    &self.ctx.federation_policy,
-                                    &self.cfg.local_domains,
-                                    &rcpt,
-                                )
-                            {
-                                writer.write_all(b"550 5.7.1 Policy Rejection\r\n").await?;
-                                chatmail_metrics::record_smtp_failed_command(
-                                    self.cfg.module,
-                                    "RCPT",
-                                    550,
-                                    "5.7.1",
-                                );
-                                rcpt_ok = false;
-                            }
-                        }
-                        if rcpt_ok {
-                            self.rcpt_to.push(rcpt);
-                            writer.write_all(b"250 2.1.5 OK\r\n").await?;
-                            defer_flush = true;
-                        }
-                    }
-                }
                 "DATA" => {
                     if self.rcpt_to.is_empty() {
                         writer.write_all(b"503 5.5.1 RCPT first\r\n").await?;
@@ -695,9 +734,11 @@ impl SmtpSession {
                 self.authenticated_user.as_deref(),
             )?;
             let path = staged.path().to_path_buf();
+            // `enforce_encryption_file` only inspects `mail_from`; avoid cloning
+            // potentially hundreds of group recipients on every submission.
             let opts = EnforceOptions {
                 mail_from: self.mail_from.clone(),
-                recipients: self.rcpt_to.clone(),
+                recipients: Vec::new(),
             };
             tokio::task::spawn_blocking(move || enforce_encryption_file(&path, &opts))
                 .await
@@ -726,7 +767,7 @@ impl SmtpSession {
         let path = staged.path().to_path_buf();
         let opts = EnforceOptions {
             mail_from: self.mail_from.clone(),
-            recipients: self.rcpt_to.clone(),
+            recipients: Vec::new(),
         };
         tokio::task::spawn_blocking(move || enforce_encryption_file(&path, &opts))
             .await
@@ -823,7 +864,7 @@ impl SmtpSession {
                 data,
                 &EnforceOptions {
                     mail_from: self.mail_from.clone(),
-                    recipients: self.rcpt_to.clone(),
+                    recipients: Vec::new(),
                 },
             )?;
             let delivery = DeliveryContext {
@@ -850,7 +891,7 @@ impl SmtpSession {
             data,
             &EnforceOptions {
                 mail_from: self.mail_from.clone(),
-                recipients: self.rcpt_to.clone(),
+                recipients: Vec::new(),
             },
         )?;
 
@@ -977,10 +1018,18 @@ impl SmtpSession {
     }
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn parse_path_addr(line: &str, prefix: &str) -> Result<String> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper
-        .find(prefix)
+    let idx = find_ascii_case_insensitive(line, prefix)
         .ok_or_else(|| ChatmailError::protocol("bad address"))?;
     let rest = line[idx + prefix.len()..].trim();
     if let Some(inner) = rest.strip_prefix('<') {
@@ -2993,5 +3042,89 @@ Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; bound
         )
         .await;
         assert!(!t.contains("235"), "{t}");
+    }
+
+    /// Pipelining 200 `RCPT TO` commands in a single TCP write exercises the buffered
+    /// synchronous RCPT drain path and delivers to every recipient.
+    #[tokio::test]
+    async fn pipelined_200_rcpt_batch_delivers_all_recipients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let hash = hash_password("secret123").unwrap();
+        chatmail_db::passwords::create_user(&pool, "sender@test", &hash)
+            .await
+            .unwrap();
+        let ctx = Arc::new(AppState::new(tmp.path(), pool.clone()));
+        ctx.auth.hydrate(&pool).await.unwrap();
+        let cfg = SmtpSessionConfig {
+            hostname: "mx.test".into(),
+            primary_domain: "test".into(),
+            local_domains: vec!["test".into()],
+            jit_domain: None,
+            credential_policy: CredentialPolicy::default(),
+            require_auth: true,
+            module: "submission",
+            starttls_config: None,
+        };
+
+        let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let pool_bg = pool.clone();
+        let ctx_bg = Arc::clone(&ctx);
+        let cfg_bg = cfg.clone();
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut session = SmtpSession::new(ctx_bg, pool_bg, cfg_bg);
+            let _ = session.handle_connection(stream).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = read_smtp_until(&mut stream, "220 ").await;
+        smtp_write(&mut stream, "EHLO client.test").await;
+        let _ = read_smtp_until(&mut stream, "250 OK").await;
+        let auth_b64 = base64::engine::general_purpose::STANDARD.encode("\0sender@test\0secret123");
+        smtp_write(&mut stream, &format!("AUTH PLAIN {auth_b64}")).await;
+        let _ = read_smtp_until(&mut stream, "235 ").await;
+
+        let msg = concat!(
+            "From: <sender@test>\r\n",
+            "Subject: grp200\r\n",
+            "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"p200\"\r\n",
+            "\r\n",
+            "--p200\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n",
+            "--p200\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nAA==\r\n-----END PGP MESSAGE-----\r\n",
+            "--p200--\r\n"
+        );
+        let mut pipeline = String::from("MAIL FROM:<sender@test>\r\n");
+        for i in 0..200 {
+            pipeline.push_str(&format!("RCPT TO:<p{i}@test>\r\n"));
+        }
+        pipeline.push_str("DATA\r\n");
+        stream.write_all(pipeline.as_bytes()).await.unwrap();
+        let pre_data = read_smtp_until(&mut stream, "354 ").await;
+        let ok_count = pre_data.matches("250 2.1.5 OK").count();
+        assert_eq!(
+            ok_count, 200,
+            "all 200 pipelined RCPTs must return 250 2.1.5 OK"
+        );
+
+        stream.write_all(msg.as_bytes()).await.unwrap();
+        stream.write_all(b".\r\n").await.unwrap();
+        let data_resp = read_smtp_until(&mut stream, "250 ").await;
+        assert!(data_resp.contains("250 2.0.0 OK"), "DATA resp: {data_resp}");
+
+        for i in [0, 99, 199] {
+            let listed = chatmail_storage::list_mailbox_messages(
+                &ctx.mailbox_store,
+                &format!("p{i}@test"),
+                "INBOX",
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.messages.len(), 1);
+        }
     }
 }

@@ -40,6 +40,9 @@ tokio-util = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [[test]]
 name = "securejoin_e2e"
 path = "securejoin_e2e.rs"
@@ -83,3 +86,8 @@ path = "operator_webhooks_e2e.rs"
 [[test]]
 name = "websocket_bridge_e2e"
 path = "websocket_bridge_e2e.rs"
+
+[[bench]]
+name = "big_group_bench"
+path = "benches/big_group_bench.rs"
+harness = false
