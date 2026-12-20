@@ -1986,15 +1986,15 @@ mod tests {
         let store = MailboxStore::with_policy(tmp.path(), policy);
         let body = b"From: a@test\r\n\r\nsame body different files";
 
-        let p1 = write_blob(&store, "alice@test", "m1", body).await.unwrap();
-        let p2 = write_blob(&store, "bob@test", "m2", body).await.unwrap();
+        let _p1 = write_blob(&store, "alice@test", "m1", body).await.unwrap();
+        let _p2 = write_blob(&store, "bob@test", "m2", body).await.unwrap();
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             assert_ne!(
-                std::fs::metadata(&p1).unwrap().ino(),
-                std::fs::metadata(&p2).unwrap().ino()
+                std::fs::metadata(&_p1).unwrap().ino(),
+                std::fs::metadata(&_p2).unwrap().ino()
             );
         }
 
@@ -2017,11 +2017,11 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.delivered.len(), 2);
 
-        let pa = store
+        let _pa = store
             .maildir_for_mailbox("alice@test", "INBOX")
             .new
             .join("msg-a");
-        let pb = store
+        let _pb = store
             .maildir_for_mailbox("bob@test", "INBOX")
             .new
             .join("msg-b");
@@ -2029,8 +2029,8 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(
-                std::fs::metadata(&pa).unwrap().ino(),
-                std::fs::metadata(&pb).unwrap().ino()
+                std::fs::metadata(&_pa).unwrap().ino(),
+                std::fs::metadata(&_pb).unwrap().ino()
             );
         }
         assert!(tmp.path().join("blobs").exists());

@@ -35,6 +35,7 @@ use crate::maildir::fsync_dir;
 use crate::storage_policy::FsyncMode;
 
 const BATCH_DELAY: Duration = Duration::from_millis(250);
+#[cfg(unix)]
 const PARALLEL_FSYNC_THRESHOLD: usize = 16;
 const PARALLEL_FSYNC_THREADS: usize = 8;
 
@@ -344,9 +345,6 @@ fn sync_one_dir(dir: &Path) {
         let _ = f.sync_all();
     }
 }
-
-#[cfg(not(unix))]
-fn sync_one_dir(_dir: &Path) {}
 
 fn fsync_batch_blocking(inodes: &[PendingInode], dirs: &[PathBuf]) -> Result<()> {
     // 1. Sync surviving file data BEFORE directory entries so a crash never exposes a zero-byte file.
