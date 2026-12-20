@@ -30,7 +30,7 @@ madmail firewall remove
 
 | Option | Description |
 |--------|-------------|
-| `--turn` | Also open TURN control (UDP and TCP 3478) and the media relay UDP range. The range comes from `turn_relay_port_min` / `turn_relay_port_max` in the config file, or 49152–65535 when they are not set. Run `apply --turn` again after changing the range. |
+| `--turn` | Also open TURN control (UDP and TCP 3478) and the media relay UDP range. The range comes from `turn_relay_port_min` / `turn_relay_port_max` in the config file, or 49152–65535 when they are not set. Run `apply --turn` again after changing the range. A range set in the database (admin API or dashboard settings) is not read; open that range by hand. |
 | `--ss` | Also open Shadowsocks (TCP 8388) |
 | `--iroh` | Also open the Iroh relay (TCP 3340) |
 

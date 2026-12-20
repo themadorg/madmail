@@ -36,7 +36,7 @@ Nothing is written when:
 - Two legacy units start the same install from the old executable.
 - `ExecStart` is more than one command, or a line continues with a trailing backslash.
 
-An unrelated `maddy` (for example another mail server whose `version` output does not contain `madmail-v2`) is ignored. To identify a unit, the command runs its program with `version`, and only when the program is the active binary, sits in the version tree, or is named `maddy` or `madmail`, or contains either name and is in `/usr/local/bin`. Other services' programs are never run. A unit file that cannot be read, such as a dangling alias symlink left by a removed package, is skipped.
+An unrelated `maddy` (for example another mail server whose `version` output does not contain `madmail-v2`) is ignored. `/usr/local/bin/madmail` and programs in the version tree (`/opt/madmail`) count as this project without being run. Any other program is identified by running it with `version`, and only when it is named `maddy` or `madmail`, or is in `/usr/local/bin` with either word in its file name; programs of other services are never run. A unit file that cannot be read, such as a dangling alias symlink left by a removed package, is skipped.
 
 ## Already in place
 
