@@ -250,6 +250,9 @@ pub async fn federation(args: &Args, cmd: &FederationCommand) -> Result<()> {
         FederationCommand::Transport { cmd } => {
             return transport_cmd(args, &pool, cmd.as_ref()).await;
         }
+        FederationCommand::Failures { since, domain } => {
+            return failures_cmd(args, &pool, since, domain.as_deref()).await;
+        }
     }
     Ok(())
 }
@@ -453,4 +456,113 @@ fn format_created_at(ts: i64) -> String {
         .ok()
         .and_then(|dt| dt.format(&fmt).ok())
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// Longest `failures --since` window: the bucket retention period.
+const FAILURES_MAX_SECS: u64 = chatmail_db::FEDERATION_FAILURE_RETENTION_SECS as u64;
+
+fn failures_window_secs(since: &str) -> Result<u64> {
+    let secs = chatmail_config::parse_duration(since)
+        .map_err(|_| {
+            ChatmailError::config(format!(
+                "invalid --since {since:?}: use a duration such as 1h, 24h or 7d"
+            ))
+        })?
+        .as_secs();
+    if secs == 0 || secs > FAILURES_MAX_SECS {
+        return Err(ChatmailError::config(
+            "--since must be more than 0 and at most 30d (failures are kept for 30 days)",
+        ));
+    }
+    Ok(secs)
+}
+
+fn format_hour_utc(ts: i64) -> String {
+    let Ok(fmt) = time::format_description::parse("[year]-[month]-[day] [hour]:00 UTC") else {
+        return ts.to_string();
+    };
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .ok()
+        .and_then(|t| t.format(&fmt).ok())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+async fn failures_cmd(args: &Args, pool: &DbPool, since: &str, domain: Option<&str>) -> Result<()> {
+    let out = CtlOut::from_args(args, "federation failures");
+    let window = failures_window_secs(since)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let since_hour = chatmail_db::failure_hour(now - window as i64);
+    let domain = domain.map(str::trim).filter(|d| !d.is_empty());
+    let rows = chatmail_db::list_federation_failures(pool, since_hour, domain).await?;
+    let total: i64 = rows.iter().map(|r| r.count).sum();
+    if out.is_json() {
+        let failures: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "domain": r.domain,
+                    "reason": r.reason,
+                    "count": r.count,
+                    "last_hour": r.last_hour,
+                })
+            })
+            .collect();
+        return out.emit(serde_json::json!({
+            "since": since_hour,
+            "domain": domain,
+            "failures": failures,
+            "total": total,
+        }));
+    }
+    out.line(format!(
+        "[ FEDERATION DELIVERY FAILURES since {} ]",
+        format_hour_utc(since_hour)
+    ));
+    if rows.is_empty() {
+        out.line("No failed federation deliveries recorded.");
+        return Ok(());
+    }
+    let dw = rows
+        .iter()
+        .map(|r| r.domain.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    out.line(format!(
+        "{:<dw$}  {:<17}  {:>6}  LAST",
+        "DOMAIN", "REASON", "COUNT"
+    ));
+    for r in &rows {
+        out.line(format!(
+            "{:<dw$}  {:<17}  {:>6}  {}",
+            r.domain,
+            r.reason,
+            r.count,
+            format_hour_utc(r.last_hour)
+        ));
+    }
+    out.line(format!("Total: {total}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_window_accepts_up_to_retention() {
+        assert_eq!(failures_window_secs("24h").unwrap(), 86_400);
+        assert_eq!(failures_window_secs("30d").unwrap(), FAILURES_MAX_SECS);
+        assert!(failures_window_secs("31d").is_err());
+        assert!(failures_window_secs("0").is_err());
+        assert!(failures_window_secs("soon").is_err());
+    }
+
+    #[test]
+    fn hour_is_formatted_in_utc() {
+        assert_eq!(format_hour_utc(1_800_000_000), "2027-01-15 08:00 UTC");
+    }
 }

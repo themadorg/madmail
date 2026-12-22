@@ -18,6 +18,7 @@
 pub mod account_info;
 pub mod blocklist;
 pub mod endpoint_cache;
+pub mod federation_failures;
 pub mod federation_policy;
 pub mod inbound;
 pub mod mail_ports;
@@ -53,6 +54,10 @@ pub use blocklist::{
 pub use endpoint_cache::{
     get_endpoint_override, list_endpoint_overrides, remove_endpoint_override,
     set_endpoint_override, EndpointOverrideRow,
+};
+pub use federation_failures::{
+    failure_hour, list_federation_failures, prune_federation_failures, record_federation_failures,
+    FederationFailureReason, FederationFailureTotal, FEDERATION_FAILURE_RETENTION_SECS,
 };
 pub use federation_policy::{
     federation_policy_label, normalize_federation_domain, parse_federation_policy_label,

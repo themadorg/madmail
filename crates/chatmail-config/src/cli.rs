@@ -790,6 +790,18 @@ pub enum FederationCommand {
     /// Remove all silent-dismiss domains.
     #[command(name = "dismiss-flush")]
     DismissFlush,
+    /// Show why outbound federation deliveries failed, per domain and reason.
+    ///
+    /// Counts final failures (the ones that send the sender a delivery report)
+    /// in hourly buckets kept for 30 days. No addresses or message ids are stored.
+    Failures {
+        /// Window to report, such as `1h`, `24h`, or `7d` (at most `30d`).
+        #[arg(long, value_name = "DURATION", default_value = "24h")]
+        since: String,
+        /// Only show this recipient domain.
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+    },
     /// Allow or block outbound HTTPS, plain HTTP, and SMTP.
     ///
     /// With no subcommand, shows the current mode. Unset transports stay allowed.

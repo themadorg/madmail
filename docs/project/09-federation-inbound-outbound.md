@@ -85,6 +85,8 @@ A job is retried up to `max_tries`. After a permanent failure, `max_tries`, or `
 
 Stats are recorded into the `FederationTracker` (success, failure, latency) which is periodically flushed to the DB and visible in the admin UI.
 
+Final failures are also counted per recipient domain and reason code (`failure_stats.rs`). `madmail federation failures` and `GET /admin/federation/failures` show them. The counts hold no addresses or message IDs and are kept for 30 days.
+
 ### Endpoint Discovery & Overrides
 
 For a destination domain the router may:

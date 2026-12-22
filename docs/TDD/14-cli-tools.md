@@ -74,7 +74,7 @@ Status: **done** · **planned** (parsed, `not_implemented`) · **defer**
 | `registration` | [registration.md](../guide/cli/registration.md) | `registration.rs` | **done** |
 | `registration-tokens` | [registration-tokens.md](../guide/cli/registration-tokens.md) | `registration_tokens.rs` | **done** |
 | `openrelay` | [openrelay.md](../guide/cli/openrelay.md) | `openrelay.rs` | **done** (`status` / `enable` / `disable`; `__ALLOW_INBOUND_REMOTE_RCPT__`) |
-| `federation` | [federation.md](../guide/cli/federation.md) | `federation.rs` | **done** (+ `dismiss`, `undismiss`, `dismiss-list`, `dismiss-flush`, `transport`) |
+| `federation` | [federation.md](../guide/cli/federation.md) | `federation.rs` | **done** (+ `dismiss`, `undismiss`, `dismiss-list`, `dismiss-flush`, `transport`, `failures`) |
 | `dkim` | [dkim.md](../guide/cli/dkim.md) | `dkim.rs` | **done** (`show` / `check` / `status`; `{state}/dkim/default.{private,txt}`) |
 | `endpoint-cache` / `dns-cache` | [endpoint-cache.md](../guide/cli/endpoint-cache.md) | `endpoint_cache.rs` | **done** |
 | `sharing` | [sharing.md](../guide/cli/sharing.md) | `sharing.rs` | **done** (`status` / `enable` / `disable` on `__CONTACT_SHARING_ENABLED__`; link commands unchanged) |
@@ -235,6 +235,7 @@ Status: **done** · **planned** (parsed, `not_implemented`) · **defer**
 - **`certificate autocert`:** writes `tls_mode autocert` + `acme_email` to config; optional immediate `get` ([`certificate-autocert-enable.md`](../guide/cli/certificate-autocert-enable.md)).
 - **`federation dismiss`:** silent-dismiss cache (`chatmail-state::silent_dismiss`) — extra vs base Madmail CLI surface.
 - **`federation transport`:** allow or block outbound HTTPS, plain HTTP, and SMTP (`__FEDERATION_TRANSPORT_*__`). Unset stays allowed. `--domain` writes `__FEDERATION_TRANSPORT_DOMAINS__` (JSON). A missing transport in that object inherits the global mode.
+- **`federation failures`:** counts of final outbound failures per recipient domain and reason code, from `federation_failures` (hourly, 30 days). Extra vs base Madmail CLI surface.
 - **`dkim show` / `dkim check` / `dkim status`:** print / generate outbound federation DKIM (`default._domainkey`), verify the published TXT, or summarize without creating a key — extra vs base Madmail CLI surface.
 
 ## Related RFCs

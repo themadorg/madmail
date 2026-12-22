@@ -195,6 +195,7 @@ Outbound federation DKIM (selector `default`): print `d=`, key paths, and the TX
 - [`dismiss`](federation-dismiss.md)
 - [`dismiss-flush`](federation-dismiss-flush.md)
 - [`dismiss-list`](federation-dismiss-list.md)
+- [`failures`](federation-failures.md)
 - [`flush`](federation-flush.md)
 - [`list`](federation-list.md)
 - [`policy`](federation-policy.md)

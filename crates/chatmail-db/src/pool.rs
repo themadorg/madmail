@@ -530,6 +530,14 @@ const SQLITE_ENSURE_TABLE_STATEMENTS: &[&str] = &[
     modseq INTEGER NOT NULL DEFAULT 0
 )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS mailbox_modseq_username_key ON mailbox_modseq (username)"#,
+    r#"CREATE TABLE IF NOT EXISTS federation_failures (
+    domain TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (domain, reason, hour)
+)"#,
+    r#"CREATE INDEX IF NOT EXISTS federation_failures_hour_idx ON federation_failures (hour)"#,
 ];
 
 /// Single-statement DDL/DML for the PostgreSQL legacy-schema ensure path.
@@ -634,6 +642,14 @@ ON CONFLICT (name) DO NOTHING"#,
     modseq BIGINT NOT NULL DEFAULT 0
 )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS mailbox_modseq_username_key ON mailbox_modseq (username)"#,
+    r#"CREATE TABLE IF NOT EXISTS federation_failures (
+    domain TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    hour BIGINT NOT NULL,
+    count BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (domain, reason, hour)
+)"#,
+    r#"CREATE INDEX IF NOT EXISTS federation_failures_hour_idx ON federation_failures (hour)"#,
 ];
 
 /// Rewrite SQLite `?` placeholders to PostgreSQL `$1`, `$2`, …
@@ -707,6 +723,7 @@ mod tests {
                 "federation_server_stats",
                 "federation_silent_dismiss",
                 "mailbox_modseq",
+                "federation_failures",
                 "settings",
                 "passwords",
                 "registration_tokens",

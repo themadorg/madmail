@@ -28,6 +28,7 @@ madmail federation <subcommand>
 | `flush` | Remove all domain exceptions |
 | `list` | Show policy and active rules |
 | `status` | Live federation traffic diagnostics from DB |
+| `failures [--since DURATION] [--domain DOMAIN]` | Why outbound deliveries failed, per domain and reason |
 | `transport [status]` | Show outbound HTTPS / HTTP / SMTP allow-block |
 | `transport set <TRANSPORT> <allow\|block>` | Allow or block one outbound transport |
 | `dismiss <DOMAIN>` | Accept mail but do not deliver (silent drop) |
@@ -43,6 +44,7 @@ madmail federation policy accept
 madmail federation block spamdomain.net
 madmail federation dismiss newsletter.example
 madmail federation status
+madmail federation failures --since 7d
 madmail federation transport set http block
 ```
 
@@ -57,6 +59,7 @@ Outbound DKIM for `/mxdeliv` and SMTP fallback is [`dkim show`](dkim.md) / [`dki
 - [`dismiss`](federation-dismiss.md) — `madmail federation dismiss`
 - [`dismiss-flush`](federation-dismiss-flush.md) — `madmail federation dismiss-flush`
 - [`dismiss-list`](federation-dismiss-list.md) — `madmail federation dismiss-list`
+- [`failures`](federation-failures.md) — `madmail federation failures`
 - [`flush`](federation-flush.md) — `madmail federation flush`
 - [`list`](federation-list.md) — `madmail federation list`
 - [`policy`](federation-policy.md) — `madmail federation policy`
