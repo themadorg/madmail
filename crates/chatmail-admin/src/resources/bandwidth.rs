@@ -98,7 +98,7 @@ pub async fn site(st: &AdminState, method: &str, body: &Value) -> AdminResult {
         .await
         .map_err(db_err)?;
 
-    let in_month: Vec<_> = rows.iter().filter(|r| r.day >= month_start).collect();
+    let in_month: Vec<_> = rows.iter().filter(|r| r.day.starts_with(&month)).collect();
     let series: Vec<Value> = rows
         .chunk_by(|a, b| a.day == b.day)
         .filter(|day| day[0].day >= since)

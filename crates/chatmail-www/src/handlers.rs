@@ -502,12 +502,12 @@ pub async fn websmtp_deliver(
     body: &str,
 ) -> Result<(), ChatmailError> {
     let raw = body.as_bytes();
+    st.app.check_message_size(raw.len())?;
     st.app.bandwidth.record_in(
         Some(user),
         chatmail_db::BandwidthCategory::Web,
         raw.len() as u64,
     );
-    st.app.check_message_size(raw.len())?;
     validate_submission_headers(raw, user, Some(user))?;
 
     enforce_encryption(

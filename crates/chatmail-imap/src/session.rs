@@ -743,6 +743,8 @@ impl ImapSession {
         let mut sent = SentBytes::new(&self.ctx.bandwidth, user, BandwidthCategory::Imap);
         let mut out: Vec<u8> = Vec::new();
         for (seq, m) in selected {
+            // Message bytes in `out`, without the response around them.
+            let mut payload = 0;
             if mode == FetchResponseMode::FullBody {
                 let mailbox = self.selected_mailbox.as_deref().unwrap_or("INBOX");
                 if let Some((offset, count)) = partial {
@@ -762,6 +764,7 @@ impl ImapSession {
                         .as_bytes(),
                     );
                     out.extend_from_slice(&chunk);
+                    payload = chunk.len();
                     out.extend_from_slice(b")\r\n");
                 } else {
                     self.stream_message_body(user, mailbox, seq, m, writer, &mut sent)
@@ -792,6 +795,7 @@ impl ImapSession {
                         .as_bytes(),
                 );
                 out.extend_from_slice(&headers);
+                payload = headers.len();
                 out.extend_from_slice(b")\r\n");
             } else {
                 out.extend_from_slice(
@@ -804,7 +808,7 @@ impl ImapSession {
                 );
             }
             writer.write_all(&out).await?;
-            sent.add(out.len());
+            sent.add(payload);
             out.clear();
         }
         let mut done_buf = [0u8; 96];
@@ -2872,6 +2876,15 @@ mod integration_tests {
         let _ = read_until(&mut stream, b"a002 OK").await;
         stream.write_all(b"a003 FETCH 1 BODY[]\r\n").await.unwrap();
         let resp = read_until(&mut stream, b"a003 OK FETCH completed\r\n").await;
+        // Counted for the window only; the flags carry no message bytes.
+        for cmd in ["b001 FETCH 1 BODY[]<4.10>", "b002 FETCH 1 (UID FLAGS)"] {
+            stream
+                .write_all(format!("{cmd}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let done = format!("{} OK FETCH completed\r\n", &cmd[..4]);
+            let _ = read_until(&mut stream, done.as_bytes()).await;
+        }
 
         // Parse the literal: `... BODY[] {<len>}\r\n<bytes>)\r\n`.
         let marker = b"BODY[] {";
@@ -2896,12 +2909,12 @@ mod integration_tests {
                 .pending_user("u@test", BandwidthCategory::Imap)
         };
         for _ in 0..100 {
-            if sent().bytes_out > 0 {
+            if sent().bytes_out > body.len() as u64 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(sent().bytes_out, body.len() as u64);
+        assert_eq!(sent().bytes_out, body.len() as u64 + 10);
     }
 
     /// P10-UT07: `BODY[]<offset.count>` partial fetch returns only the requested window with the

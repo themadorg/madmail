@@ -42,12 +42,12 @@ use chatmail_config::AppConfig;
 use chatmail_db::DbPool;
 use chatmail_push::{push_runtime_enabled, PushNotifier};
 use chatmail_storage::{MailboxStore, StoragePolicy};
-use chatmail_types::Result;
+use chatmail_types::{ChatmailError, Result};
 use dashmap::DashMap;
 use tokio::sync::Mutex;
 
 pub use auth::AuthCache;
-pub use bandwidth::{flush_bandwidth, BandwidthTracker, SentBytes};
+pub use bandwidth::{flush_bandwidth, forget_user_bandwidth, BandwidthTracker, SentBytes};
 pub use events::{EventBus, NewMessageEvent};
 pub use federation_size::FederationSizeLimit;
 pub use federation_transport::{
@@ -254,8 +254,16 @@ impl AppState {
     }
 
     /// Write counted bytes now, so an admin query sees current totals.
+    ///
+    /// Runs in its own task: a client that disconnects cancels its request, which must not
+    /// lose bytes that were already taken from the counters.
     pub async fn flush_bandwidth(&self, pool: &DbPool, now: i64) -> Result<()> {
-        flush_bandwidth(pool, &self.bandwidth, &self.auth, now).await
+        let pool = pool.clone();
+        let bandwidth = Arc::clone(&self.bandwidth);
+        let auth = Arc::clone(&self.auth);
+        tokio::spawn(async move { flush_bandwidth(&pool, &bandwidth, &auth, now).await })
+            .await
+            .map_err(|e| ChatmailError::storage(format!("bandwidth flush: {e}")))?
     }
 }
 

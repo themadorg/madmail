@@ -122,7 +122,7 @@ A category says what the traffic was for. Direction is separate, seen from the s
 
 | Category | Counts | Status |
 |----------|--------|--------|
-| `imap` | `FETCH` responses out, `APPEND` messages in. Includes IMAP over the WebSocket bridge | Implemented |
+| `imap` | Message bytes in `FETCH` responses out, `APPEND` messages in. Includes IMAP over the WebSocket bridge | Implemented |
 | `smtp` | Messages submitted by local users | Implemented |
 | `federation` | Mail between servers: `/mxdeliv` and SMTP, both directions | Implemented |
 | `web` | Messages read over WebIMAP and sent over WebSMTP | Implemented |
@@ -171,7 +171,8 @@ deletes its rows.
   and records on drop, so an aborted download is still counted.
 - **Flush:** the state flusher writes the bytes counted since the last flush every 30 s, and on
   shutdown, in one transaction. A failed flush keeps them in memory for the next one. Nothing
-  is loaded at boot. A crash loses at most the last 30 s.
+  is loaded at boot. A crash loses at most the last 30 s. Flushes run one at a time, so an
+  admin query never reads totals while an earlier flush is still being written.
 - **Memory:** an account uses memory only between its traffic and the next flush. Names come
   only from authenticated or existing accounts, so remote peers cannot grow the map.
 - **Pruning:** the flusher removes expired rows at start and once per UTC day.
@@ -184,7 +185,7 @@ deletes its rows.
 
 | Location | What is counted | User |
 |----------|-----------------|------|
-| `chatmail-imap` `session.rs`: `handle_fetch`, `handle_append` | `FETCH` response, uploaded literal | Authenticated user |
+| `chatmail-imap` `session.rs`: `handle_fetch`, `handle_append` | Body, partial body or headers sent; uploaded literal | Authenticated user |
 | `chatmail-smtp` `session.rs`: `ingest_payload` | `DATA` payload | AUTH user on submission, none on port 25 |
 | `chatmail-fed` `mxdeliv.rs`: `mxdeliv_handler` | POST body | None |
 | `chatmail-delivery` `transport.rs`: `deliver_remote` | Body of each HTTP POST or SMTP `DATA` | Local sender |

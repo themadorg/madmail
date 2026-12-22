@@ -34,6 +34,9 @@ type Counts = [ByteCount; BandwidthCategory::COUNT];
 pub struct BandwidthTracker {
     site: std::sync::Mutex<Counts>,
     users: DashMap<String, Counts>,
+    /// Held from draining the counters until the write finished, so whoever flushes next
+    /// finds the earlier bytes in the database.
+    flushing: tokio::sync::Mutex<()>,
 }
 
 impl BandwidthTracker {
@@ -173,6 +176,7 @@ pub async fn flush_bandwidth(
     auth: &AuthCache,
     now: i64,
 ) -> Result<()> {
+    let _flushing = tracker.flushing.lock().await;
     let mut delta = tracker.drain();
     delta.users.retain(|(user, _, _)| auth.user_exists(user));
     if delta == BandwidthDelta::default() {
@@ -183,6 +187,20 @@ pub async fn flush_bandwidth(
         return Err(e);
     }
     Ok(())
+}
+
+/// Remove the totals of an account that was just deleted.
+///
+/// Call this after removing the account from `auth`: a flush that still saw the account
+/// finishes first, and later ones skip it.
+pub async fn forget_user_bandwidth(
+    pool: &DbPool,
+    tracker: &BandwidthTracker,
+    user: &str,
+) -> Result<()> {
+    let _flushing = tracker.flushing.lock().await;
+    tracker.users.remove(user);
+    chatmail_db::delete_user_bandwidth(pool, user).await
 }
 
 #[cfg(test)]
@@ -266,6 +284,34 @@ mod tests {
         tracker.record_out(Some("a@test"), Imap, 100);
         auth.remove("a@test");
         flush_bandwidth(&pool, &tracker, &auth, NOW).await.unwrap();
+        assert_eq!(stored(&pool).await, (100, vec![]));
+    }
+
+    /// A flush or deletion that starts while another flush is writing sees its result.
+    #[tokio::test]
+    async fn flush_and_forget_wait_for_a_running_flush() {
+        let pool = init_memory_db().await.unwrap();
+        let auth = Arc::new(auth_with("a@test"));
+        let tracker = Arc::new(BandwidthTracker::new());
+        tracker.record_out(Some("a@test"), Imap, 100);
+
+        // A flush that has drained the counters and checked the account, but not written yet.
+        let running = tracker.flushing.lock().await;
+        let delta = tracker.drain();
+        auth.remove("a@test");
+        let (p, t, a) = (pool.clone(), Arc::clone(&tracker), Arc::clone(&auth));
+        let flush = tokio::spawn(async move { flush_bandwidth(&p, &t, &a, NOW).await });
+        let (p, t) = (pool.clone(), Arc::clone(&tracker));
+        let forget = tokio::spawn(async move { forget_user_bandwidth(&p, &t, "a@test").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!flush.is_finished() && !forget.is_finished());
+
+        chatmail_db::add_bandwidth(&pool, &delta, NOW)
+            .await
+            .unwrap();
+        drop(running);
+        flush.await.unwrap().unwrap();
+        forget.await.unwrap().unwrap();
         assert_eq!(stored(&pool).await, (100, vec![]));
     }
 
