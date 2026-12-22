@@ -147,7 +147,7 @@ Network payload bytes, added every 30s from `chatmail-state::BandwidthTracker`. 
 |--------|------|
 | `day` / `month` | TEXT, `YYYY-MM-DD` / `YYYY-MM` |
 | `username` | TEXT (`bandwidth_user_monthly` only) |
-| `category` | TEXT: `imap`, `smtp`, `federation`, `web` |
+| `category` | TEXT: `imap`, `smtp`, `federation`, `web`, `turn_relay` (site only) |
 | `bytes_in`, `bytes_out` | INTEGER |
 
 PK is every column except the byte counts. Site rows are kept 400 days, account rows for the current and previous month. Deleting an account deletes its rows.

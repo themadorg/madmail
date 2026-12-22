@@ -52,7 +52,7 @@ Twenty-three library crates under `crates/` plus integration tests in `tests/`. 
 | [`../install-simple-ip-acme.md`](../install-simple-ip-acme.md) | Operator guide: `--simple --ip --auto-ip-cert` |
 | `20-deltachat-calls.md` | Calls ICE/TURN test matrix |
 | `21-scheduled-maintenance.md` | Retention, dormant accounts (`chatmail-tasks`) |
-| `22-bandwidth-monitoring.md` | Network byte counters (mail implemented; TURN, limits planned) |
+| `22-bandwidth-monitoring.md` | Network byte counters (mail and TURN total implemented; limits planned) |
 | `23-push-notifications.md` | XDELTAPUSH, `notifications.delta.chat`, modes, CLI `madmail push` |
 | `24-version-manager.md` | **Plan:** versioned binaries (`/opt/madmail` Unix, `%ProgramFiles%\Madmail` Windows), stable PATH entry, upgrade/rollback |
 | `25-operator-webhooks.md` | Admin-only account/quota event delivery, HMAC, bounded retries |
@@ -107,6 +107,6 @@ When implementing a feature, update the corresponding section and note the ownin
 
 ## Status
 
-Design document updated as implementation progresses (workspace v2.8.1, 23 library crates). Core protocol sections (SMTP, IMAP, federation, admin, storage, auth, proxies, push) map to implemented crates. [01-architecture.md](01-architecture.md) is the authoritative crate/module index. [04-storage-layer.md](04-storage-layer.md) documents Maildir + CAS blobs, `AuthCache`/`jit_flights`, and `mail_fsync`/`blob_dedup` policy. [19-certificates.md](19-certificates.md) documents instant-acme HTTP-01. [11-proxy-services.md](11-proxy-services.md) documents webrtc-rs TURN + Shadowsocks runtime. [23-push-notifications.md](23-push-notifications.md) documents XDELTAPUSH + `notifications.delta.chat` (default off). [22-bandwidth-monitoring.md](22-bandwidth-monitoring.md) documents the mail and federation byte counters; TURN bytes and limits are planned.
+Design document updated as implementation progresses (workspace v2.8.1, 23 library crates). Core protocol sections (SMTP, IMAP, federation, admin, storage, auth, proxies, push) map to implemented crates. [01-architecture.md](01-architecture.md) is the authoritative crate/module index. [04-storage-layer.md](04-storage-layer.md) documents Maildir + CAS blobs, `AuthCache`/`jit_flights`, and `mail_fsync`/`blob_dedup` policy. [19-certificates.md](19-certificates.md) documents instant-acme HTTP-01. [11-proxy-services.md](11-proxy-services.md) documents webrtc-rs TURN + Shadowsocks runtime. [23-push-notifications.md](23-push-notifications.md) documents XDELTAPUSH + `notifications.delta.chat` (default off). [22-bandwidth-monitoring.md](22-bandwidth-monitoring.md) documents the mail, federation and TURN byte counters; TURN bytes per account and limits are planned.
 
 **Target**: Feature parity with Madmail (Go), implemented as a Rust workspace.

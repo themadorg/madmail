@@ -196,7 +196,8 @@ impl ServerSupervisor {
         };
         let pool_turn = pool.clone();
         let turn_server =
-            crate::turn_boot::start_turn_server(&pool_turn, file_config, &hostname).await?;
+            crate::turn_boot::start_turn_server(&pool_turn, file_config, &hostname, &app.bandwidth)
+                .await?;
         let turn_discovery =
             crate::turn_boot::turn_discovery(&pool_turn, file_config, &hostname).await?;
         let iroh_discovery =
@@ -803,8 +804,13 @@ impl SupervisorInner {
             let mut turn = self.turn_server.lock().await;
             *turn = None;
         }
-        let started =
-            crate::turn_boot::start_turn_server(&self.pool, &self.file_config, &hostname).await?;
+        let started = crate::turn_boot::start_turn_server(
+            &self.pool,
+            &self.file_config,
+            &hostname,
+            &self.app.bandwidth,
+        )
+        .await?;
         *self.turn_server.lock().await = started;
         Ok(())
     }
