@@ -202,6 +202,7 @@ The SPA itself lives in the `external/` git submodule (Svelte + TS + Tailwind).
 In-process TURN/STUN server (based on webrtc-rs / turn-rs work in context/).
 
 - `runner.rs`, `credentials.rs`
+- `meter.rs` (counts relayed bytes)
 - `allocate_client.rs`
 - Discovery info for IMAP METADATA
 

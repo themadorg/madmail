@@ -166,13 +166,17 @@ pub async fn users(st: &AdminState, method: &str, body: &Value) -> AdminResult {
     let users: Vec<Value> = rows
         .iter()
         .map(|u| {
+            let mut by_category =
+                categories_json(u.by_category.iter().map(|(c, n)| (c.as_str(), *n)));
+            // Not known per account, and a zero would say that the account made no calls.
+            if let Some(map) = by_category.as_object_mut() {
+                map.remove(BandwidthCategory::TurnRelay.as_str());
+            }
             json!({
                 "username": u.username,
                 "bytes_in": u.total.bytes_in,
                 "bytes_out": u.total.bytes_out,
-                "by_category": categories_json(
-                    u.by_category.iter().map(|(c, n)| (c.as_str(), *n))
-                ),
+                "by_category": by_category,
             })
         })
         .collect();

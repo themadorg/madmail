@@ -18,14 +18,32 @@
 //! Start/stop embedded TURN and IMAP discovery (Madmail: `enableTURN` + `IsTurnEnabled()`).
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use chatmail_config::{turn_relay_ports::TurnRelayPortRange, AppConfig};
-use chatmail_db::{get_bool_setting, get_setting, settings_keys, DbPool};
+use chatmail_db::{get_bool_setting, get_setting, settings_keys, BandwidthCategory, DbPool};
+use chatmail_state::BandwidthTracker;
 use chatmail_turn::{
     spawn_turn_server_with_opts, turn_debug_from_env, turn_force_relay_test_from_env,
-    TurnDiscovery, TurnServerHandle, TurnSpawnOpts,
+    TurnDiscovery, TurnMeter, TurnServerHandle, TurnSpawnOpts,
 };
 use chatmail_types::Result;
+
+/// Counts relayed calls for the site. TURN logins do not say which account they belong to.
+#[derive(Debug)]
+struct RelayBandwidth(Arc<BandwidthTracker>);
+
+impl TurnMeter for RelayBandwidth {
+    fn received(&self, bytes: usize) {
+        self.0
+            .record_in(None, BandwidthCategory::TurnRelay, bytes as u64);
+    }
+
+    fn sent(&self, bytes: usize) {
+        self.0
+            .record_out(None, BandwidthCategory::TurnRelay, bytes as u64);
+    }
+}
 
 /// Whether TURN is active: static `turn_enable` + secret **and** admin `__TURN_ENABLED__` (default on).
 pub async fn turn_runtime_enabled(pool: &DbPool, file_config: &AppConfig) -> Result<bool> {
@@ -70,6 +88,7 @@ pub async fn start_turn_server(
     pool: &DbPool,
     file_config: &AppConfig,
     hostname: &str,
+    bandwidth: &Arc<BandwidthTracker>,
 ) -> Result<Option<TurnServerHandle>> {
     if !turn_runtime_enabled(pool, file_config).await? {
         tracing::info!("TURN relay disabled (config or admin toggle)");
@@ -100,6 +119,7 @@ pub async fn start_turn_server(
         test_relay_only: force_relay_test,
         relay_port_min: relay_range.min,
         relay_port_max: relay_range.max,
+        meter: Some(Arc::new(RelayBandwidth(Arc::clone(bandwidth)))),
     };
     let handle = spawn_turn_server_with_opts(&secret, &realm, listen, external, opts)
         .await
@@ -343,11 +363,44 @@ mod tests {
             .await
             .unwrap();
         let cfg = turn_file_config();
-        let err = match start_turn_server(&pool, &cfg, "mail.test").await {
+        let err = match start_turn_server(&pool, &cfg, "mail.test", &Arc::default()).await {
             Ok(_) => panic!("expected relay range overlapping control port to be rejected"),
             Err(e) => e,
         };
         assert!(err.to_string().contains("3478"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn turn_traffic_is_counted_for_the_site() {
+        let pool = init_memory_db().await.unwrap();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = AppConfig {
+            turn_port: port,
+            turn_listen_udp: Some(format!("127.0.0.1:{port}")),
+            // Below the ports the system hands out, so `port` is never inside.
+            turn_relay_port_min: 20_000,
+            turn_relay_port_max: 20_999,
+            ..turn_file_config()
+        };
+        let bandwidth = Arc::new(BandwidthTracker::new());
+        let server = start_turn_server(&pool, &cfg, "mail.test", &bandwidth)
+            .await
+            .unwrap()
+            .expect("TURN is enabled");
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        chatmail_turn::turn_allocate(server.listen, "s3cr3t", &server.realm, &expiry.to_string())
+            .await
+            .unwrap();
+        let counted = bandwidth.pending_site(BandwidthCategory::TurnRelay);
+        assert!(counted.bytes_in > 0 && counted.bytes_out > 0, "{counted:?}");
     }
 
     #[tokio::test]

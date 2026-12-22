@@ -58,7 +58,7 @@ Integration tests live in workspace member `tests/` (`chatmail-integration` pack
 | **`chatmail-admin-web`** | Embedded operator SPA | `serve::admin_web_router` |
 | **`chatmail-tls`** | Load PEM → `rustls::ServerConfig` | `load_server_config` |
 | **`chatmail-acme`** | Let's Encrypt via **instant-acme** + self-signed | `obtain`, `obtain_ip`, `self_signed`, `http01`, `status`, `acme_common`; helpers `is_valid_dns_domain`, `is_valid_ip_for_acme`, `read_certificate_info` |
-| **`chatmail-turn`** | In-process TURN/STUN (**webrtc-rs `turn` 0.11**) | `runner`, `credentials`, `parse`, `turn_client`, `allocate_client` (`turn_allocate`, `TurnDiscovery`) |
+| **`chatmail-turn`** | In-process TURN/STUN (**webrtc-rs `turn` 0.11**) | `runner`, `meter`, `credentials`, `parse`, `turn_client`, `allocate_client` (`turn_allocate`, `TurnDiscovery`) |
 | **`chatmail-iroh`** | Supervise embedded `iroh-relay` v0.35 | `runner`, `discovery` (`IrohDiscovery`) |
 | **`chatmail-shadowsocks`** | Optional camouflage proxy | `server`, `runtime`, `cipher`, `urls`, `xray`, `allowed_ports` (`resolve_runtime`, `ShadowsocksUrls`) |
 | **`chatmail-tasks`** | Scheduled maintenance + autocert renewal | `scheduler`, `jobs`, `config`, `cert_renew` (`CertificateRenewer` trait) |

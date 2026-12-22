@@ -10,9 +10,9 @@ This document specifies how **madmail-v2** measures, stores, exposes, and option
 - [17-data-models.md](17-data-models.md) — existing `message_stats`, `quotas`, `federation_server_stats`
 - [04-storage-layer.md](04-storage-layer.md) — maildir storage (disk quota, not network)
 
-**Status:** Phase 1 is implemented: mail and federation bytes are counted, stored and served
-by `/admin/bandwidth` and `/admin/bandwidth/users`. The admin web page, TURN and Iroh bytes,
-the NIC total, alerts and per-user limits are still planned.
+**Status:** Phases 1 and 3 are implemented: mail, federation and TURN bytes are counted, stored
+and served by `/admin/bandwidth`, and mail per account by `/admin/bandwidth/users`. The admin
+web page, TURN bytes per account, Iroh bytes, the NIC total, alerts and per-user limits are still planned.
 
 ---
 
@@ -46,7 +46,7 @@ Before phase 1, madmail-v2 tracked **message counts** (`message_stats`), **disk 
 | **SMTP inbound** (remote servers → local) | Medium | Site only | Yes |
 | **SMTP submission** (clients sending) | Medium | Yes (AUTH user) | Yes |
 | **Federation HTTP** (`/mxdeliv`, outbound delivery) | Medium | Outbound: local sender. Inbound: site only | Yes |
-| **TURN relay** (voice/video calls) | **Very high** | Hard (see [TURN attribution](#turn-and-iroh-attribution)) | Relay **count** only |
+| **TURN relay** (voice/video calls) | **Very high** | Hard (see [TURN attribution](#turn-and-iroh-attribution)) | Yes, site total |
 | **Iroh relay** (WebXDC realtime) | Medium–high | Hard | Enabled/disabled only |
 | **WebIMAP / WebSMTP** | Same as IMAP/SMTP | Yes | Yes (message bodies) |
 
@@ -111,7 +111,7 @@ flowchart TB
     UI --> API
 ```
 
-TURN and Iroh hooks are planned; the rest is implemented.
+The Iroh hook is planned; the rest is implemented.
 
 ---
 
@@ -126,11 +126,12 @@ A category says what the traffic was for. Direction is separate, seen from the s
 | `smtp` | Messages submitted by local users | Implemented |
 | `federation` | Mail between servers: `/mxdeliv` and SMTP, both directions | Implemented |
 | `web` | Messages read over WebIMAP and sent over WebSMTP | Implemented |
-| `turn_relay`, `iroh_relay`, `nic_total` | See below | Planned |
+| `turn_relay` | Calls relayed by the TURN server, site only. [Details](#phase-a--site-total-turn-bytes-implemented) | Implemented |
+| `iroh_relay`, `nic_total` | See below | Planned |
 
 Counting rules:
 
-- **Message payload only.** TLS, TCP and HTTP overhead, other protocol commands, web pages and
+- **Message payload only,** except for `turn_relay`, which counts whole UDP payloads. TLS, TCP and HTTP overhead, other protocol commands, web pages and
   downloads are not counted, so totals are lower than the provider's figure.
 - **Every transfer counts.** Downloading a message twice, or retrying a federation delivery,
   counts twice. An attempt that never got a connection counts nothing.
@@ -202,12 +203,22 @@ password = base64(HMAC-SHA1(secret, username))
 
 Clients and Delta Chat core depend on this format — **do not change the credential shape** for per-user tracking.
 
-#### Phase A — site total TURN bytes
+#### Phase A — site total TURN bytes (implemented)
 
-- Hook `webrtc-rs` TURN `alloc_close_notify` (currently `None` in `crates/chatmail-turn/src/runner.rs`) to sum relay bytes per allocation; or
-- Sample kernel counters for UDP on relay port range **49152–65535** (admin already counts relay sessions via `ss` in `status_storage.rs`).
+`crates/chatmail-turn/src/meter.rs` wraps the sockets of the TURN server: the listening
+socket and each relay socket. Every UDP payload received or sent is reported to a
+`TurnMeter`, which `crates/chatmail/src/turn_boot.rs` connects to `BandwidthTracker` as
+category `turn_relay`.
 
-Record under `category = turn_relay`, `username = ''`.
+- A relayed packet is received once and sent once, so it adds its size to both directions.
+- When both sides of a call use this relay, media also passes between two relay sockets on
+  the same machine. That hop never reaches the network and is not counted. If the public
+  address is not on a local interface (1:1 NAT), the hop does leave the machine and counts.
+- TURN and STUN headers and control messages count, UDP and IP headers do not.
+- Counting happens per packet, so a call shows up while it is running.
+
+The `turn` crate's own `alloc_close_notify` metric is not used: it covers only the direction
+from the client to its peer, and only when the allocation ends.
 
 #### Phase B — per-user TURN bytes
 
@@ -251,7 +262,8 @@ graph. Days without traffic are left out.
     "imap": { "bytes_in": 2000000000, "bytes_out": 82432109876 },
     "smtp": { "bytes_in": 3000000000, "bytes_out": 0 },
     "federation": { "bytes_in": 7345678901, "bytes_out": 5000000000 },
-    "web": { "bytes_in": 0, "bytes_out": 0 }
+    "web": { "bytes_in": 0, "bytes_out": 0 },
+    "turn_relay": { "bytes_in": 0, "bytes_out": 0 }
   },
   "since": "2026-12-17",
   "days": [
@@ -261,7 +273,8 @@ graph. Days without traffic are left out.
 ```
 
 `GET /admin/bandwidth/users`: highest `bytes_in + bytes_out` first. `total_users` counts every
-account with traffic that month, not only those returned.
+account with traffic that month, not only those returned. `by_category` has no `turn_relay`
+here, because calls are not known per account.
 
 ```json
 {
@@ -327,7 +340,7 @@ Bandwidth caps are **orthogonal** to storage quota (`max_storage`).
 | **0 — ops (no code)** | `vnstat`, provider graphs, `ss -unap` on TURN ports | Confirm TURN vs mail split before building |
 | **1 — mail bytes** (done) | SMTP/IMAP/federation/web hooks, both tables, admin API | Identify file-heavy users |
 | **2 — graphs** | Admin-web charts and per-user table | Trend visibility |
-| **3 — TURN total** | Allocation hooks or port-range byte counter | Explain call-driven spikes |
+| **3 — TURN total** (done) | Byte meter on the TURN sockets | Explain call-driven spikes |
 | **4 — TURN per-user** | METADATA → allocation correlation | Target call abusers |
 | **5 — limits & alerts** | Caps, notifications, optional enforcement | Prevent provider suspension |
 
@@ -356,7 +369,7 @@ Phase **1 + 3** usually explains most of an unexpected 100 GB/month bill on a ma
 | Admin dispatch | `crates/chatmail-admin/src/resources/mod.rs` |
 | Admin status (connections) | `crates/chatmail-admin/src/resources/status_storage.rs` |
 | TURN credentials | `crates/chatmail-turn/src/credentials.rs` |
-| TURN server spawn | `crates/chatmail-turn/src/runner.rs` |
+| TURN server spawn, byte meter | `crates/chatmail-turn/src/runner.rs`, `meter.rs` |
 | IMAP METADATA turn line | `crates/chatmail-imap/src/session.rs` |
 | SMTP DATA ingest | `crates/chatmail-smtp/src/session.rs` |
 | Migrations | `crates/chatmail-db/migrations/` |

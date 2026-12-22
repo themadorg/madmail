@@ -1132,6 +1132,7 @@ name = "chatmail-turn"
 version = "2.49.2"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64",
  "hmac 0.12.1",
  "netdev",
