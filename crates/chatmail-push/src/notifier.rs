@@ -479,7 +479,9 @@ mod tests {
         // 410 Gone evicts alice's stale token from both SQLite and in-memory cache.
         notifier.notify_inbound("alice@test");
         for _ in 0..40 {
-            if !notifier.inner.token_cache.contains_key("alice@test") {
+            if notifier.inner.pending.is_empty()
+                && !notifier.inner.token_cache.contains_key("alice@test")
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
