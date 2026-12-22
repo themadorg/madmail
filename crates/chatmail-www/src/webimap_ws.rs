@@ -620,6 +620,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("WebSocket body"));
+        let web = chatmail_db::BandwidthCategory::Web;
+        assert_eq!(
+            st.app.bandwidth.pending_user(USER, web).bytes_out,
+            sample_message().len() as u64
+        );
     }
 
     #[tokio::test]
@@ -1038,13 +1043,19 @@ mod tests {
             USER,
             &ws_req(
                 "send",
-                json!({ "to": ["bob@remote.example"], "body": plaintext }),
+                json!({ "to": ["bob@remote.example"], "body": &plaintext }),
             ),
         )
         .await;
         assert_eq!(resp.action, "error");
         let msg = resp.data.as_str().unwrap();
         assert!(msg.starts_with("Encryption Needed"), "{msg}");
+        // Rejected, but already received.
+        let web = chatmail_db::BandwidthCategory::Web;
+        assert_eq!(
+            st.app.bandwidth.pending_user(USER, web).bytes_in,
+            plaintext.len() as u64
+        );
     }
 
     #[tokio::test]

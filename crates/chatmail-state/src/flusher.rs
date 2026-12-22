@@ -24,6 +24,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::auth::AuthCache;
+use crate::bandwidth::{flush_bandwidth, BandwidthTracker};
 use crate::events::EventBus;
 use crate::tracker::FederationTracker;
 
@@ -43,6 +45,8 @@ pub fn start_flusher(
     pool: DbPool,
     tracker: Arc<FederationTracker>,
     events: Arc<EventBus>,
+    bandwidth: Arc<BandwidthTracker>,
+    auth: Arc<AuthCache>,
 ) -> FlusherHandle {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -50,6 +54,8 @@ pub fn start_flusher(
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Old bandwidth rows are pruned on the first tick and then once per UTC day.
+        let mut pruned_day = String::new();
         loop {
             tokio::select! {
                 _ = interval.tick() => {
@@ -61,11 +67,23 @@ pub fn start_flusher(
                     if let Err(e) = flush_modseq(&pool, &events).await {
                         tracing::warn!(error = %e, "mailbox modseq flush failed");
                     }
+                    let now = now_unix();
+                    if let Err(e) = flush_bandwidth(&pool, &bandwidth, &auth, now).await {
+                        tracing::warn!(error = %e, "bandwidth flush failed");
+                    }
+                    let today = chatmail_db::bandwidth_day(now);
+                    if pruned_day != today {
+                        match chatmail_db::prune_bandwidth(&pool, now).await {
+                            Ok(()) => pruned_day = today,
+                            Err(e) => tracing::warn!(error = %e, "bandwidth prune failed"),
+                        }
+                    }
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         let _ = flush_federation_stats(&pool, &tracker).await;
                         let _ = flush_modseq(&pool, &events).await;
+                        let _ = flush_bandwidth(&pool, &bandwidth, &auth, now_unix()).await;
                         break;
                     }
                 }
@@ -74,6 +92,13 @@ pub fn start_flusher(
     });
 
     FlusherHandle { shutdown_tx, task }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Persist the in-memory INBOX versions as durable modseq high-water marks.

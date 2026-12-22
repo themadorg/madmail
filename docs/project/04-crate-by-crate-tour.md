@@ -56,7 +56,7 @@ Modules:
 - `passwords.rs`, `blocklist.rs`, `registration_tokens.rs`
 - `quota_defaults.rs`, `account_info.rs`
 - `federation_policy.rs`, `endpoint_cache.rs`
-- `message_stats.rs`, `maintenance.rs` (dormant accounts), `message_retention.rs`
+- `message_stats.rs`, `bandwidth.rs` (network byte totals), `maintenance.rs` (dormant accounts), `message_retention.rs`
 - `inbound.rs` — recipient validation helpers
 
 **Critical tables** (from migrations): `settings`, `passwords`, `quotas`, `blocked_users`, `registration_tokens`, `federation_stats`, `dns_overrides`.

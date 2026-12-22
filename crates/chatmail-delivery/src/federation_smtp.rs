@@ -17,6 +17,7 @@
 
 //! Outbound SMTP federation client (RFC 3207 STARTTLS when advertised).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -118,7 +119,14 @@ impl SmtpTransport {
 /// HTTPS `/mxdeliv` route in [`crate::transport`], which runs first.
 ///
 /// `helo_name` is this server's identity for EHLO (primary_domain / public IP), not the remote host.
-pub async fn deliver(host: &str, job: &OutboundJob, helo_name: &str) -> Result<(), String> {
+///
+/// The message size is added to `sent` once the peer has been sent the message.
+pub async fn deliver(
+    host: &str,
+    job: &OutboundJob,
+    helo_name: &str,
+    sent: &AtomicU64,
+) -> Result<(), String> {
     let connect_host = host.trim_matches(|c| c == '[' || c == ']');
     let helo = if helo_name.trim().is_empty() {
         connect_host
@@ -132,7 +140,7 @@ pub async fn deliver(host: &str, job: &OutboundJob, helo_name: &str) -> Result<(
         .unwrap_or(connect_host);
 
     let endpoint25 = format!("{connect_host}:25");
-    match deliver_plain_starttls(&endpoint25, connect_host, rcpt_domain, helo, job).await {
+    match deliver_plain_starttls(&endpoint25, connect_host, rcpt_domain, helo, job, sent).await {
         Ok(()) => {
             info!(endpoint = %endpoint25, rcpt = %job.rcpt_to, "federation: SMTP delivery ok (port 25)");
             Ok(())
@@ -156,6 +164,7 @@ async fn deliver_plain_starttls(
     rcpt_domain: &str,
     helo_name: &str,
     job: &OutboundJob,
+    sent: &AtomicU64,
 ) -> Result<(), String> {
     debug!(endpoint, "federation: SMTP plain connect");
 
@@ -192,12 +201,13 @@ async fn deliver_plain_starttls(
         read_smtp_reply(&mut transport, 250).await?;
     }
 
-    run_smtp_transaction(&mut transport, job).await
+    run_smtp_transaction(&mut transport, job, sent).await
 }
 
 async fn run_smtp_transaction(
     transport: &mut SmtpTransport,
     job: &OutboundJob,
+    sent: &AtomicU64,
 ) -> Result<(), String> {
     transport
         .write_all(format!("MAIL FROM:<{}>\r\n", job.mail_from))
@@ -214,6 +224,7 @@ async fn run_smtp_transaction(
     read_smtp_reply(transport, 354).await?;
 
     transport.write_all(&job.data).await?;
+    sent.fetch_add(job.data.len() as u64, Ordering::Relaxed);
     if !job.data.ends_with(b"\r\n") {
         transport.write_all(b"\r\n").await?;
     }
@@ -233,7 +244,15 @@ async fn deliver_to_endpoint(
     rcpt_domain: &str,
     job: &OutboundJob,
 ) -> Result<(), String> {
-    deliver_plain_starttls(endpoint, connect_host, rcpt_domain, connect_host, job).await
+    deliver_plain_starttls(
+        endpoint,
+        connect_host,
+        rcpt_domain,
+        connect_host,
+        job,
+        &AtomicU64::new(0),
+    )
+    .await
 }
 
 fn smtp_tls_server_name(
@@ -420,9 +439,11 @@ mod tests {
             b"test".to_vec(),
         );
 
-        let err = deliver("peer.invalid", &job, "mx.test")
+        let sent = AtomicU64::new(0);
+        let err = deliver("peer.invalid", &job, "mx.test", &sent)
             .await
             .expect_err("unresolvable peer must fail");
+        assert_eq!(sent.into_inner(), 0, "no connection, no bytes");
 
         assert!(!err.contains("443"), "must not retry on :443, got: {err}");
     }

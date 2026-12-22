@@ -102,6 +102,13 @@ From `src/lib/pageRefresh.ts` — used for prefetch and header **Refresh**:
 | `/admin/exchangers` | PUT | `{ "name", "enabled"? \| "url"? \| "poll_interval"? }` | Exchangers |
 | `/admin/exchangers` | DELETE | `{ "name" }` | Exchangers |
 
+### Bandwidth
+
+| Resource | Methods | Body | Pages |
+|----------|---------|------|-------|
+| `/admin/bandwidth` | GET | `{ "days"? }` (1 to 400, default 30) | **Not used in UI yet** |
+| `/admin/bandwidth/users` | GET | `{ "month"?, "limit"?, "username"? }` (`month`: `current` \| `previous`; `limit`: 1 to 500, default 50) | **Not used in UI yet** |
+
 ### Queue, notices, misc
 
 | Resource | Methods | Body | Pages |

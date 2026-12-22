@@ -16,6 +16,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod accounts;
+mod bandwidth;
 mod blocklist;
 mod dkim;
 mod dns;
@@ -132,6 +133,8 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
         "/admin/federation/rules" => federation::rules(st, method, body).await,
         "/admin/federation/silent-dismiss" => federation::silent_dismiss(st, method, body).await,
         "/admin/federation/servers" => federation::servers(st, method).await,
+        "/admin/bandwidth" => bandwidth::site(st, method, body).await,
+        "/admin/bandwidth/users" => bandwidth::users(st, method, body).await,
         "/admin/accounts" => accounts::accounts(st, method, body).await,
         "/admin/blocklist" => blocklist::blocklist(st, method, body).await,
         "/admin/quota" => quota::quota(st, method, body).await,

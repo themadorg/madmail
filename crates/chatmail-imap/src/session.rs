@@ -20,10 +20,10 @@ use std::sync::{Arc, OnceLock};
 
 use chatmail_auth::{normalize_username, AuthContext};
 use chatmail_config::CredentialPolicy;
-use chatmail_db::DbPool;
+use chatmail_db::{BandwidthCategory, DbPool};
 use chatmail_iroh::IrohDiscovery;
 use chatmail_pgp::{enforce_encryption, EnforceOptions};
-use chatmail_state::{AppState, NewMessageEvent};
+use chatmail_state::{AppState, NewMessageEvent, SentBytes};
 use chatmail_storage::{
     commit_mailbox_blob_from_tmp, copy_message, delete_known_messages_and_list, expunge_deleted,
     list_mailbox_messages_shared, mailbox_exists, move_message, open_blob_for_stream, read_blob,
@@ -595,6 +595,7 @@ impl ImapSession {
         seq: u32,
         m: &StoredMessage,
         writer: &mut W,
+        sent: &mut SentBytes,
     ) -> Result<()>
     where
         W: AsyncWriteExt + Unpin,
@@ -621,6 +622,7 @@ impl ImapSession {
                 let hdr_len = cur.position() as usize;
                 writer.write_all(&hdr[..hdr_len]).await?;
                 writer.write_all(&body).await?;
+                sent.add(body.len());
                 writer.write_all(b")\r\n").await?;
                 Ok(())
             }
@@ -646,6 +648,7 @@ impl ImapSession {
                         ));
                     }
                     writer.write_all(&buf[..n]).await?;
+                    sent.add(n);
                     remaining -= n as u64;
                 }
                 writer.write_all(b")\r\n").await?;
@@ -737,6 +740,7 @@ impl ImapSession {
             return Ok(());
         };
 
+        let mut sent = SentBytes::new(&self.ctx.bandwidth, user, BandwidthCategory::Imap);
         let mut out: Vec<u8> = Vec::new();
         for (seq, m) in selected {
             if mode == FetchResponseMode::FullBody {
@@ -760,7 +764,7 @@ impl ImapSession {
                     out.extend_from_slice(&chunk);
                     out.extend_from_slice(b")\r\n");
                 } else {
-                    self.stream_message_body(user, mailbox, seq, m, writer)
+                    self.stream_message_body(user, mailbox, seq, m, writer, &mut sent)
                         .await?;
                     continue;
                 }
@@ -800,6 +804,7 @@ impl ImapSession {
                 );
             }
             writer.write_all(&out).await?;
+            sent.add(out.len());
             out.clear();
         }
         let mut done_buf = [0u8; 96];
@@ -1266,6 +1271,13 @@ impl ImapSession {
         Ok(format!("{tag} OK SETMETADATA completed\r\n"))
     }
 
+    /// Uploads count once received, even if the message is then rejected.
+    fn record_append(&self, user: &str, bytes: u64) {
+        self.ctx
+            .bandwidth
+            .record_in(Some(user), BandwidthCategory::Imap, bytes);
+    }
+
     async fn handle_append<R>(
         &mut self,
         lines: &mut BufReader<R>,
@@ -1327,6 +1339,7 @@ impl ImapSession {
                         )
                         .await?
                     };
+                self.record_append(user, written);
                 let mut extra = String::new();
                 lines.read_line(&mut extra).await?;
                 // PGP / Secure-Join enforcement only needs the header region (the
@@ -1375,6 +1388,7 @@ impl ImapSession {
             }
             let mut literal = vec![0; size];
             lines.read_exact(&mut literal).await?;
+            self.record_append(user, size as u64);
             let mut extra = String::new();
             lines.read_line(&mut extra).await?;
             (literal, size)
@@ -1405,6 +1419,7 @@ impl ImapSession {
                 return Err(ChatmailError::message_too_large());
             }
             let written_len = literal.len();
+            self.record_append(user, written_len as u64);
             (literal, written_len)
         };
 
@@ -2847,7 +2862,7 @@ mod integration_tests {
             .await
             .unwrap();
 
-        let addr = spawn_imap_server(pool, ctx).await;
+        let addr = spawn_imap_server(pool, Arc::clone(&ctx)).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let _ = read_until(&mut stream, b"IMAP4rev1 ready").await;
 
@@ -2875,6 +2890,18 @@ mod integration_tests {
         let literal_start = mpos + marker.len() + brace + 1 + 2;
         let literal = &resp[literal_start..literal_start + len];
         assert_eq!(literal, &body[..], "binary body round-trips byte-for-byte");
+        // The final OK can reach the client just before the handler returns.
+        let sent = || {
+            ctx.bandwidth
+                .pending_user("u@test", BandwidthCategory::Imap)
+        };
+        for _ in 0..100 {
+            if sent().bytes_out > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent().bytes_out, body.len() as u64);
     }
 
     /// P10-UT07: `BODY[]<offset.count>` partial fetch returns only the requested window with the
@@ -3388,6 +3415,13 @@ mod integration_tests {
         assert!(
             t.contains(&format!("RFC822.SIZE {}", body.len())),
             "size: {t}"
+        );
+
+        assert_eq!(
+            ctx.bandwidth
+                .pending_user("u@test", BandwidthCategory::Imap)
+                .bytes_in,
+            body.len() as u64
         );
 
         let new_dir = ctx.mailbox_store.maildir_for_user("u@test").new;

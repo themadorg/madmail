@@ -20,7 +20,7 @@ use std::sync::Arc;
 use base64::Engine;
 use chatmail_auth::{normalize_username, AuthContext};
 use chatmail_config::CredentialPolicy;
-use chatmail_db::DbPool;
+use chatmail_db::{BandwidthCategory, DbPool};
 use chatmail_delivery::DeliveryContext;
 use chatmail_pgp::{enforce_encryption, enforce_encryption_file, EnforceOptions};
 use chatmail_state::AppState;
@@ -716,6 +716,18 @@ impl SmtpSession {
     }
 
     async fn ingest_payload(&self, payload: SmtpPayload) -> Result<()> {
+        let size = match &payload {
+            SmtpPayload::InMemory(data) => data.len() as u64,
+            SmtpPayload::Staged(staged) => staged.size(),
+        };
+        // Mail from other servers counts for the site only: it arrives once however many
+        // local recipients it has, and none of them caused it.
+        let (user, category) = if self.cfg.require_auth {
+            (self.authenticated_user.as_deref(), BandwidthCategory::Smtp)
+        } else {
+            (None, BandwidthCategory::Federation)
+        };
+        self.ctx.bandwidth.record_in(user, category, size);
         match payload {
             SmtpPayload::InMemory(data) => self.ingest_data(&data).await,
             SmtpPayload::Staged(staged) => self.ingest_staged(&staged).await,
@@ -2278,6 +2290,11 @@ mod tests {
         )
         .await;
         assert!(t.contains("250 2.0.0 OK"), "got: {t}");
+        let user = ctx
+            .bandwidth
+            .pending_user("u@test", BandwidthCategory::Smtp);
+        assert!(user.bytes_in >= body.trim_end().len() as u64, "{user:?}");
+        assert_eq!(user, ctx.bandwidth.pending_site(BandwidthCategory::Smtp));
         let paths = ctx.mailbox_store.maildir_for_user("u@test");
         let n_new = std::fs::read_dir(&paths.new)
             .map(|d| d.count())

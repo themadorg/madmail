@@ -36,6 +36,29 @@ Most Delta Chat clients handle this reasonably well and tell the user they need 
 
 The admin interface shows current usage for all accounts. You can quickly spot users who are using a lot of storage. This is often the first place to look when someone complains they can’t receive mail.
 
+## Network Bandwidth
+
+Many VPS plans limit monthly traffic. The server counts the message bytes it sends and receives, for the whole server per day and for each account per month.
+
+The admin web interface does not show these numbers yet. Until it does, read them from the admin API:
+
+```bash
+curl -s https://example.org/api/admin \
+  -H 'Content-Type: application/json' \
+  -d '{"method":"GET","resource":"/admin/bandwidth/users","headers":{"Authorization":"Bearer YOUR_TOKEN"},"body":{"limit":10}}'
+```
+
+Use `/admin/bandwidth` for the server total and its daily history. Months are in UTC.
+
+Good to know:
+
+- **Voice and video calls are not counted yet.** Calls relayed by the built-in TURN server can be the largest share of your traffic.
+- The numbers cover message data only, so your provider's figure will be higher.
+- Mail arriving from other servers counts for the server, not for the people who receive it.
+- Account totals are kept for the current and previous month. Server totals are kept for 400 days.
+
+This is separate from the storage quota. A 50 MB file downloaded 20 times uses 1 GB of traffic but only 50 MB of storage.
+
 ## Automatic Cleanup (Retention)
 
 Chatmail servers can automatically delete old messages after a certain time. This is called **retention** or **message retention**.

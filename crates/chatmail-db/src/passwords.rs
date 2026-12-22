@@ -91,6 +91,10 @@ pub async fn delete_user(pool: &DbPool, username: &str) -> Result<()> {
             db_execute!(pool, "DELETE FROM passwords WHERE username = ?", username)?;
         }
     }
+    // The account is already gone; leftover totals expire with bandwidth retention.
+    if let Err(e) = crate::bandwidth::delete_user_bandwidth(pool, username).await {
+        tracing::warn!(error = %e, "bandwidth totals of deleted account not removed");
+    }
     Ok(())
 }
 

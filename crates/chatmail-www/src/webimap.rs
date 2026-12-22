@@ -278,6 +278,11 @@ pub(crate) async fn build_detail(
     let raw = read_blob(&st.app.mailbox_store, user, mailbox, &entry.msg_id)
         .await
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), cors))?;
+    st.app.bandwidth.record_out(
+        Some(user),
+        chatmail_db::BandwidthCategory::Web,
+        raw.len() as u64,
+    );
     let (envelope, body) = parse_envelope(&raw);
     let date = if envelope.date.is_empty() {
         chrono_lite_now()

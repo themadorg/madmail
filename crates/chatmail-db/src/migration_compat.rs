@@ -122,6 +122,14 @@ mod tests {
 
     type History = Vec<(i64, String, String, bool, Vec<u8>, i64)>;
 
+    fn last_released() -> i64 {
+        super::RELEASED_LF.last().unwrap().0
+    }
+
+    fn source_len() -> usize {
+        sqlx::migrate!("./migrations/sqlite").iter().count()
+    }
+
     fn source_with_endings(endings: &[bool]) -> Migrator {
         let source = sqlx::migrate!("./migrations/sqlite");
         Migrator::with_migrations(
@@ -188,13 +196,17 @@ mod tests {
 
     #[tokio::test]
     async fn lf_crlf_and_mixed_history_are_preserved_on_repeated_startup() {
+        // CRLF builds only ever shipped the released migrations; later ones are always LF.
         for endings in [vec![false], vec![true], vec![false, true]] {
-            let p = fixture(&endings, None).await;
+            let p = fixture(&endings, Some(last_released())).await;
             let before = history(&p).await;
             let db = DbPool::Sqlite(p.clone());
             run_migrations(&db).await.unwrap();
+            let first = history(&p).await;
+            assert_eq!(&first[..before.len()], before.as_slice());
+            assert_eq!(first.len(), source_len());
             run_migrations(&db).await.unwrap();
-            assert_eq!(history(&p).await, before);
+            assert_eq!(history(&p).await, first);
             preserved(&p).await;
         }
     }
@@ -227,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_migration_is_not_repaired_or_marked_successful() {
-        let p = fixture(&[true], None).await;
+        let p = fixture(&[true], Some(last_released())).await;
         sqlx::query("UPDATE _sqlx_migrations SET success=0 WHERE version=20240301000000")
             .execute(&p)
             .await
@@ -240,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_migration_version_is_rejected() {
-        let p = fixture(&[true], None).await;
+        let p = fixture(&[true], Some(last_released())).await;
         sqlx::query("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(99999999999999,'unknown',1,zeroblob(48),0)").execute(&p).await.unwrap();
         let before = history(&p).await;
         assert!(run_migrations(&DbPool::Sqlite(p.clone())).await.is_err());
@@ -265,7 +277,7 @@ mod tests {
                     .as_ref()
             );
         }
-        assert_eq!(after.len(), 6);
+        assert_eq!(after.len(), source_len());
         preserved(&p).await;
     }
 
@@ -316,7 +328,7 @@ mod tests {
         run_migrations(&DbPool::Sqlite(p.clone())).await.unwrap();
         let rows = history(&p).await;
         let lf = source_with_endings(&[false]);
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), source_len());
         for row in rows {
             assert_eq!(
                 row.4.as_slice(),

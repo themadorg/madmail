@@ -47,6 +47,8 @@ pub const COPY_TABLES: &[&str] = &[
     "exchangers",
     "federation_silent_dismiss",
     "mailbox_modseq",
+    "bandwidth_site_daily",
+    "bandwidth_user_monthly",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -279,6 +281,8 @@ async fn copy_one(src: &DbPool, dst: &mut PgConnection, table: &str, source: &st
         "exchangers" => copy_exchangers(src, dst).await,
         "federation_silent_dismiss" => copy_silent_dismiss(src, dst).await,
         "mailbox_modseq" => copy_mailbox_modseq(src, dst).await,
+        "bandwidth_site_daily" => copy_bandwidth_site(src, dst).await,
+        "bandwidth_user_monthly" => copy_bandwidth_users(src, dst).await,
         _ => Ok(0),
     }
 }
@@ -715,6 +719,55 @@ async fn copy_mailbox_modseq(src: &DbPool, dst: &mut PgConnection) -> Result<u64
     Ok(n)
 }
 
+async fn copy_bandwidth_site(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
+    let rows: Vec<(String, String, i64, i64)> = crate::db_fetch_all!(
+        src,
+        (String, String, i64, i64),
+        "SELECT day, category, bytes_in, bytes_out FROM bandwidth_site_daily"
+    )?;
+    let n = rows.len() as u64;
+    for (day, category, bytes_in, bytes_out) in rows {
+        sqlx::query(
+            "INSERT INTO bandwidth_site_daily (day, category, bytes_in, bytes_out) \
+             VALUES ($1,$2,$3,$4) ON CONFLICT (day, category) DO UPDATE SET \
+             bytes_in = EXCLUDED.bytes_in, bytes_out = EXCLUDED.bytes_out",
+        )
+        .bind(day)
+        .bind(category)
+        .bind(bytes_in)
+        .bind(bytes_out)
+        .execute(&mut *dst)
+        .await
+        .map_err(ChatmailError::from)?;
+    }
+    Ok(n)
+}
+
+async fn copy_bandwidth_users(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
+    let rows: Vec<(String, String, String, i64, i64)> = crate::db_fetch_all!(
+        src,
+        (String, String, String, i64, i64),
+        "SELECT month, username, category, bytes_in, bytes_out FROM bandwidth_user_monthly"
+    )?;
+    let n = rows.len() as u64;
+    for (month, username, category, bytes_in, bytes_out) in rows {
+        sqlx::query(
+            "INSERT INTO bandwidth_user_monthly (month, username, category, bytes_in, bytes_out) \
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (month, username, category) DO UPDATE SET \
+             bytes_in = EXCLUDED.bytes_in, bytes_out = EXCLUDED.bytes_out",
+        )
+        .bind(month)
+        .bind(username)
+        .bind(category)
+        .bind(bytes_in)
+        .bind(bytes_out)
+        .execute(&mut *dst)
+        .await
+        .map_err(ChatmailError::from)?;
+    }
+    Ok(n)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -964,6 +1017,18 @@ mod tests {
         crate::db_execute!(
             &pool,
             "INSERT INTO mailbox_modseq (username, modseq) VALUES ('alice@test', 99)"
+        )
+        .unwrap();
+        crate::db_execute!(
+            &pool,
+            "INSERT INTO bandwidth_site_daily (day, category, bytes_in, bytes_out)
+             VALUES ('2027-01-15', 'imap', 5, 7000000000)"
+        )
+        .unwrap();
+        crate::db_execute!(
+            &pool,
+            "INSERT INTO bandwidth_user_monthly (month, username, category, bytes_in, bytes_out)
+             VALUES ('2027-01', 'alice@test', 'imap', 5, 7000000000)"
         )
         .unwrap();
     }
@@ -1257,6 +1322,43 @@ mod tests {
             .await,
             99
         );
+        // Adding, reading and pruning bandwidth use the same SQL on Postgres.
+        let now = 1_800_000_000; // 2027-01-15
+        let one = crate::ByteCount {
+            bytes_in: 0,
+            bytes_out: 1,
+        };
+        let imap = crate::BandwidthCategory::Imap;
+        let delta = crate::BandwidthDelta {
+            site: vec![(imap, one)],
+            users: vec![("alice@test".into(), imap, one)],
+        };
+        crate::add_bandwidth(&dest, &delta, now).await.unwrap();
+        let site = crate::list_site_bandwidth(&dest, "2027-01-01")
+            .await
+            .unwrap();
+        assert_eq!(site.len(), 1);
+        assert_eq!(site[0].bytes.bytes_out, 7_000_000_001);
+        for name in [None, Some("alice@test")] {
+            let users = crate::list_user_bandwidth(&dest, "2027-01", name, 10)
+                .await
+                .unwrap();
+            assert_eq!(users.len(), 1);
+            assert_eq!(users[0].total.bytes_out, 7_000_000_001);
+        }
+        assert_eq!(
+            crate::count_bandwidth_users(&dest, "2027-01")
+                .await
+                .unwrap(),
+            1
+        );
+        crate::prune_bandwidth(&dest, now + 500 * 86_400)
+            .await
+            .unwrap();
+        assert!(crate::list_site_bandwidth(&dest, "")
+            .await
+            .unwrap()
+            .is_empty());
 
         let sql = format!(
             "INSERT INTO registration_tokens (token, max_uses, used_count, comment, expires_at)

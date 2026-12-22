@@ -56,6 +56,7 @@ For a typical user the server stores:
 - When the account was created and last used (for maintenance / dormant account cleanup)
 - Which registration token was used (if any)
 - Basic counters (how many messages sent/received) — these can be disabled or minimized
+- How many bytes the account transferred this month and last month, as monthly totals only. This is kept in No-Log mode too, and removed with the account
 
 It does **not** store:
 

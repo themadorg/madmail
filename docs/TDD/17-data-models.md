@@ -139,6 +139,19 @@ Per-domain counters flushed from `FederationTracker` every 30s. Columns match Ma
 
 Runtime increments: SMTP DATA (`record_smtp_accepted`), `/mxdeliv` + WebSMTP (`record_inbound_delivery`), remote queue success (`increment_outbound`), push notify 2xx (`chatmail-push::stats`). See Madmail `msgcounter.go`.
 
+## `bandwidth_site_daily` and `bandwidth_user_monthly`
+
+Network payload bytes, added every 30s from `chatmail-state::BandwidthTracker`. Site rows are per UTC day, account rows per UTC month only. See [22-bandwidth-monitoring.md](22-bandwidth-monitoring.md).
+
+| Column | Type |
+|--------|------|
+| `day` / `month` | TEXT, `YYYY-MM-DD` / `YYYY-MM` |
+| `username` | TEXT (`bandwidth_user_monthly` only) |
+| `category` | TEXT: `imap`, `smtp`, `federation`, `web` |
+| `bytes_in`, `bytes_out` | INTEGER |
+
+PK is every column except the byte counts. Site rows are kept 400 days, account rows for the current and previous month. Deleting an account deletes its rows.
+
 ## `exchangers`
 
 Pull-based ingress relays (optional):
