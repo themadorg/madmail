@@ -2679,6 +2679,7 @@ async fn bandwidth_reports_site_and_accounts_without_waiting_for_a_flush() {
         assert_eq!(body["bytes_in"], 5);
         assert_eq!(body["by_category"]["imap"]["bytes_out"], 40);
         assert_eq!(body["by_category"]["web"]["bytes_out"], 0);
+        assert_eq!(body["by_category"]["turn_relay"]["bytes_out"], 0);
         assert_eq!(body["days"].as_array().unwrap().len(), 1);
         assert_eq!(body["days"][0]["bytes_out"], 40);
     }
@@ -2695,6 +2696,9 @@ async fn bandwidth_reports_site_and_accounts_without_waiting_for_a_flush() {
     assert_eq!(top["total_users"], 2);
     assert_eq!(top["users"].as_array().unwrap().len(), 1);
     assert_eq!(top["users"][0]["username"], "b@example.org");
+    let by_category = &top["users"][0]["by_category"];
+    assert_eq!(by_category["web"]["bytes_out"], 0);
+    assert!(by_category.get("turn_relay").is_none(), "{by_category}");
     let one = users(json!({ "username": "A@example.org" })).await.unwrap();
     assert_eq!(one["users"][0]["bytes_out"], 10);
     let previous = users(json!({ "month": "previous" })).await.unwrap();

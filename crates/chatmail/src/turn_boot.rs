@@ -381,6 +381,9 @@ mod tests {
         let cfg = AppConfig {
             turn_port: port,
             turn_listen_udp: Some(format!("127.0.0.1:{port}")),
+            // Below the ports the system hands out, so `port` is never inside.
+            turn_relay_port_min: 20_000,
+            turn_relay_port_max: 20_999,
             ..turn_file_config()
         };
         let bandwidth = Arc::new(BandwidthTracker::new());

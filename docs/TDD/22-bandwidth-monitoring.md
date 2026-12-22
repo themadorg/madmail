@@ -273,7 +273,8 @@ graph. Days without traffic are left out.
 ```
 
 `GET /admin/bandwidth/users`: highest `bytes_in + bytes_out` first. `total_users` counts every
-account with traffic that month, not only those returned.
+account with traffic that month, not only those returned. `by_category` has no `turn_relay`
+here, because calls are not known per account.
 
 ```json
 {
