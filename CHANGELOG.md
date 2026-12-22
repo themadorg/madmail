@@ -1,3 +1,9 @@
+# [2.49.3](https://github.com/themadorg/madmail/compare/v2.49.2-unstable...v2.49.3-unstable) (2026-12-22)
+
+### Bug Fixes
+
+* **db:** start with PostgreSQL again ([621127e](https://github.com/themadorg/madmail/commit/621127ef07d76bc40cc6d65f4fca2bd1b75f02a3)), [#293](https://github.com/themadorg/madmail/issues/293)
+
 # [2.49.2](https://github.com/themadorg/madmail/compare/v2.49.1-unstable...v2.49.2-unstable) (2026-12-20)
 
 ### Bug Fixes
