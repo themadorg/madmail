@@ -72,25 +72,3 @@ Schema: [json-output.md](json-output.md#push).
 [← CLI index](README.md) · [Global flags](global-flags.md)
 
 [Source: `crates/chatmail/src/ctl/push.rs`](https://github.com/themadorg/madmail/blob/main/crates/chatmail/src/ctl/push.rs)
-
-## Direct UnifiedPush
-
-For a compatible app that exports a Web Push subscription, use **Admin → Services → UnifiedPush**.
-Follow the [setup, delivery flow and troubleshooting guide](../unified-push.md).
-The CLI push mode and proxy controls below apply only to IMAP device tokens.
-
-## Configure a push proxy
-
-Push starts off. In **Admin → Services → Push notifications**, select **Configure push proxy**.
-Enter a trusted Chatmail notifier URL such as `https://push.example.org/notify` and save.
-Clear the field and save to restore `https://notifications.delta.chat/notify`.
-The URL applies to **all IMAP tokens**, including pending retries. Changing it does not enable push.
-Use the adjacent switch to enable automatic mode, then apply the suggested reload for IMAP.
-
-For UnifiedPush, use a compatible client and distributor, plus a Web Push enabled
-[Chatmail notifier](https://github.com/chatmail/notifiers) with the private key matching
-the public key used by the client. A distributor subscription URL will not work here.
-An incompatible proxy can interrupt existing mobile notifications. The
-[Delta Chat Android tracker](https://github.com/deltachat/deltachat-android/issues/4957)
-reports Web Push disabled on the public proxy. A successful proxy response alone
-does not confirm a device wake-up.

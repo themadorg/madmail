@@ -53,8 +53,7 @@ Madmail-compatible JSON-RPC admin API. Full operator reference: [`context/madmai
 | `/admin/services/webimap` | GET, POST | Implemented (`__WEBIMAP_ENABLED__`, default disabled) |
 | `/admin/services/websmtp` | GET, POST | Implemented (`__WEBSMTP_ENABLED__`, default disabled) |
 | `/admin/services/contact_sharing` | GET, POST | `__CONTACT_SHARING_ENABLED__` overrides file `enable_contact_sharing` (default off when unset). GET returns `status`, `enabled`, `source` (`database` or `config`), `config_enabled`, `reload_required: false`, and `file_change_requires_restart` (true only while `source` is `config`). POST `{"action":"enable"}` or `{"action":"disable"}` applies on the next HTTP request. Editing the file, with no saved row, needs a process restart. Does not delete `sharing.db`. Bearer auth is the existing admin gate |
-| `/admin/services/unified_push` | GET, POST | Direct Web Push configuration, enrollment and test pings. [Actions and privacy](23-push-notifications.md#direct-unifiedpush-subscriptions) |
-| `/admin/services/push` | GET, POST | Implemented — `__PUSH_MODE__` (`auto`/`on`/`off`, **default `off`**); POSTs device tokens to a configurable HTTPS notifier (action `configure`, field `notify_url`) when enabled; GET returns `successful_notifications`, `consecutive_failures`; POST `enable`/`disable`/`auto` → soft reload. See [23-push-notifications.md](23-push-notifications.md) |
+| `/admin/services/push` | GET, POST | Implemented — `__PUSH_MODE__` (`auto`/`on`/`off`, **default `off`**); POSTs device tokens to `notifications.delta.chat` when enabled; GET returns `successful_notifications`, `consecutive_failures`; POST `enable`/`disable`/`auto` → soft reload. See [23-push-notifications.md](23-push-notifications.md) |
 | `/admin/settings/federation` | GET, POST | Implemented — includes `max_federation_size`, `federation_size_effective`, `transports` (`{ "https", "http", "smtp" }` = `allow` \| `block`, stored mode). POST accepts `transports` and `domain`, and checks the whole body (`policy` is `ACCEPT` or `REJECT`, every mode, `domain`, and for a `domain` update the stored overrides row) before it saves anything, so a 400 saves nothing |
 | `/admin/federation/rules` | GET, POST, DELETE | Implemented |
 | `/admin/federation/silent-dismiss` | GET, POST, DELETE | Implemented — outbound domains accepted but not delivered (`federation_silent_dismiss` table) |
@@ -260,7 +259,6 @@ Push UI: overview card + services row — toggle (`auto`/`disable`), successful-
 | `/admin/dkim/status` | `madmail dkim status` | [dkim-status.md](../guide/cli/dkim-status.md) |
 | `/admin/blocklist` | `madmail blocklist` | [blocklist.md](../guide/cli/blocklist.md) |
 | `/admin/accounts` | `madmail accounts` | [accounts.md](../guide/cli/accounts.md) |
-| `/admin/services/unified_push` | Admin only | [UnifiedPush](../guide/unified-push.md) |
 | `/admin/services/push` | `madmail push` | [push.md](../guide/cli/push.md) |
 | `/admin/services/webimap` | `madmail webimap` | [webimap.md](../guide/cli/webimap.md) |
 | `/admin/services/websmtp` | `madmail websmtp` | [websmtp.md](../guide/cli/websmtp.md) |

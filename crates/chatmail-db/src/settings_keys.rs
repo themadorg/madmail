@@ -47,9 +47,7 @@ pub const WEBSMTP_ENABLED: &str = "__WEBSMTP_ENABLED__";
 pub const WEBMAIL_CORS_ORIGINS: &str = "__WEBMAIL_CORS_ORIGINS__";
 /// Delta Chat push (`XDELTAPUSH` + `notifications.delta.chat`) — `/admin/services/push`.
 pub const PUSH_ENABLED: &str = "__PUSH_ENABLED__";
-/// Trusted HTTPS Chatmail notification proxy.
-pub const PUSH_NOTIFY_URL: &str = "__PUSH_NOTIFY_URL__";
-/// Push mode: `auto`, `on`, or `off` (default).
+/// Push mode: `auto` (default), `on`, or `off` — `auto` disables after repeated proxy failures.
 pub const PUSH_MODE: &str = "__PUSH_MODE__";
 pub const FEDERATION_POLICY: &str = "__FEDERATION_POLICY__";
 pub const FEDERATION_ENABLED: &str = "__FEDERATION_ENABLED__";

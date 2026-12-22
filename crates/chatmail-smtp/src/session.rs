@@ -829,8 +829,9 @@ impl SmtpSession {
             for (rcpt, msg_id) in &outcome.delivered {
                 self.ctx.quota.record_write(rcpt, size);
                 self.ctx.events.notify_new_message(rcpt, msg_id);
-                self.ctx
-                    .notify_delivery(push_enabled, &self.mail_from, rcpt);
+                if push_enabled && !self.mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.ctx.push.notify_inbound(rcpt);
+                }
             }
             if !outcome.failed.is_empty() {
                 return Err(ChatmailError::storage(format!(
@@ -960,8 +961,9 @@ impl SmtpSession {
             for (rcpt, msg_id) in &outcome.delivered {
                 self.ctx.quota.record_write(rcpt, data.len() as u64);
                 self.ctx.events.notify_new_message(rcpt, msg_id);
-                self.ctx
-                    .notify_delivery(push_enabled, &self.mail_from, rcpt);
+                if push_enabled && !self.mail_from.eq_ignore_ascii_case(rcpt) {
+                    self.ctx.push.notify_inbound(rcpt);
+                }
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {

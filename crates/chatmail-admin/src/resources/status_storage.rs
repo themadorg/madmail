@@ -157,7 +157,6 @@ async fn build_status_body(
         json!({
             "enabled": push_enabled,
             "mode": push_mode.as_str(),
-            "notify_url": chatmail_push::notify_url(&st.pool).await.map_err(db_err)?,
             "successful_notifications": push_stats_snapshot(),
             "consecutive_failures": consecutive_failures(),
             "auto_disable_after": AUTO_DISABLE_AFTER_FAILURES,

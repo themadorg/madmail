@@ -83,7 +83,6 @@ pub struct AppState {
     pub events: Arc<EventBus>,
     /// FCM/APNS wake-up via Delta Chat notification proxy.
     pub push: Arc<PushNotifier>,
-    pub unified_push: Arc<chatmail_push::unified::UnifiedPush>,
     /// Operator-only account/quota metadata notifications.
     pub webhooks: webhooks::OperatorWebhooks,
     /// Bound listener ports (IMAP, etc.) for admin status / `ss` probes.
@@ -146,7 +145,6 @@ impl AppState {
             )),
             events: Arc::new(EventBus::new()),
             push,
-            unified_push: Arc::new(chatmail_push::unified::UnifiedPush::new(pool.clone())),
             webhooks: webhooks::OperatorWebhooks::new(pool),
             listener_ports: Arc::new(ListenerPortsStore::new()),
             jit_flights: Arc::new(DashMap::new()),
@@ -209,19 +207,14 @@ impl AppState {
         }
     }
 
-    /// Reuse the proxy mode lookup across a batch. Direct subscriptions are independent.
-    pub fn notify_delivery(&self, proxy_enabled: bool, mail_from: &str, rcpt: &str) {
+    /// Queue XDELTAPUSH device notifications after inbound mail (skips self-sent).
+    pub async fn notify_inbound_push(&self, pool: &DbPool, mail_from: &str, rcpt: &str) {
         if mail_from.eq_ignore_ascii_case(rcpt) {
             return;
         }
-        self.unified_push.notify(rcpt);
-        if proxy_enabled {
+        if self.is_push_enabled(pool).await {
             self.push.notify_inbound(rcpt);
         }
-    }
-
-    pub async fn notify_inbound_push(&self, pool: &DbPool, mail_from: &str, rcpt: &str) {
-        self.notify_delivery(self.is_push_enabled(pool).await, mail_from, rcpt);
     }
 
     pub async fn hydrate(&self, pool: &DbPool, config: &AppConfig) -> Result<()> {
@@ -238,7 +231,6 @@ impl AppState {
         let _ = self.is_push_enabled(pool).await;
         self.federation_tracker.hydrate(pool).await?;
         self.push.hydrate().await?;
-        self.unified_push.hydrate().await?;
         // Seed durable INBOX modseq so change-ids stay monotonic across restarts.
         for (user, modseq) in chatmail_db::load_all_modseq(pool).await? {
             self.events.seed_inbox_version(&user, modseq.max(0) as u64);

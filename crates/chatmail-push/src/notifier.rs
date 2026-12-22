@@ -15,6 +15,7 @@ use reqwest::Client;
 use crate::mode::{record_delivery_failure, record_delivery_success};
 use crate::stats::record_successful_delivery;
 use crate::store::{list_all_device_tokens, list_device_tokens, remove_device_token};
+use crate::DEFAULT_NOTIFY_URL;
 
 /// Per-request timeout; deliveries slower than this count as failures.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -23,7 +24,8 @@ const DROP_DEADLINE: Duration = Duration::from_secs(5 * 60 * 60);
 
 struct Inner {
     queue_dir: PathBuf,
-    url: Option<String>,
+    url: String,
+    /// One reservation per mailbox and opaque token, including retries in flight.
     pending: dashmap::DashSet<(String, String)>,
     client: Client,
     pool: DbPool,
@@ -44,14 +46,13 @@ pub struct PushNotifier {
 impl PushNotifier {
     pub fn new(pool: DbPool, queue_dir: PathBuf, url: Option<String>) -> Self {
         let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(CONNECTION_TIMEOUT)
             .build()
             .expect("reqwest client");
         Self {
             inner: Arc::new(Inner {
                 queue_dir,
-                url,
+                url: url.unwrap_or_else(|| DEFAULT_NOTIFY_URL.to_string()),
                 pending: Default::default(),
                 client,
                 pool,
@@ -264,40 +265,13 @@ impl PushNotifier {
                 Duration::from_secs_f64(BASE_DELAY_SECS.powi(retry as i32))
             };
             if delay > Duration::ZERO {
-                tokio::time::sleep(delay.min(DROP_DEADLINE.saturating_sub(start.elapsed()))).await;
-                if start.elapsed() >= DROP_DEADLINE {
-                    continue;
-                }
+                tokio::time::sleep(delay).await;
             }
 
-            let url = match &self.inner.url {
-                Some(url) => url.clone(),
-                None => {
-                    let pool = &self.inner.pool;
-                    let Ok(enabled) = crate::push_runtime_enabled(pool).await else {
-                        retry += 1;
-                        continue;
-                    };
-                    if !enabled {
-                        let _ = tokio::fs::remove_file(&job.path).await;
-                        return;
-                    }
-                    let Some(url) = crate::notify_url(pool)
-                        .await
-                        .ok()
-                        .and_then(|u| crate::validate_notify_url(&u))
-                    else {
-                        tracing::warn!("push notifier configuration unavailable");
-                        retry += 1;
-                        continue;
-                    };
-                    url
-                }
-            };
             let response = self
                 .inner
                 .client
-                .post(url)
+                .post(&self.inner.url)
                 .body(job.token.clone())
                 .send()
                 .await;
@@ -324,7 +298,7 @@ impl PushNotifier {
                     tracing::warn!(user = %job.username, status = %code, "push notification HTTP error");
                 }
                 Err(e) => {
-                    tracing::warn!(user = %job.username, error = %e.without_url(), "push notification request failed")
+                    tracing::warn!(user = %job.username, error = %e, "push notification request failed")
                 }
             }
 
@@ -352,32 +326,6 @@ mod tests {
     use crate::store::upsert_device_token;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    #[tokio::test]
-    async fn disabled_push_discards_recovered_jobs_without_sending() {
-        let pool = chatmail_db::init_memory_db().await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let job = dir.path().join("pending");
-        std::fs::write(&job, "alice\n0\ntoken").unwrap();
-        // An invalid destination must never be reached while push is off.
-        chatmail_db::set_setting(
-            &pool,
-            chatmail_db::settings_keys::PUSH_NOTIFY_URL,
-            "invalid",
-        )
-        .await
-        .unwrap();
-        let n = PushNotifier::new(pool, dir.path().to_owned(), None);
-        n.requeue_persistent().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !n.inner.pending.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!job.exists());
-    }
 
     #[tokio::test]
     async fn coalesces_recovered_and_live_jobs_until_completion() {
