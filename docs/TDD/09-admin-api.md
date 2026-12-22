@@ -260,7 +260,7 @@ Push UI: overview card + services row — toggle (`auto`/`disable`), successful-
 | `/admin/dkim/status` | `madmail dkim status` | [dkim-status.md](../guide/cli/dkim-status.md) |
 | `/admin/blocklist` | `madmail blocklist` | [blocklist.md](../guide/cli/blocklist.md) |
 | `/admin/accounts` | `madmail accounts` | [accounts.md](../guide/cli/accounts.md) |
-| `/admin/services/unified_push` | GET, POST | Direct Web Push configuration, enrollment and test pings. [Actions and privacy](23-push-notifications.md#direct-unifiedpush-subscriptions) |
+| `/admin/services/unified_push` | Admin only | [UnifiedPush](../guide/unified-push.md) |
 | `/admin/services/push` | `madmail push` | [push.md](../guide/cli/push.md) |
 | `/admin/services/webimap` | `madmail webimap` | [webimap.md](../guide/cli/webimap.md) |
 | `/admin/services/websmtp` | `madmail websmtp` | [websmtp.md](../guide/cli/websmtp.md) |
