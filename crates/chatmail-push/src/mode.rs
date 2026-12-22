@@ -149,6 +149,8 @@ mod tests {
 
     #[tokio::test]
     async fn push_mode_and_circuit_breaker() {
+        // The failure counter is global, and the notifier tests change it too.
+        let _guard = crate::stats::test_lock().await;
         let pool = init_memory_db().await.unwrap();
         reset_consecutive_failures();
 
