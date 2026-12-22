@@ -15,6 +15,15 @@ Chatmail's correctness is defined by **real Delta Chat client behavior**, not ju
    Unit     Integration
 ```
 
+## UnifiedPush
+
+Run `cargo test -p chatmail-push -p chatmail-admin` for origin restrictions,
+encrypted request headers, key persistence, account binding, redaction and
+independence from the IMAP proxy. Run `bun run test` in the admin submodule
+for subscription parsing. For a live check, follow the [operator flow](../guide/unified-push.md)
+and verify receipt on a consenting device after a test ping and a separate
+inbound message. HTTP acceptance alone does not establish device receipt.
+
 ## Windows Maildir regression tests
 
 Windows Maildir regression coverage (#254): `cargo test -p chatmail-storage`

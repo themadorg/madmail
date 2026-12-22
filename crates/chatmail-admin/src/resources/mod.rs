@@ -73,6 +73,7 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
             toggles::service_bool(st, method, body, chatmail_db::settings_keys::IROH_ENABLED).await
         }
         "/admin/services/push" => push::service(st, method, body).await,
+        "/admin/services/unified_push" => push::unified(st, method, body).await,
         "/admin/services/webhooks" => webhooks::service(st, method, body).await,
         "/admin/services/admin_web" => {
             toggles::service_bool(

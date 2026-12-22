@@ -12,6 +12,7 @@ mod mode;
 mod notifier;
 mod stats;
 mod store;
+pub mod unified;
 
 pub use enabled::push_runtime_enabled;
 pub use mode::{

@@ -179,3 +179,46 @@ Run: `cargo test -p chatmail-push -p chatmail-admin`, `cargo test -p chatmail-in
 - [13-configuration.md](13-configuration.md) — `__PUSH_MODE__` settings keys
 - [14-cli-tools.md](14-cli-tools.md) — `madmail push`
 - [17-data-models.md](17-data-models.md) — `push_tokens` table
+## Direct UnifiedPush subscriptions
+
+The independent **UnifiedPush** service lets an operator act as a Web Push
+application server. It is an opt-in extension and does not change the IMAP
+wire format, capability advertisement, proxy mode or v1 behavior. The relay
+cannot convert an encrypted IMAP token into a subscription. The proposed v2
+device identifier addresses token replacement, not endpoint discovery.
+
+### Admin RPC
+
+Use the authenticated admin envelope with resource `/admin/services/unified_push`.
+GET returns `enabled`, `origin`, `contact`, `public_key` and `mailboxes`.
+POST accepts the following JSON bodies. All mutations return the redacted
+snapshot. The test action returns `accepted` and the HTTP status on success.
+
+| Action | Required fields | Effect |
+| --- | --- | --- |
+| `configure` | `origin`, `contact` | Pin an HTTPS origin on port 443 and set the VAPID contact email. Generate the signing key on first save. |
+| `add` | `mailbox`, `subscription` | Validate a Web Push subscription and replace the saved entry for an existing account. |
+| `test` | `mailbox` | Send a real encrypted ping, even while automatic delivery is off. |
+| `enable` / `disable` | None | Change automatic delivery immediately. |
+| `remove` | `mailbox` | Forget the subscription. |
+
+The private `__UNIFIED_PUSH__` database setting contains the signing key,
+subscription endpoints and encryption material. Backups are sensitive. Each
+subscription records a digest of the current credential hash. Delivery checks
+the account again and skips missing or changed credentials. Re-enroll after a
+password change. The administrator chooses a trusted origin separately from
+the subscription. Redirects and environment proxies are disabled.
+
+### Delivery
+
+`AppState::notify_delivery` skips self-mail and checks direct subscriptions
+independently of XDELTAPUSH. The direct service supports 256 enrolled mailboxes
+and one active subscription per mailbox. A per-mailbox reservation coalesces
+pending wake-ups. A semaphore bounds active sends to 32. Waiting jobs become
+invalid on configuration changes. There is no durable direct queue.
+
+`web-push-native` encrypts a fixed `ping` (RFC 8291) and signs the request
+with VAPID (RFC 8292). TTL is 300 seconds and the HTTPS timeout is 15 seconds.
+The operator can test, remove and replace invalid subscriptions. Direct
+results do not count toward the proxy circuit breaker or success counter.
+See [setup and troubleshooting](../guide/unified-push.md).

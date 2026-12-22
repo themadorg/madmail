@@ -190,9 +190,7 @@ async fn handle_mxdeliv(
     for (rcpt, msg_id) in &outcome.delivered {
         st.app.quota.record_write(rcpt, body.len() as u64);
         st.app.events.notify_new_message(rcpt, msg_id);
-        if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
-            st.app.push.notify_inbound(rcpt);
-        }
+        st.app.notify_delivery(push_enabled, &mail_from, rcpt);
     }
     for (rcpt, _msg_id, err) in &outcome.failed {
         tracing::warn!(rcpt = %rcpt, error = %err, "mxdeliv: local delivery failed for recipient");

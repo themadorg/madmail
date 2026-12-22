@@ -73,12 +73,18 @@ Schema: [json-output.md](json-output.md#push).
 
 [Source: `crates/chatmail/src/ctl/push.rs`](https://github.com/themadorg/madmail/blob/main/crates/chatmail/src/ctl/push.rs)
 
+## Direct UnifiedPush
+
+For a compatible app that exports a Web Push subscription, use **Admin → Services → UnifiedPush**.
+Follow the [setup, delivery flow and troubleshooting guide](../unified-push.md).
+The CLI push mode and proxy controls below apply only to IMAP device tokens.
+
 ## Configure a push proxy
 
 Push starts off. In **Admin → Services → Push notifications**, select **Configure push proxy**.
 Enter a trusted Chatmail notifier URL such as `https://push.example.org/notify` and save.
 Clear the field and save to restore `https://notifications.delta.chat/notify`.
-The URL applies to **all devices**, including pending retries. Changing it does not enable push.
+The URL applies to **all IMAP tokens**, including pending retries. Changing it does not enable push.
 Use the adjacent switch to enable automatic mode, then apply the suggested reload for IMAP.
 
 For UnifiedPush, use a compatible client and distributor, plus a Web Push enabled

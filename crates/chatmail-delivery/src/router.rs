@@ -219,9 +219,7 @@ impl DeliveryContext {
             for (rcpt, msg_id) in &outcome.delivered {
                 self.state.quota.record_write(rcpt, data.len() as u64);
                 self.state.events.notify_new_message(rcpt, msg_id);
-                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
-                    self.state.push.notify_inbound(rcpt);
-                }
+                self.state.notify_delivery(push_enabled, mail_from, rcpt);
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {
@@ -361,9 +359,7 @@ impl DeliveryContext {
             for (rcpt, msg_id) in &outcome.delivered {
                 self.state.quota.record_write(rcpt, size);
                 self.state.events.notify_new_message(rcpt, msg_id);
-                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
-                    self.state.push.notify_inbound(rcpt);
-                }
+                self.state.notify_delivery(push_enabled, mail_from, rcpt);
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {
@@ -476,9 +472,7 @@ impl DeliveryContext {
             for (rcpt, msg_id) in &outcome.delivered {
                 self.state.quota.record_write(rcpt, data.len() as u64);
                 self.state.events.notify_new_message(rcpt, msg_id);
-                if push_enabled && !mail_from.eq_ignore_ascii_case(rcpt) {
-                    self.state.push.notify_inbound(rcpt);
-                }
+                self.state.notify_delivery(push_enabled, mail_from, rcpt);
             }
             if !outcome.failed.is_empty() {
                 for (rcpt, _msg_id, err) in &outcome.failed {

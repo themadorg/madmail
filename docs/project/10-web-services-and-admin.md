@@ -96,6 +96,15 @@ If the SPA is not embedded, the server returns a friendly placeholder page telli
 
 Self-contained deployment. One `scp` of the `madmail` binary + one restart gives you the full operator UI. No separate nginx + static hosting step.
 
+### Direct UnifiedPush
+
+Services → UnifiedPush configures a trusted push origin, creates a server signing
+key and manages mailbox subscriptions. The authenticated resource
+`/admin/services/unified_push` exposes the public key and mailbox list. The
+private subscription stays on the server after enrollment. Direct delivery is
+independent of the Chatmail proxy. See the [operator guide](../guide/unified-push.md)
+and [delivery design](../TDD/23-push-notifications.md).
+
 ### Operator webhooks
 
 Services → Operator webhooks manages the private receiver URL, optional signing

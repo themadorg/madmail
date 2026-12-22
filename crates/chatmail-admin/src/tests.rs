@@ -114,6 +114,74 @@ async fn p9_shadowsocks_configured_toggle() {
 }
 
 #[tokio::test]
+async fn unified_push_admin_is_independent_and_redacts_subscriptions() {
+    let (st, _dir) = test_state(
+        "secret-token-01234567890123456789012345678901",
+        AppConfig::default(),
+    )
+    .await;
+    let route = "/admin/services/unified_push";
+    let (_, initial) = resources::dispatch(&st, "GET", route, &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial.unwrap()["enabled"], false);
+    let (_, saved) = resources::dispatch(
+        &st,
+        "POST",
+        route,
+        &json!({
+            "action":"configure","origin":"https://push.example.org","contact":"ops@example.org"
+        }),
+    )
+    .await
+    .unwrap();
+    let saved = saved.unwrap();
+    let mailbox = "alice@example.org";
+    chatmail_db::passwords::create_user(&st.pool, mailbox, "test")
+        .await
+        .unwrap();
+    let (_, added) = resources::dispatch(
+        &st,
+        "POST",
+        route,
+        &json!({
+            "action":"add","mailbox":mailbox,"subscription":{
+                "endpoint":"https://push.example.org/private-endpoint",
+                "keys":{"auth":"AAAAAAAAAAAAAAAAAAAAAA","p256dh":saved["public_key"]}
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let added = added.unwrap();
+    assert_eq!(added["mailboxes"], json!([mailbox]));
+    for secret in [
+        "private-endpoint",
+        "AAAAAAAAAAAAAAAAAAAAAA",
+        "private_key",
+        "account_binding",
+    ] {
+        assert!(!added.to_string().contains(secret));
+    }
+    for (action, enabled) in [("enable", true), ("disable", false)] {
+        let (_, data) = resources::dispatch(&st, "POST", route, &json!({"action":action}))
+            .await
+            .unwrap();
+        assert_eq!(data.unwrap()["enabled"], enabled);
+        assert!(!chatmail_push::push_runtime_enabled(&st.pool).await.unwrap());
+    }
+    let (_, data) = resources::dispatch(
+        &st,
+        "POST",
+        route,
+        &json!({"action":"remove","mailbox":mailbox}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(data.unwrap()["mailboxes"], json!([]));
+}
+
+#[tokio::test]
 async fn push_proxy_configuration() {
     let (st, _dir) = test_state(
         "secret-token-01234567890123456789012345678901",
