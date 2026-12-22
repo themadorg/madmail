@@ -114,6 +114,54 @@ async fn p9_shadowsocks_configured_toggle() {
 }
 
 #[tokio::test]
+async fn push_proxy_configuration() {
+    let (st, _dir) = test_state(
+        "secret-token-01234567890123456789012345678901",
+        AppConfig::default(),
+    )
+    .await;
+    let route = "/admin/services/push";
+    for raw in [
+        "http://example.org",
+        "https://u:p@example.org",
+        "https://example.org/?secret",
+        "https://example.org/#fragment",
+        "bad",
+    ] {
+        assert_eq!(
+            resources::dispatch(
+                &st,
+                "POST",
+                route,
+                &json!({"action":"configure","notify_url":raw})
+            )
+            .await
+            .unwrap_err()
+            .0,
+            400
+        );
+    }
+    let custom = "https://push.example.org/notify";
+    for (raw, expected) in [(custom, custom), ("", chatmail_push::DEFAULT_NOTIFY_URL)] {
+        resources::dispatch(
+            &st,
+            "POST",
+            route,
+            &json!({"action":"configure","notify_url":raw}),
+        )
+        .await
+        .unwrap();
+        let data = resources::dispatch(&st, "GET", route, &json!({}))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(data["notify_url"], expected);
+        assert_eq!(data["mode"], "off");
+    }
+}
+
+#[tokio::test]
 async fn p9_push_service_toggle() {
     let (st, _dir) = test_state(
         "secret-token-01234567890123456789012345678901",

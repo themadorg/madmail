@@ -27,3 +27,24 @@ pub use store::{list_device_tokens, remove_device_token, upsert_device_token, DE
 
 /// Default HTTPS endpoint (Dovecot/chatmaild `notifier.py`).
 pub const DEFAULT_NOTIFY_URL: &str = "https://notifications.delta.chat/notify";
+
+/// Admin-selected Chatmail proxy. Device tokens never determine the destination.
+pub fn validate_notify_url(raw: &str) -> Option<String> {
+    if raw.len() > 2048
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['@', '\\'])
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.scheme() == "https" && url.has_host() && url.query().is_none() && url.fragment().is_none())
+        .then(|| url.to_string())
+}
+
+pub async fn notify_url(pool: &chatmail_db::DbPool) -> chatmail_types::Result<String> {
+    Ok(
+        chatmail_db::get_setting(pool, chatmail_db::settings_keys::PUSH_NOTIFY_URL)
+            .await?
+            .unwrap_or_else(|| DEFAULT_NOTIFY_URL.to_owned()),
+    )
+}

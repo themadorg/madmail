@@ -1,6 +1,6 @@
 # Push notifications (XDELTAPUSH)
 
-Delta Chat mobile wake-up via IMAP `SETMETADATA` device tokens and the central notification proxy at `https://notifications.delta.chat/notify`.
+Delta Chat mobile wake-up via IMAP `SETMETADATA` device tokens and a configurable notification proxy defaulting to `https://notifications.delta.chat/notify`.
 
 **Crate:** `crates/chatmail-push/` (`notifier`, `store`, `mode`, `enabled`, `stats`)  
 **IMAP:** `crates/chatmail-imap/` (`XDELTAPUSH`, `METADATA`, `/private/devicetoken`)  
@@ -20,7 +20,7 @@ Reference: Dovecot/chatmaild `notifier.py`, cmdeploy `XDELTAPUSH` capability.
    SETMETADATA INBOX (/private/devicetoken "openpgp:…")
    ```
 2. Token is stored in SQLite `push_tokens` (per user, multiple devices).
-3. On **inbound local delivery** (not self-sent), `AppState::notify_inbound_push()` queues one notification job per token.
+3. On **inbound local delivery** (not self-sent), `AppState::notify_inbound_push()` queues at most one pending job per mailbox and exact token. The reservation spans file creation, sending and backoff. Startup collapses duplicate queue files before launching workers.
 4. `PushNotifier` POSTs the **raw token string** as the HTTP body to the notify URL (no JSON, no mail content).
 5. HTTP **2xx** → success counter + reset consecutive-failure counter. **410 Gone** → remove stale token.
 
@@ -55,6 +55,7 @@ Content-Length: <len(token)>
 |-----|--------|---------|
 | `__PUSH_MODE__` | `auto`, `on`, `off` | **`off`** (seeded on install) |
 | `__PUSH_ENABLED__` | `true` / `false` | **`false`** by default; kept in sync for legacy admin builds |
+| `__PUSH_NOTIFY_URL__` | HTTPS Chatmail notifier | `https://notifications.delta.chat/notify` |
 
 ### Modes
 
@@ -78,6 +79,7 @@ When auto mode trips, the server logs an error and suggests `madmail push auto` 
 {
   "status": "enabled",
   "mode": "auto",
+  "notify_url": "https://notifications.delta.chat/notify",
   "successful_notifications": 42,
   "consecutive_failures": 0,
   "auto_disable_after": 5
@@ -92,7 +94,14 @@ When auto mode trips, the server logs an error and suggests `madmail push auto` 
 | `disable` / `off` | Mode **off** |
 | `auto` | Mode **auto** |
 
-Response includes `restart_required: true` (soft reload refreshes post-auth IMAP `XDELTAPUSH` advertisement).
+For proxy configuration send `{"action":"configure","notify_url":"https://push.example.org/notify"}`.
+An empty string restores the default. The response contains the effective `notify_url`.
+The settings bundle exposes `push_notify_url`. Credentials, query strings, fragments
+and redirects are disallowed. Each attempt checks mode and proxy again. Disabled
+push discards unsent jobs. Changing proxy affects all tokens, including queued jobs.
+The relay never decrypts tokens or calls a distributor directly. See the [operator guide](../guide/cli/push.md).
+
+A mode change response includes `restart_required: true` (soft reload refreshes post-auth IMAP `XDELTAPUSH` advertisement).
 
 ### Status / overview
 
@@ -106,8 +115,8 @@ Source: `external/madmail-admin-web/` (embedded via `chatmail-admin-web`).
 
 | Location | UI |
 |----------|-----|
-| Overview (`/`) | Push card at bottom — toggle, successful-notification count, `notifications.delta.chat` hint |
-| Services (`/services`) | Push row with same toggle and endpoint label |
+| Overview (`/`) | Push card at bottom — toggle, successful-notification count, proxy URL |
+| Services (`/services`) | Push row with same toggle, endpoint label and proxy configuration button |
 
 - **Default off** — card shows off hint; no `XDELTAPUSH` until enabled.
 - **Toggle on** → `POST /admin/services/push` with `action: "auto"` (circuit breaker).

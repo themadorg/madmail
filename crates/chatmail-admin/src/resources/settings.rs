@@ -100,6 +100,10 @@ pub async fn all_settings(st: &AdminState, method: &str) -> AdminResult {
         "push_enabled".into(),
         json!(get_toggle(pool, settings_keys::PUSH_ENABLED, false).await?),
     );
+    body.insert(
+        "push_notify_url".into(),
+        json!(chatmail_push::notify_url(pool).await.map_err(db_err)?),
+    );
     let push_mode = chatmail_push::push_mode(pool).await.map_err(db_err)?;
     body.insert("push_mode".into(), json!(push_mode.as_str()));
     body.insert("ss_enabled".into(), json!(ss_enabled));
