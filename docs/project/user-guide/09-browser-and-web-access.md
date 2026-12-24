@@ -1,24 +1,6 @@
 # Browser and Web Access
 
-Not everyone wants to use a full email client like Delta Chat or Thunderbird. Chatmail servers also offer ways for people to access their mail directly from a web browser.
-
-## The Classic Web Interface
-
-Most chatmail servers include a simple webmail-style interface. From here users can:
-
-- Read and send messages
-- Manage folders
-- Change basic settings
-
-The exact look depends on the server operator, but it is usually reachable at:
-
-```
-https://your-server/
-```
-
-or sometimes at a path like `/webmail` or `/mail`.
-
-This interface is convenient for occasional use or for people who don’t want to install anything.
+A Madmail server has public web pages for registration, invites, contact sharing and documentation. It has no built-in webmail: to read and send messages, use Delta Chat or another client that supports PGP encryption.
 
 ## WebIMAP / Web Access for Delta Chat Desktop
 
@@ -84,9 +66,7 @@ This is very useful when you run a public or community server — users can read
 
 ## When to Recommend Web Access
 
-- For users who are not comfortable installing apps
-- For quick checks on someone else’s computer
-- In situations where installing software is restricted (schools, workplaces, etc.)
+- For creating an account or reading the server's documentation
 - For the initial contact-sharing step before switching to Delta Chat
 
 Most regular users will still prefer Delta Chat on their phone and desktop for daily use.

@@ -1466,10 +1466,6 @@ fn every_page_declares_the_favicon_and_the_colour_mode_control() {
         if !path.ends_with(".html") {
             continue;
         }
-        // app.html is the web client's own page, with its own head and control.
-        if path == "app.html" {
-            continue;
-        }
         let file = crate::assets::WwwAssets::get(&path).expect("embedded page");
         let src = String::from_utf8_lossy(&file.data);
         assert!(
@@ -1703,15 +1699,9 @@ mod router_tour {
     }
 
     #[tokio::test]
-    async fn app_invite_template_and_catch_all() {
+    async fn invite_template_and_catch_all() {
         let site = site().await;
-        for uri in [
-            "/app",
-            "/inv/abc123",
-            "/index.html",
-            "/info.html",
-            "/security.html",
-        ] {
+        for uri in ["/inv/abc123", "/index.html", "/info.html", "/security.html"] {
             let (status, _, body) = site.get(uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert!(
@@ -1724,7 +1714,9 @@ mod router_tour {
             site.get("/nope.html").await.0,
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        assert_eq!(site.get("/no/such/asset").await.0, StatusCode::NOT_FOUND);
+        for uri in ["/no/such/asset", "/app", "/app.js"] {
+            assert_eq!(site.get(uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 
     #[tokio::test]
