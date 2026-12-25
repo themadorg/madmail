@@ -143,6 +143,7 @@ All frequently accessed data is loaded into memory at startup and kept consisten
 | **Push device tokens** | `PushNotifier::token_cache` (`DashMap`) | Hydrated + write-through | On `SETMETADATA` / 410 | Eliminates per-recipient SQLite reads & writes on group fan-out |
 | **FederationTracker**  | `Arc<FederationTracker>`           | In-memory increments     | Every 30s            | High-frequency updates |
 | **Message Counters**   | Atomic counters + struct           | In-memory                | Every 30s            | `sent`, `received`, push stats, etc. |
+| **Network bytes**      | `BandwidthTracker`                 | In-memory increments     | Every 30s (`flusher`) | Adds deltas; not loaded at boot |
 | **INBOX modseq**       | `EventBus` + `mailbox_modseq` DB   | In-memory + periodic     | Every 30s (`flusher`) | Monotonic change-ids for future CONDSTORE |
 | **Settings**           | DB source of truth                 | Per-request / hydrate    | On admin change      | Hot paths use `AppState` fields, not full settings RAM |
 

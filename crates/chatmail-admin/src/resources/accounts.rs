@@ -96,6 +96,11 @@ async fn delete_account_full(
         tracing::warn!(%username, error = %e, "admin delete: credentials removal failed");
     }
     st.app.auth.remove(username);
+    if let Err(e) =
+        chatmail_state::forget_user_bandwidth(&st.pool, &st.app.bandwidth, username).await
+    {
+        tracing::warn!(error = %e, "admin delete: bandwidth totals removal failed");
+    }
     chatmail_db::account_info::delete_quota_row(&st.pool, username)
         .await
         .map_err(db_err)?;

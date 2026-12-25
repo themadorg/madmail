@@ -2652,3 +2652,72 @@ mod resource_tour {
         assert!(msg.contains("without status"), "{msg}");
     }
 }
+
+#[tokio::test]
+async fn bandwidth_reports_site_and_accounts_without_waiting_for_a_flush() {
+    use chatmail_db::BandwidthCategory::{Federation, Imap};
+    let (st, _dir) = test_state(
+        "secret-token-01234567890123456789012345678901",
+        AppConfig::default(),
+    )
+    .await;
+    st.app.auth.insert("a@example.org", "hash");
+    st.app.auth.insert("b@example.org", "hash");
+    let bandwidth = &st.app.bandwidth;
+    bandwidth.record_out(Some("a@example.org"), Imap, 10);
+    bandwidth.record_out(Some("b@example.org"), Imap, 30);
+    bandwidth.record_in(None, Federation, 5);
+
+    // Repeating the query must not count anything twice.
+    for _ in 0..2 {
+        let (code, body) = resources::dispatch(&st, "GET", "/admin/bandwidth", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(code, 200);
+        let body = body.unwrap();
+        assert_eq!(body["bytes_out"], 40);
+        assert_eq!(body["bytes_in"], 5);
+        assert_eq!(body["by_category"]["imap"]["bytes_out"], 40);
+        assert_eq!(body["by_category"]["web"]["bytes_out"], 0);
+        assert_eq!(body["days"].as_array().unwrap().len(), 1);
+        assert_eq!(body["days"][0]["bytes_out"], 40);
+    }
+
+    let users = |body: serde_json::Value| {
+        let st = &st;
+        async move {
+            resources::dispatch(st, "GET", "/admin/bandwidth/users", &body)
+                .await
+                .map(|(_, b)| b.unwrap())
+        }
+    };
+    let top = users(json!({ "limit": 1 })).await.unwrap();
+    assert_eq!(top["total_users"], 2);
+    assert_eq!(top["users"].as_array().unwrap().len(), 1);
+    assert_eq!(top["users"][0]["username"], "b@example.org");
+    let one = users(json!({ "username": "A@example.org" })).await.unwrap();
+    assert_eq!(one["users"][0]["bytes_out"], 10);
+    let previous = users(json!({ "month": "previous" })).await.unwrap();
+    assert_eq!(previous["total_users"], 0);
+
+    for bad in [
+        json!({ "limit": 0 }),
+        json!({ "limit": 501 }),
+        json!({ "month": "2020-01" }),
+        json!({ "username": "" }),
+    ] {
+        assert_eq!(users(bad.clone()).await.unwrap_err().0, 400, "{bad}");
+    }
+    for days in [json!(0), json!(401), json!("30")] {
+        let err = resources::dispatch(&st, "GET", "/admin/bandwidth", &json!({ "days": days }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+    }
+    for resource in ["/admin/bandwidth", "/admin/bandwidth/users"] {
+        let err = resources::dispatch(&st, "POST", resource, &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 405);
+    }
+}

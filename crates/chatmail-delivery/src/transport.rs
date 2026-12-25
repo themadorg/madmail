@@ -15,6 +15,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use chatmail_auth::normalize_username;
+use chatmail_db::BandwidthCategory;
 use chatmail_state::TransportPolicy;
 use chatmail_types::is_ipv4_literal;
 use reqwest::Client;
@@ -58,6 +63,28 @@ enum FederationTarget {
 }
 
 pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> DeliveryOutcome {
+    let sent = Arc::new(AtomicU64::new(0));
+    let outcome = deliver_remote_counted(ctx, job, &sent).await;
+    // Charge the sender only if it is an account here: bounces have no sender, and relayed
+    // mail can name any address.
+    let sender = normalize_username(&job.mail_from)
+        .ok()
+        .filter(|user| ctx.state.auth.user_exists(user));
+    ctx.state.bandwidth.record_out(
+        sender.as_deref(),
+        BandwidthCategory::Federation,
+        sent.load(Ordering::Relaxed),
+    );
+    outcome
+}
+
+/// Adds message bytes to `sent` for every attempt that put them on the wire, so retries and
+/// fallbacks count each time.
+async fn deliver_remote_counted(
+    ctx: &DeliveryContext,
+    job: &OutboundJob,
+    sent: &Arc<AtomicU64>,
+) -> DeliveryOutcome {
     let domain = match job.rcpt_to.rsplit_once('@') {
         Some((_, d)) => d.to_string(),
         None => {
@@ -114,6 +141,7 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
             &job.mail_from,
             &all_rcpts,
             &signed,
+            sent,
         )
         .await;
     }
@@ -129,15 +157,32 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
         let data = std::sync::Arc::clone(&signed);
         let target_c = target.clone();
         let client_c = client.clone();
+        let sent_c = Arc::clone(sent);
         join_set.spawn(async move {
             let http_res = match &target_c {
                 FederationTarget::MxdelivUrl(url) => {
-                    try_mxdeliv_url(&client_c, url, &mail_from, &chunk_rcpts, &data, transports)
-                        .await
+                    try_mxdeliv_url(
+                        &client_c,
+                        url,
+                        &mail_from,
+                        &chunk_rcpts,
+                        &data,
+                        transports,
+                        &sent_c,
+                    )
+                    .await
                 }
                 FederationTarget::Host(host) => {
-                    try_mxdeliv_host(&client_c, host, &mail_from, &chunk_rcpts, &data, transports)
-                        .await
+                    try_mxdeliv_host(
+                        &client_c,
+                        host,
+                        &mail_from,
+                        &chunk_rcpts,
+                        &data,
+                        transports,
+                        &sent_c,
+                    )
+                    .await
                 }
             };
             (chunk_rcpts, http_res)
@@ -233,7 +278,7 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
             },
             data: (*signed).clone(),
         };
-        match crate::federation_smtp::deliver(&smtp_host, &chunk_job, &helo).await {
+        match crate::federation_smtp::deliver(&smtp_host, &chunk_job, &helo, sent).await {
             Ok(()) => {
                 delivered_count += rcpts.len();
                 record_success(ctx, &domain, "SMTP");
@@ -272,12 +317,13 @@ async fn deliver_domain_chunk(
     mail_from: &str,
     rcpts: &[String],
     signed: &[u8],
+    sent: &AtomicU64,
 ) -> DeliveryOutcome {
     let first_rcpt = rcpts.first().map(String::as_str).unwrap_or("");
     let http_error = match target {
         FederationTarget::MxdelivUrl(url) => {
             debug!(%url, rcpt = %first_rcpt, "federation: endpoint rewrite URL");
-            match try_mxdeliv_url(client, url, mail_from, rcpts, signed, transports).await {
+            match try_mxdeliv_url(client, url, mail_from, rcpts, signed, transports, sent).await {
                 Ok(method) => {
                     record_success(ctx, domain, method);
                     return DeliveryOutcome::Success;
@@ -287,7 +333,7 @@ async fn deliver_domain_chunk(
         }
         FederationTarget::Host(host) => {
             debug!(%host, rcpt = %first_rcpt, "federation: resolved host");
-            match try_mxdeliv_host(client, host, mail_from, rcpts, signed, transports).await {
+            match try_mxdeliv_host(client, host, mail_from, rcpts, signed, transports, sent).await {
                 Ok(method) => {
                     record_success(ctx, domain, method);
                     return DeliveryOutcome::Success;
@@ -340,7 +386,7 @@ async fn deliver_domain_chunk(
         },
         data: signed.to_vec(),
     };
-    match crate::federation_smtp::deliver(&smtp_host, &smtp_job, helo).await {
+    match crate::federation_smtp::deliver(&smtp_host, &smtp_job, helo, sent).await {
         Ok(()) => {
             record_success(ctx, domain, "SMTP");
             DeliveryOutcome::Success
@@ -400,6 +446,7 @@ async fn try_mxdeliv_host(
     rcpts: &[String],
     body: &[u8],
     policy: TransportPolicy,
+    sent: &AtomicU64,
 ) -> Result<&'static str, PostError> {
     if !policy.https && !policy.http {
         return Err(PostError {
@@ -412,7 +459,7 @@ async fn try_mxdeliv_host(
     let mut https_err: Option<PostError> = None;
     if policy.https {
         let https_url = format!("https://{host}/mxdeliv");
-        match post_mxdeliv(client, &https_url, mail_from, rcpts, body).await {
+        match post_mxdeliv(client, &https_url, mail_from, rcpts, body, sent).await {
             Ok(()) => return Ok("HTTPS"),
             Err(e) if e.permanent => return Err(e),
             Err(e) => {
@@ -434,7 +481,7 @@ async fn try_mxdeliv_host(
     }
 
     let http_url = format!("http://{host}/mxdeliv");
-    match post_mxdeliv(client, &http_url, mail_from, rcpts, body).await {
+    match post_mxdeliv(client, &http_url, mail_from, rcpts, body, sent).await {
         Ok(()) => Ok("HTTP"),
         Err(e2) => Err(PostError {
             reason: match https_err {
@@ -455,6 +502,7 @@ async fn try_mxdeliv_url(
     rcpts: &[String],
     body: &[u8],
     policy: TransportPolicy,
+    sent: &AtomicU64,
 ) -> Result<&'static str, PostError> {
     let https = url.starts_with("https://");
     if https && !policy.https {
@@ -466,7 +514,7 @@ async fn try_mxdeliv_url(
             });
         }
         let http_url = url.replacen("https://", "http://", 1);
-        return match post_mxdeliv(client, &http_url, mail_from, rcpts, body).await {
+        return match post_mxdeliv(client, &http_url, mail_from, rcpts, body, sent).await {
             Ok(()) => Ok("HTTP"),
             Err(e) => Err(PostError {
                 reason: format!("{HTTPS_BLOCKED}; http: {}", e.reason),
@@ -483,12 +531,12 @@ async fn try_mxdeliv_url(
         });
     }
 
-    match post_mxdeliv(client, url, mail_from, rcpts, body).await {
+    match post_mxdeliv(client, url, mail_from, rcpts, body, sent).await {
         Ok(()) => Ok(scheme_label(url)),
         Err(e) if e.permanent => Err(e),
         Err(e) if https && policy.http => {
             let http_url = url.replacen("https://", "http://", 1);
-            match post_mxdeliv(client, &http_url, mail_from, rcpts, body).await {
+            match post_mxdeliv(client, &http_url, mail_from, rcpts, body, sent).await {
                 Ok(()) => Ok("HTTP"),
                 Err(e2) => Err(PostError {
                     reason: format!("https: {}; http: {}", e.reason, e2.reason),
@@ -512,6 +560,7 @@ async fn post_mxdeliv(
     mail_from: &str,
     rcpts: &[String],
     body: &[u8],
+    sent: &AtomicU64,
 ) -> Result<(), PostError> {
     let scheme = scheme_label(url);
     let mut req = client.post(url).header("X-Mail-From", mail_from);
@@ -519,7 +568,12 @@ async fn post_mxdeliv(
     for rcpt in rcpts {
         req = req.header("X-Mail-To", rcpt);
     }
-    let res = req.body(body.to_vec()).send().await.map_err(|e| {
+    let res = req.body(body.to_vec()).send().await;
+    // Without a connection nothing was sent; any later error may follow a full upload.
+    if !matches!(&res, Err(e) if e.is_connect()) {
+        sent.fetch_add(body.len() as u64, Ordering::Relaxed);
+    }
+    let res = res.map_err(|e| {
         // A peer redirecting the POST onto plain HTTP while `http` is blocked is a
         // policy block, so it is permanent like the other transport policy failures.
         if is_cleartext_redirect_blocked(&e) {
@@ -1076,6 +1130,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_post_on_the_wire_counts_for_local_senders_only() {
+        let fed = BandwidthCategory::Federation;
+        let peer = http_peer(503).await;
+        let (ctx, _dir) = test_ctx(NO_SMTP).await;
+        ctx.state.auth.insert("a@example.org", "hash");
+        chatmail_db::set_endpoint_override(
+            &ctx.pool,
+            RCPT_DOMAIN,
+            &format!("http://{}/mxdeliv", peer.address()),
+            "test",
+        )
+        .await
+        .unwrap();
+        // A retry is sent again, so it counts again; bounces and unknown senders have no account.
+        for from in ["A@example.org", "a@example.org", "", "ghost@example.org"] {
+            let job =
+                OutboundJob::single(from.into(), format!("b@{RCPT_DOMAIN}"), b"test".to_vec());
+            deliver_remote(&ctx, &job).await;
+        }
+        assert_eq!(requests(&peer).await, 4);
+        let bandwidth = &ctx.state.bandwidth;
+        assert_eq!(bandwidth.pending_site(fed).bytes_out, 16);
+        assert_eq!(bandwidth.pending_user("a@example.org", fed).bytes_out, 8);
+        assert_eq!(
+            bandwidth.pending_user("ghost@example.org", fed).bytes_out,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_connections_count_no_bytes() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/mxdeliv");
+        let (_, ctx, _dir) = deliver_via(NO_SMTP, &url).await;
+        let n = ctx
+            .state
+            .bandwidth
+            .pending_site(BandwidthCategory::Federation);
+        assert_eq!(n.bytes_out, 0);
+    }
+
+    #[tokio::test]
     async fn large_domain_batch_chunks_at_64_and_reports_partial_failure() {
         // 130 recipients on one domain -> 3 HTTP POST chunks: 64 + 64 + 2.
         let rcpts: Vec<String> = (0..130).map(|i| format!("u{i}@{RCPT_DOMAIN}")).collect();
@@ -1108,6 +1207,14 @@ mod tests {
         counts.sort();
         assert_eq!(counts, vec![2, 64, 64]);
         assert_eq!(stats(&ctx_ok).success_http, 3);
+        assert_eq!(
+            ctx_ok
+                .state
+                .bandwidth
+                .pending_site(BandwidthCategory::Federation)
+                .bytes_out,
+            3 * job.data.len() as u64
+        );
 
         // 2. Chunk containing u64 fails 503 while the other two chunks succeed (64 + 2 = 66).
         let peer_part = MockServer::start().await;

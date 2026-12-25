@@ -10,7 +10,9 @@ This document specifies how **madmail-v2** measures, stores, exposes, and option
 - [17-data-models.md](17-data-models.md) — existing `message_stats`, `quotas`, `federation_server_stats`
 - [04-storage-layer.md](04-storage-layer.md) — maildir storage (disk quota, not network)
 
-**Status:** Design only — not yet implemented.
+**Status:** Phase 1 is implemented: mail and federation bytes are counted, stored and served
+by `/admin/bandwidth` and `/admin/bandwidth/users`. The admin web page, TURN and Iroh bytes,
+the NIC total, alerts and per-user limits are still planned.
 
 ---
 
@@ -24,7 +26,7 @@ VPS providers bill on **egress bandwidth** (often with monthly caps, e.g. 100 GB
 - use **TURN relay** for voice/video calls (UDP media on relay ports);
 - use **Iroh relay** for WebXDC realtime.
 
-Today madmail-v2 tracks **message counts** (`message_stats`), **disk usage** (`QuotaCache` / maildir scan), and **federation delivery counters** (`FederationTracker`), but **not network bytes**. The admin `/admin/status` endpoint reports IMAP connection counts and TURN relay **session count** (via `ss`), not bytes transferred.
+Before phase 1, madmail-v2 tracked **message counts** (`message_stats`), **disk usage** (`QuotaCache` / maildir scan), and **federation delivery counters** (`FederationTracker`), but **not network bytes**. The admin `/admin/status` endpoint reports IMAP connection counts and TURN relay **session count** (via `ss`), not bytes transferred.
 
 **Success criteria:**
 
@@ -37,16 +39,16 @@ Today madmail-v2 tracks **message counts** (`message_stats`), **disk usage** (`Q
 
 ## What consumes bandwidth (and what is measured today)
 
-| Traffic source | Typical volume | Per-user attribution | Currently tracked |
+| Traffic source | Typical volume | Per-user attribution | Bytes counted |
 |----------------|------------------|----------------------|-------------------|
-| **IMAP FETCH** (download mail/attachments) | High for heavy file users | Yes (authenticated user) | No |
-| **IMAP APPEND** (upload mail/attachments) | High | Yes | No |
-| **SMTP inbound** (remote servers → local) | Medium | Partial (local rcpt) | Message count only |
-| **SMTP submission** (clients sending) | Medium | Yes (AUTH user) | Message count only |
-| **Federation HTTP** (`/mxdeliv`, outbound delivery) | Medium | Yes (rcpt / sender) | Success/fail counts only |
+| **IMAP FETCH** (download mail/attachments) | High for heavy file users | Yes (authenticated user) | Yes |
+| **IMAP APPEND** (upload mail/attachments) | High | Yes | Yes |
+| **SMTP inbound** (remote servers → local) | Medium | Site only | Yes |
+| **SMTP submission** (clients sending) | Medium | Yes (AUTH user) | Yes |
+| **Federation HTTP** (`/mxdeliv`, outbound delivery) | Medium | Outbound: local sender. Inbound: site only | Yes |
 | **TURN relay** (voice/video calls) | **Very high** | Hard (see [TURN attribution](#turn-and-iroh-attribution)) | Relay **count** only |
 | **Iroh relay** (WebXDC realtime) | Medium–high | Hard | Enabled/disabled only |
-| **WebIMAP / WebSMTP** | Same as IMAP/SMTP | Yes | No |
+| **WebIMAP / WebSMTP** | Same as IMAP/SMTP | Yes | Yes (message bodies) |
 
 ### Storage quota ≠ bandwidth
 
@@ -88,12 +90,12 @@ flowchart TB
 
     subgraph runtime [Runtime layer — chatmail-state]
         BT[BandwidthTracker]
-        BT --> RAM[(DashMap + AtomicU64)]
+        BT --> RAM[(in-memory counts)]
     end
 
     subgraph persist [Persistence — chatmail-db]
-        CUR[bandwidth_counters]
-        BUCK[bandwidth_buckets]
+        SITE[bandwidth_site_daily]
+        USERS[bandwidth_user_monthly]
     end
 
     subgraph expose [Admin]
@@ -102,155 +104,92 @@ flowchart TB
     end
 
     hooks --> BT
-    RAM -->|flush every 30s| CUR
-    CUR -->|rollup hourly| BUCK
-    API --> CUR
-    API --> BUCK
+    RAM -->|flush every 30s| SITE
+    RAM -->|flush every 30s| USERS
+    API --> SITE
+    API --> USERS
     UI --> API
 ```
 
-Lifecycle (mirrors `message_stats` and `FederationTracker`):
-
-1. **Hot path** — `BandwidthTracker::record(...)`; atomic adds only, no DB I/O.
-2. **Warm path** — flush to DB every 30s (extend existing flusher in `chatmail-state/src/flusher.rs` or parallel task).
-3. **Cold path** — hourly rollup into time buckets for graphs (`chatmail-tasks` scheduler).
-4. **Admin API** — query totals, time series, top users.
-5. **Admin UI** — charts in embedded admin-web SPA (`context/madmail/admin-web`).
+TURN and Iroh hooks are planned; the rest is implemented.
 
 ---
 
 ## Traffic categories
 
-Fixed category enum so graphs are comparable across releases:
+A category says what the traffic was for. Direction is separate, seen from the server:
+**`bytes_out`** is what it sent (what providers usually bill), **`bytes_in`** what it received.
 
-| Category | Description |
-|----------|-------------|
-| `mail_imap_in` | Bytes received from clients on IMAP (APPEND, literal upload) |
-| `mail_imap_out` | Bytes sent to clients on IMAP (FETCH body) |
-| `mail_smtp_in` | Bytes received on SMTP DATA (inbound + submission) |
-| `mail_smtp_out` | Bytes sent on SMTP (if applicable; mostly inbound server role) |
-| `federation_in` | Bytes received on `/mxdeliv` and similar ingress |
-| `federation_out` | Bytes sent on outbound federation HTTP POST |
-| `turn_relay` | TURN relay media (UDP, typically egress-heavy) |
-| `iroh_relay` | Iroh relay traffic |
-| `www_other` | WebIMAP, WebSMTP, other HTTP |
-| `nic_total` | Optional: raw NIC `tx/rx` for reconciliation |
+| Category | Counts | Status |
+|----------|--------|--------|
+| `imap` | Message bytes in `FETCH` responses out, `APPEND` messages in. Includes IMAP over the WebSocket bridge | Implemented |
+| `smtp` | Messages submitted by local users | Implemented |
+| `federation` | Mail between servers: `/mxdeliv` and SMTP, both directions | Implemented |
+| `web` | Messages read over WebIMAP and sent over WebSMTP | Implemented |
+| `turn_relay`, `iroh_relay`, `nic_total` | See below | Planned |
 
-**Direction:** from the **VPS perspective**:
+Counting rules:
 
-- **`bytes_out`** — sent to clients or remote servers (what providers usually bill).
-- **`bytes_in`** — received from clients or remote servers.
+- **Message payload only.** TLS, TCP and HTTP overhead, other protocol commands, web pages and
+  downloads are not counted, so totals are lower than the provider's figure.
+- **Every transfer counts.** Downloading a message twice, or retrying a federation delivery,
+  counts twice. An attempt that never got a connection counts nothing.
+- **Partial downloads count** for what was sent before the client disconnected. Rejected
+  messages count once fully received; a message refused for its size does not.
+- **Inbound server-to-server mail counts for the site only.** It arrives once however many
+  local recipients it has, and none of them caused it.
+- **Outbound federation is charged to the sender** when that is an account here. Bounces count
+  for the site only. With `allow_inbound_remote_rcpt` on, relayed mail can name a local account
+  as sender, so do not base enforcement on this number for such a server.
+
+Per-user numbers therefore never add up to more than the site total.
 
 ---
 
 ## Data model
 
-Schema source of truth (when implemented): `crates/chatmail-db/migrations/`.
+Migration `20240901000000_bandwidth.sql`, module `crates/chatmail-db/src/bandwidth.rs`.
 
-### `bandwidth_counters`
+| Table | Key | Values | Kept |
+|-------|-----|--------|------|
+| `bandwidth_site_daily` | `day` (`YYYY-MM-DD`), `category` | `bytes_in`, `bytes_out` | 400 days |
+| `bandwidth_user_monthly` | `month` (`YYYY-MM`), `username`, `category` | `bytes_in`, `bytes_out` | Current and previous month |
 
-Rolling totals for the **current billing period** (calendar month UTC by default):
+All periods are UTC calendar periods.
 
-| Column | Type | Notes |
-|--------|------|-------|
-| `username` | TEXT | Empty string `''` = site total for that category |
-| `category` | TEXT | See [Traffic categories](#traffic-categories) |
-| `period_start` | INTEGER | Unix timestamp of period start (e.g. 1st of month 00:00 UTC) |
-| `bytes_in` | INTEGER | Cumulative |
-| `bytes_out` | INTEGER | Cumulative |
-| **PK** | | `(username, category, period_start)` |
-
-Same flush pattern as `message_stats`: atomics in RAM → `INSERT … ON CONFLICT DO UPDATE` every 30s.
-
-### `bandwidth_buckets`
-
-Time series for graphs:
-
-| Column | Type | Notes |
-|--------|------|-------|
-| `bucket_start` | INTEGER | Unix timestamp, truncated to hour (or 15 min) |
-| `username` | TEXT | `''` for site totals |
-| `category` | TEXT | |
-| `bytes_in` | INTEGER | Delta for that bucket |
-| `bytes_out` | INTEGER | Delta for that bucket |
-| **PK** | | `(bucket_start, username, category)` |
-
-**Retention (configurable):** e.g. hourly buckets 90 days; daily rollups 2 years (rollup job merges old hourly rows).
-
-### Settings keys
-
-Add to `settings_keys` / `settings` table:
-
-| Key | Purpose |
-|-----|---------|
-| `__BANDWIDTH_MONTHLY_CAP__` | Site alert threshold in bytes (default e.g. 100 GiB) |
-| `__BANDWIDTH_USER_CAP__` | Optional default per-user monthly cap |
-| `__BANDWIDTH_BILLING_DAY__` | Optional billing anchor (default: 1 = calendar month) |
-
-Per-user overrides: new `bandwidth_limits` table or extend `quotas` with a **separate** `max_bandwidth` column (keep network limits distinct from `max_storage`).
-
-Update [17-data-models.md](17-data-models.md) when migrations land.
+**Why not daily rows per user:** they would record on which days each account was active, which
+the No-Log policy avoids. A month is enough to find who drives the cost. Deleting an account
+deletes its rows.
 
 ---
 
 ## Runtime component: `BandwidthTracker`
 
-New module: `crates/chatmail-state/src/bandwidth.rs`, wired into `AppState` alongside `quota` and `federation_tracker`.
+`crates/chatmail-state/src/bandwidth.rs`, held by `AppState` as `bandwidth`.
 
-Conceptual API:
-
-```rust
-pub enum BandwidthCategory { MailImapIn, MailImapOut, /* … */ }
-
-pub struct BandwidthEvent {
-    pub category: BandwidthCategory,
-    pub user: Option<String>,  // None → site-only bucket
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-}
-
-impl BandwidthTracker {
-    pub fn record(&self, event: BandwidthEvent);
-    pub fn snapshot_site(&self) -> SiteBandwidthSnapshot;
-    pub fn snapshot_top_users(&self, category: BandwidthCategory, limit: usize) -> Vec<(String, u64)>;
-    pub async fn hydrate(pool: &DbPool) -> Result<()>;
-    pub async fn flush(pool: &DbPool) -> Result<()>;
-}
-```
-
-**Hydrate** on boot from `bandwidth_counters` for the active period. **Flush** on the existing 30s interval (see `chatmail-state/src/flusher.rs`).
-
-Hourly rollup (new job in `chatmail-tasks`):
-
-- Compute delta since last bucket timestamp.
-- Upsert `bandwidth_buckets`.
-- Optionally aggregate to daily rows for long-term retention.
+- **Hot path:** `record_in` / `record_out` add to memory only. `SentBytes` adds up one `FETCH`
+  and records on drop, so an aborted download is still counted.
+- **Flush:** the state flusher writes the bytes counted since the last flush every 30 s, and on
+  shutdown, in one transaction. A failed flush keeps them in memory for the next one. Nothing
+  is loaded at boot. A crash loses at most the last 30 s. Flushes run one at a time, so an
+  admin query never reads totals while an earlier flush is still being written.
+- **Memory:** an account uses memory only between its traffic and the next flush. Names come
+  only from authenticated or existing accounts, so remote peers cannot grow the map.
+- **Pruning:** the flusher removes expired rows at start and once per UTC day.
 
 ---
 
 ## Instrumentation hook points
 
-### Mail — high value, straightforward per-user attribution
+### Mail (implemented)
 
-| Location | What to count | User key |
-|----------|---------------|----------|
-| `crates/chatmail-smtp/src/session.rs` — `ingest_data` | `data.len()` on accept | AUTH user (submission) or local rcpt (inbound) |
-| `crates/chatmail-imap/src/session.rs` — `handle_fetch` | `body.len()` sent to client | Authenticated user |
-| `crates/chatmail-imap/src/session.rs` — `handle_append` | `literal.len()` read from client | Authenticated user |
-| `crates/chatmail-fed/src/mxdeliv.rs` | POST body size | Local rcpt |
-| `crates/chatmail-delivery/src/transport.rs` | Outbound HTTP POST body | Local sender from job |
-| `crates/chatmail-www` — WebIMAP / WebSMTP | Same as IMAP/SMTP equivalents | Authenticated user |
-
-Call site pattern:
-
-```rust
-self.ctx.bandwidth.record(BandwidthEvent {
-    category: BandwidthCategory::MailImapOut,
-    user: Some(user.to_string()),
-    bytes_in: 0,
-    bytes_out: body.len() as u64,
-});
-```
+| Location | What is counted | User |
+|----------|-----------------|------|
+| `chatmail-imap` `session.rs`: `handle_fetch`, `handle_append` | Body, partial body or headers sent; uploaded literal | Authenticated user |
+| `chatmail-smtp` `session.rs`: `ingest_payload` | `DATA` payload | AUTH user on submission, none on port 25 |
+| `chatmail-fed` `mxdeliv.rs`: `mxdeliv_handler` | POST body | None |
+| `chatmail-delivery` `transport.rs`: `deliver_remote` | Body of each HTTP POST or SMTP `DATA` | Local sender |
+| `chatmail-www`: `build_detail`, `websmtp_deliver` | Message read, message sent | Authenticated user |
 
 ### TURN and Iroh attribution
 
@@ -292,64 +231,61 @@ Periodic read of `/sys/class/net/{iface}/statistics/{tx,rx}_bytes` (default inte
 
 ## Admin API
 
-New resources in `crates/chatmail-admin/src/resources/` (add to `dispatch` in `mod.rs`). Follow [09-admin-api.md](09-admin-api.md) envelope and auth.
+Both resources flush first, so the answer is current. Parameters go in the request `body` of
+the [admin envelope](09-admin-api.md).
 
-| Resource | Methods | Response |
-|----------|---------|----------|
-| `/admin/bandwidth` | GET | Site totals by category for current period; `%` of configured cap |
-| `/admin/bandwidth/timeseries` | GET | Query: `from`, `to`, `granularity=hour\|day`, optional `category`, `username` → array of `{ bucket_start, bytes_in, bytes_out }` |
-| `/admin/bandwidth/users` | GET | Query: `period`, `limit`, `sort=bytes_out` → top consumers with per-category breakdown |
-| `/admin/bandwidth/limits` | GET, PUT | Global and default per-user caps |
+| Resource | Method | Body |
+|----------|--------|------|
+| `/admin/bandwidth` | GET | `days` (1 to 400, default 30) |
+| `/admin/bandwidth/users` | GET | `month` (`current` or `previous`), `limit` (1 to 500, default 50), `username` |
 
-**Example — site summary (`GET /admin/bandwidth`):**
+`GET /admin/bandwidth`: the top-level totals are the current month; `days` is the series for a
+graph. Days without traffic are left out.
 
 ```json
 {
-  "period_start": 1746057600,
-  "bytes_out_total": 87432109876,
-  "bytes_in_total": 12345678901,
-  "monthly_cap_bytes": 107374182400,
-  "percent_used": 81.4,
+  "month": "2027-01",
+  "bytes_in": 12345678901,
+  "bytes_out": 87432109876,
   "by_category": {
-    "turn_relay": { "bytes_out": 61000000000, "bytes_in": 8000000000 },
-    "mail_imap_out": { "bytes_out": 24000000000, "bytes_in": 2000000000 },
-    "federation_out": { "bytes_out": 5000000000, "bytes_in": 500000000 }
-  }
+    "imap": { "bytes_in": 2000000000, "bytes_out": 82432109876 },
+    "smtp": { "bytes_in": 3000000000, "bytes_out": 0 },
+    "federation": { "bytes_in": 7345678901, "bytes_out": 5000000000 },
+    "web": { "bytes_in": 0, "bytes_out": 0 }
+  },
+  "since": "2026-12-17",
+  "days": [
+    { "day": "2027-01-15", "bytes_in": 5, "bytes_out": 40, "by_category": { } }
+  ]
 }
 ```
 
-**Extend `/admin/status`** with a lightweight summary block:
+`GET /admin/bandwidth/users`: highest `bytes_in + bytes_out` first. `total_users` counts every
+account with traffic that month, not only those returned.
 
 ```json
-"bandwidth": {
-  "month_bytes_out": 87432109876,
-  "month_limit_bytes": 107374182400,
-  "percent_used": 81.4,
-  "top_category": "turn_relay"
+{
+  "month": "2027-01",
+  "users": [
+    { "username": "alice@example.org", "bytes_in": 5, "bytes_out": 40, "by_category": { } }
+  ],
+  "total_users": 1
 }
 ```
 
-Catalogue row for [09-admin-api.md](09-admin-api.md):
-
-| Resource | Methods | Status |
-|----------|---------|--------|
-| `/admin/bandwidth` | GET | *Planned* |
-| `/admin/bandwidth/timeseries` | GET | *Planned* |
-| `/admin/bandwidth/users` | GET | *Planned* |
-| `/admin/bandwidth/limits` | GET, PUT | *Planned* |
+Planned: a site cap and per-user limits, and a summary block in `/admin/status`.
 
 ---
 
 ## Admin Web UI
 
-Built in `context/madmail/admin-web` (embedded via `crates/chatmail-admin-web`), same as existing dashboard.
+Planned. Built in the `madmail-admin-web` repository (`external/madmail-admin-web`, embedded via `crates/chatmail-admin-web`).
 
 | Page / widget | Content |
 |---------------|---------|
 | **Dashboard widget** | Month usage bar vs cap; sparkline last 7 days |
 | **Bandwidth overview** | Stacked area chart by category (mail / TURN / iroh / federation) |
-| **Per-user table** | Sortable: user, total `bytes_out`, breakdown by category, % of site |
-| **User detail** | Drill-down time series |
+| **Per-user table** | Sortable: user, month total, breakdown by category, % of site |
 | **Alerts** | Banner when usage > 80% of cap; link to top users |
 
 Data source: admin JSON API only (no client-side aggregation of raw logs). Chart library: match existing admin-web stack (or Chart.js / uPlot).
@@ -361,7 +297,7 @@ Data source: admin JSON API only (no client-side aggregation of raw logs). Chart
 Extend `crates/chatmail-metrics` with counter vec:
 
 ```text
-chatmail_bandwidth_bytes_total{category="mail_imap_out", direction="out"}
+chatmail_bandwidth_bytes_total{category="imap", direction="out"}
 ```
 
 Operators with Grafana can scrape `/metrics` in parallel with the admin UI. Admin graphs remain on the JSON API for deployments without Prometheus.
@@ -389,8 +325,8 @@ Bandwidth caps are **orthogonal** to storage quota (`max_storage`).
 | Phase | Scope | Operator value |
 |-------|--------|----------------|
 | **0 — ops (no code)** | `vnstat`, provider graphs, `ss -unap` on TURN ports | Confirm TURN vs mail split before building |
-| **1 — mail bytes** | SMTP/IMAP/federation hooks + `bandwidth_counters` + admin table API | Identify file-heavy users |
-| **2 — graphs** | `bandwidth_buckets` + admin-web charts | Trend visibility |
+| **1 — mail bytes** (done) | SMTP/IMAP/federation/web hooks, both tables, admin API | Identify file-heavy users |
+| **2 — graphs** | Admin-web charts and per-user table | Trend visibility |
 | **3 — TURN total** | Allocation hooks or port-range byte counter | Explain call-driven spikes |
 | **4 — TURN per-user** | METADATA → allocation correlation | Target call abusers |
 | **5 — limits & alerts** | Caps, notifications, optional enforcement | Prevent provider suspension |
@@ -399,12 +335,13 @@ Phase **1 + 3** usually explains most of an unexpected 100 GB/month bill on a ma
 
 ---
 
-## Design decisions (resolve before coding)
+## Design decisions
 
-1. **Billing period** — Calendar month UTC (matches most VPS invoices) vs rolling 30 days.
-2. **TLS/TCP overhead** — Payload-only on hot path initially; `nic_total` for reconciliation.
-3. **Double counting** — Document clearly in UI; do not deduplicate across protocols for egress totals.
-4. **Big files** — On chatmail, attachments travel over IMAP/SMTP; separate blob/CDN hosting would bypass the server (out of scope unless exchanger/pull URLs dominate).
+1. **Billing period** — calendar month UTC, which matches most VPS invoices.
+2. **TLS/TCP overhead** — payload only; `nic_total` is planned for reconciliation.
+3. **Double counting** — every transfer counts; no deduplication across protocols.
+4. **Per-user detail** — monthly only, for privacy.
+5. **Big files** — attachments travel over IMAP/SMTP. Files hosted elsewhere bypass the server.
 
 ---
 
@@ -412,8 +349,9 @@ Phase **1 + 3** usually explains most of an unexpected 100 GB/month bill on a ma
 
 | Area | Path |
 |------|------|
-| Message count pattern | `crates/chatmail-db/src/message_stats.rs` |
-| Federation flush pattern | `crates/chatmail-state/src/flusher.rs`, `tracker.rs` |
+| Storage and queries | `crates/chatmail-db/src/bandwidth.rs` |
+| Counters and flush | `crates/chatmail-state/src/bandwidth.rs`, `flusher.rs` |
+| Admin resources | `crates/chatmail-admin/src/resources/bandwidth.rs` |
 | Disk quota (not bandwidth) | `crates/chatmail-state/src/quota.rs` |
 | Admin dispatch | `crates/chatmail-admin/src/resources/mod.rs` |
 | Admin status (connections) | `crates/chatmail-admin/src/resources/status_storage.rs` |
@@ -423,7 +361,7 @@ Phase **1 + 3** usually explains most of an unexpected 100 GB/month bill on a ma
 | SMTP DATA ingest | `crates/chatmail-smtp/src/session.rs` |
 | Migrations | `crates/chatmail-db/migrations/` |
 | Scheduled jobs | `crates/chatmail-tasks/` |
-| Admin Web embed | `crates/chatmail-admin-web/`, `context/madmail/admin-web` |
+| Admin Web embed | `crates/chatmail-admin-web/`, `external/madmail-admin-web` |
 
 ---
 
@@ -439,7 +377,7 @@ That turns an opaque VPS suspension into actionable policy: cap TURN, warn heavy
 
 ## Related RFCs
 
-Bandwidth counters will attach to these protocol layers. Spec only until implemented — offline copies: [`RFC/README.md`](RFC/README.md).
+Bandwidth counters attach to these protocol layers. Offline copies: [`RFC/README.md`](RFC/README.md).
 
 | RFC | Topic | Local file |
 |-----|-------|------------|
