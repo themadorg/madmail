@@ -35,14 +35,12 @@ fn validate_token(token: &str) -> Result<()> {
 pub async fn upsert_device_token(pool: &DbPool, username: &str, token: &str) -> Result<()> {
     validate_token(token)?;
     let now = now_secs();
-    db_execute!(
-        pool,
-        "INSERT INTO push_tokens (username, device_token, updated_at) VALUES (?, ?, ?)
+    let sql = format!(
+        "INSERT INTO push_tokens (username, device_token, updated_at) VALUES (?, ?, {})
          ON CONFLICT(username, device_token) DO UPDATE SET updated_at = excluded.updated_at",
-        username,
-        token,
-        now
-    )?;
+        pool.unix_timestamp_param()
+    );
+    db_execute!(pool, &sql, username, token, now)?;
     prune_stale_tokens(pool, username).await?;
     Ok(())
 }
@@ -50,25 +48,22 @@ pub async fn upsert_device_token(pool: &DbPool, username: &str, token: &str) -> 
 /// List non-expired device tokens for `username` (space-join for GETMETADATA).
 pub async fn list_device_tokens(pool: &DbPool, username: &str) -> Result<Vec<String>> {
     let cutoff = now_secs() - TOKEN_MAX_AGE_SECS;
-    let rows: Vec<(String,)> = db_fetch_all!(
-        pool,
-        (String,),
-        "SELECT device_token FROM push_tokens WHERE username = ? AND updated_at >= ? ORDER BY updated_at",
-        username,
-        cutoff
-    )?;
+    let sql = format!(
+        "SELECT device_token FROM push_tokens WHERE username = ? AND updated_at >= {} ORDER BY updated_at",
+        pool.unix_timestamp_param()
+    );
+    let rows: Vec<(String,)> = db_fetch_all!(pool, (String,), &sql, username, cutoff)?;
     Ok(rows.into_iter().map(|(token,)| token).collect())
 }
 
 /// Bulk-load all non-expired `(username, device_token)` rows for boot hydration.
 pub async fn list_all_device_tokens(pool: &DbPool) -> Result<Vec<(String, String)>> {
     let cutoff = now_secs() - TOKEN_MAX_AGE_SECS;
-    let rows: Vec<(String, String)> = db_fetch_all!(
-        pool,
-        (String, String),
-        "SELECT username, device_token FROM push_tokens WHERE updated_at >= ? ORDER BY updated_at",
-        cutoff
-    )?;
+    let sql = format!(
+        "SELECT username, device_token FROM push_tokens WHERE updated_at >= {} ORDER BY updated_at",
+        pool.unix_timestamp_param()
+    );
+    let rows: Vec<(String, String)> = db_fetch_all!(pool, (String, String), &sql, cutoff)?;
     Ok(rows)
 }
 
@@ -85,12 +80,11 @@ pub async fn remove_device_token(pool: &DbPool, username: &str, token: &str) -> 
 
 async fn prune_stale_tokens(pool: &DbPool, username: &str) -> Result<()> {
     let cutoff = now_secs() - TOKEN_MAX_AGE_SECS;
-    db_execute!(
-        pool,
-        "DELETE FROM push_tokens WHERE username = ? AND updated_at < ?",
-        username,
-        cutoff
-    )?;
+    let sql = format!(
+        "DELETE FROM push_tokens WHERE username = ? AND updated_at < {}",
+        pool.unix_timestamp_param()
+    );
+    db_execute!(pool, &sql, username, cutoff)?;
     Ok(())
 }
 
