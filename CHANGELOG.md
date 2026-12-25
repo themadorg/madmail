@@ -1,3 +1,9 @@
+# [2.49.4](https://github.com/themadorg/madmail/compare/v2.49.3-unstable...v2.49.4-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* keep one pending push notification per address and token ([36fd9fa](https://github.com/themadorg/madmail/commit/36fd9fa97df364d1c7977d291d2673017c812ef4)), [#288](https://github.com/themadorg/madmail/issues/288)
+
 # [2.49.3](https://github.com/themadorg/madmail/compare/v2.49.2-unstable...v2.49.3-unstable) (2026-12-22)
 
 ### Bug Fixes
