@@ -48,16 +48,14 @@ madmail html-serve embedded
 # Windows: same command with --config / --state-dir as above
 ```
 
-Then apply the config:
+Then restart the service so it reads the new `www_dir` (`madmail reload` does not re-read the config file):
 
 ```bash
 # Linux
-sudo madmail reload
-# or: sudo systemctl reload madmail / restart madmail
+sudo systemctl restart madmail
 
 # Windows
 Restart-Service Madmail
-# or: madmail … reload  (then restart service if routes did not remount)
 ```
 
 Make sure the directory is readable by the account the service runs as:
@@ -74,7 +72,19 @@ Make sure the directory is readable by the account the service runs as:
 1. Create a directory (e.g. `/var/lib/madmail/www`).
 2. Export defaults: `sudo madmail html-export /var/lib/madmail/www`
 3. Edit the files you care about.
-4. `sudo madmail html-serve /var/lib/madmail/www` then `sudo madmail reload` (or restart the unit).
+4. `sudo madmail html-serve /var/lib/madmail/www` then `sudo systemctl restart madmail`.
+
+### Docker
+
+Commands run inside the container, so use container paths. Export to `/var/lib/madmail/www`, which is on the state volume: other paths are read-only under the Compose setup or lost when the container is recreated. `html-serve` needs `/etc/madmail` mounted writable.
+
+```bash
+docker compose exec madmail madmail html-export /var/lib/madmail/www
+docker compose exec madmail madmail html-serve /var/lib/madmail/www
+docker compose restart madmail
+```
+
+Edit the files on the host under the state directory (`/var/lib/madmail/www` by default). For `docker run` with a read-only config mount, see [Custom HTML pages in Docker](../../guide/docker.md#custom-html-pages).
 
 ### Windows
 
@@ -138,7 +148,7 @@ This built-in guide matches the running server version and lists which files you
 
 ## Updating After Changes
 
-After **content** edits under an existing `www_dir`, the server re-reads HTML from disk; a full restart is rarely required. After **`html-serve`** (changing the path or switching to `embedded`), run **`madmail reload`** and/or restart the service (`systemctl restart madmail` / `Restart-Service Madmail`).
+After **content** edits under an existing `www_dir`, the server re-reads HTML from disk; a full restart is rarely required. After **`html-serve`** (changing the path or switching to `embedded`), restart the service (`systemctl restart madmail` / `Restart-Service Madmail` / `docker restart madmail`); `madmail reload` does not re-read the config file.
 
 Users may need a hard refresh (Ctrl+Shift+R or Cmd+Shift+R) in the browser to see updated static assets.
 

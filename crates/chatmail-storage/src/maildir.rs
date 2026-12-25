@@ -16,14 +16,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chatmail_types::{ChatmailError, Result};
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 
 use crate::body_cache::BodyCache;
 use crate::cas::ContentStore;
-use crate::fsync_batch::FsyncCoordinator;
+use crate::fsync_batch::{probe_single_journal_fs, FsyncCoordinator};
 use crate::maildir_cache::MaildirListCache;
 use crate::storage_policy::StoragePolicy;
 use crate::uidlist::UidListStore;
@@ -45,7 +46,17 @@ struct MailboxStoreInner {
     uidlist: UidListStore,
     fsync: FsyncCoordinator,
     content_store: ContentStore,
+    inbox_paths: DashMap<String, Arc<MaildirPaths>>,
+    initialized_inboxes: DashSet<String>,
     initialized_dirs: DashSet<(String, String)>,
+    stage_dir_initialized: AtomicBool,
+}
+
+impl Drop for MailboxStoreInner {
+    fn drop(&mut self) {
+        self.uidlist.flush_all_blocking();
+        self.fsync.flush_pending_blocking();
+    }
 }
 
 /// On-disk maildir access with listing cache, fsync policy, and optional CAS dedup.
@@ -63,6 +74,7 @@ impl MailboxStore {
     pub fn with_policy(state_dir: impl Into<PathBuf>, policy: StoragePolicy) -> Self {
         let state_dir = state_dir.into();
         let fsync_mode = policy.fsync_mode;
+        let single_journal = probe_single_journal_fs(&state_dir);
         Self {
             state_dir: state_dir.clone(),
             inner: Arc::new(MailboxStoreInner {
@@ -70,9 +82,12 @@ impl MailboxStore {
                 list_cache: MaildirListCache::default(),
                 body_cache: BodyCache::default(),
                 uidlist: UidListStore::default(),
-                fsync: FsyncCoordinator::new(fsync_mode),
+                fsync: FsyncCoordinator::with_single_journal(fsync_mode, single_journal),
                 content_store: ContentStore::new(&state_dir),
+                inbox_paths: DashMap::new(),
+                initialized_inboxes: DashSet::new(),
                 initialized_dirs: DashSet::new(),
+                stage_dir_initialized: AtomicBool::new(false),
             }),
         }
     }
@@ -102,7 +117,7 @@ impl MailboxStore {
         self.inner.uidlist.uid_validity()
     }
 
-    pub(crate) fn fsync(&self) -> &FsyncCoordinator {
+    pub fn fsync(&self) -> &FsyncCoordinator {
         &self.inner.fsync
     }
 
@@ -114,13 +129,40 @@ impl MailboxStore {
         self.inner.list_cache.invalidate(user, mailbox);
     }
 
+    /// Flush all buffered uidlist updates and deferred file/directory fsyncs to disk.
+    pub async fn flush_pending(&self) -> Result<()> {
+        let uidlist = self.inner.uidlist.clone();
+        tokio::task::spawn_blocking(move || uidlist.flush_all_blocking())
+            .await
+            .map_err(|e| ChatmailError::storage(format!("uidlist flush join: {e}")))?;
+        self.inner.fsync.flush_pending().await
+    }
+
     /// INBOX maildir (`mail/{user}/Maildir/`).
     pub fn maildir_for_user(&self, user: &str) -> MaildirPaths {
         self.maildir_for_mailbox(user, "INBOX")
     }
 
-    /// Per-mailbox maildir (INBOX or `folders/{name}/Maildir/`).
-    pub fn maildir_for_mailbox(&self, user: &str, mailbox: &str) -> MaildirPaths {
+    /// Cached shared `MaildirPaths` for hot internal paths (`INBOX` borrows `&str` with zero
+    /// heap allocations after first touch).
+    pub(crate) fn maildir_paths_shared(&self, user: &str, mailbox: &str) -> Arc<MaildirPaths> {
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            if let Some(p) = self.inner.inbox_paths.get(user) {
+                return Arc::clone(p.value());
+            }
+            let built = Arc::new(self.build_maildir_paths(user, "INBOX"));
+            return Arc::clone(
+                self.inner
+                    .inbox_paths
+                    .entry(user.to_string())
+                    .or_insert(built)
+                    .value(),
+            );
+        }
+        Arc::new(self.build_maildir_paths(user, mailbox))
+    }
+
+    fn build_maildir_paths(&self, user: &str, mailbox: &str) -> MaildirPaths {
         let root = if mailbox.eq_ignore_ascii_case("INBOX") {
             self.state_dir
                 .join("mail")
@@ -142,6 +184,15 @@ impl MailboxStore {
         }
     }
 
+    /// Per-mailbox maildir (INBOX or `folders/{name}/Maildir/`).
+    pub fn maildir_for_mailbox(&self, user: &str, mailbox: &str) -> MaildirPaths {
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            (*self.maildir_paths_shared(user, "INBOX")).clone()
+        } else {
+            self.build_maildir_paths(user, mailbox)
+        }
+    }
+
     /// Create Maildir tree for a user (`cur`, `new`, `tmp`).
     pub async fn init_user_dir(&self, user: &str) -> Result<MaildirPaths> {
         self.init_mailbox_dir(user, "INBOX").await
@@ -150,8 +201,7 @@ impl MailboxStore {
     /// Create Maildir tree for a mailbox if missing (cached in memory after first init).
     pub async fn init_mailbox_dir(&self, user: &str, mailbox: &str) -> Result<MaildirPaths> {
         let paths = self.maildir_for_mailbox(user, mailbox);
-        let key = (user.to_string(), mailbox.to_string());
-        if self.inner.initialized_dirs.contains(&key) {
+        if self.is_dir_initialized(user, mailbox) {
             return Ok(paths);
         }
         for dir in [&paths.root, &paths.cur, &paths.new, &paths.tmp] {
@@ -159,27 +209,49 @@ impl MailboxStore {
                 .await
                 .map_err(ChatmailError::from)?;
         }
-        self.inner.initialized_dirs.insert(key);
+        self.mark_dir_initialized(user, mailbox);
         Ok(paths)
     }
 
     /// Evict a mailbox from the initialized-dir cache (e.g. after external purge).
     pub fn evict_initialized_dir(&self, user: &str, mailbox: &str) {
-        self.inner
-            .initialized_dirs
-            .remove(&(user.to_string(), mailbox.to_string()));
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            self.inner.initialized_inboxes.remove(user);
+        } else {
+            self.inner
+                .initialized_dirs
+                .remove(&(user.to_string(), mailbox.to_string()));
+        }
     }
 
     pub(crate) fn is_dir_initialized(&self, user: &str, mailbox: &str) -> bool {
-        self.inner
-            .initialized_dirs
-            .contains(&(user.to_string(), mailbox.to_string()))
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            self.inner.initialized_inboxes.contains(user)
+        } else {
+            self.inner
+                .initialized_dirs
+                .contains(&(user.to_string(), mailbox.to_string()))
+        }
     }
 
     pub(crate) fn mark_dir_initialized(&self, user: &str, mailbox: &str) {
+        if mailbox.eq_ignore_ascii_case("INBOX") {
+            self.inner.initialized_inboxes.insert(user.to_string());
+        } else {
+            self.inner
+                .initialized_dirs
+                .insert((user.to_string(), mailbox.to_string()));
+        }
+    }
+
+    pub(crate) fn is_stage_dir_initialized(&self) -> bool {
+        self.inner.stage_dir_initialized.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_stage_dir_initialized(&self) {
         self.inner
-            .initialized_dirs
-            .insert((user.to_string(), mailbox.to_string()));
+            .stage_dir_initialized
+            .store(true, Ordering::Release);
     }
 
     /// Sum file sizes under `cur/` and `new/` for quota hydration.

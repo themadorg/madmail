@@ -485,10 +485,16 @@ async fn copy_passwords(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
 }
 
 async fn copy_push_tokens(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
+    // The server saves Unix seconds; the column default is a date string.
     let rows: Vec<(String, String, Option<String>)> = crate::db_fetch_all!(
         src,
         (String, String, Option<String>),
-        "SELECT username, device_token, CAST(updated_at AS TEXT) FROM push_tokens"
+        "SELECT username, device_token,
+                CASE typeof(updated_at)
+                    WHEN 'integer' THEN datetime(updated_at, 'unixepoch')
+                    ELSE CAST(updated_at AS TEXT)
+                END
+         FROM push_tokens"
     )?;
     let n = rows.len() as u64;
     for (u, tok, at) in rows {
@@ -933,7 +939,8 @@ mod tests {
         crate::db_execute!(
             &pool,
             "INSERT INTO push_tokens (username, device_token, updated_at)
-             VALUES ('alice@test', 'dev-token', '2027-04-01 00:00:00')"
+             VALUES ('alice@test', 'dev-token', '2027-04-01 00:00:00'),
+                    ('bob@test', 'dev-token', 1700000000)"
         )
         .unwrap();
         crate::db_execute!(
@@ -1201,6 +1208,16 @@ mod tests {
         assert!(
             push_at.contains("2027-04-01"),
             "push updated_at round-trip, got {push_at}"
+        );
+        // The server saves Unix seconds.
+        assert_eq!(
+            text_col(
+                &dest,
+                "SELECT CAST(updated_at AS TEXT) FROM push_tokens WHERE username = ?",
+                "bob@test",
+            )
+            .await,
+            "2023-11-14 22:13:20"
         );
         assert_eq!(
             i64_col(

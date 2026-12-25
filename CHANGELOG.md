@@ -1,3 +1,31 @@
+# [2.49.5](https://github.com/themadorg/madmail/compare/v2.49.4-unstable...v2.49.5-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* **cli:** explain read-only errors from html-export and html-serve in Docker ([7840080](https://github.com/themadorg/madmail/commit/78400801df7db564e2dfe0318a37e605d7ff033f))
+
+# [2.49.4](https://github.com/themadorg/madmail/compare/v2.49.3-unstable...v2.49.4-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* keep one pending push notification per address and token ([36fd9fa](https://github.com/themadorg/madmail/commit/36fd9fa97df364d1c7977d291d2673017c812ef4)), [#288](https://github.com/themadorg/madmail/issues/288)
+
+# [2.49.3](https://github.com/themadorg/madmail/compare/v2.49.2-unstable...v2.49.3-unstable) (2026-12-22)
+
+### Bug Fixes
+
+* **db:** start with PostgreSQL again ([621127e](https://github.com/themadorg/madmail/commit/621127ef07d76bc40cc6d65f4fca2bd1b75f02a3)), [#293](https://github.com/themadorg/madmail/issues/293)
+
+# [2.49.2](https://github.com/themadorg/madmail/compare/v2.49.1-unstable...v2.49.2-unstable) (2026-12-20)
+
+### Bug Fixes
+
+* **storage:** gate unix-only fsync helpers for Windows -D warnings builds ([f15b97f](https://github.com/themadorg/madmail/commit/f15b97fa2ba63e131ecf6bfeb9d743ed79504d65))
+
+### Performance Improvements
+
+* **storage,delivery,imap,smtp,fed,push:** optimize big-group local and federated messaging ([6e054f6](https://github.com/themadorg/madmail/commit/6e054f6e8aea949c1033edf5c2ce3c97680bcc7f))
+
 # [2.49.1](https://github.com/themadorg/madmail/compare/v2.49.0-unstable...v2.49.1-unstable) (2026-12-18)
 
 ### Bug Fixes

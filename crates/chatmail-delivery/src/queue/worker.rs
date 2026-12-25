@@ -79,11 +79,10 @@ impl OutboundQueue {
     /// Enqueue one message for many remote recipients — the federated group
     /// fan-out path.
     ///
-    /// Applies the same madmail principle as local group delivery: the body is
-    /// written to disk **once** and hard-linked into every other recipient's queue
-    /// entry (same bytes, one inode, no second copy), instead of writing a full
-    /// separate copy per recipient. Each entry is dispatched to the worker only
-    /// after its body and meta are durable.
+    /// Groups recipients by destination domain (chunked at `MAX_RCPTS_PER_DOMAIN_BATCH`),
+    /// writes the body to disk **once**, hard-links it into each additional domain batch,
+    /// and writes one durable `.meta` per domain batch. Restores Madmail v1's per-domain
+    /// multi-`X-Mail-To` `/mxdeliv` and multi-`RCPT TO` SMTP batching.
     pub async fn enqueue_batch(
         &self,
         mail_from: &str,
@@ -95,7 +94,13 @@ impl OutboundQueue {
         }
         let ids = self
             .store
-            .write_shared(mail_from, rcpts, data, now_unix())
+            .write_domain_batches(
+                mail_from,
+                rcpts,
+                data,
+                now_unix(),
+                self.ctx.state.mailbox_store.fsync(),
+            )
             .await?;
         for id in ids {
             let _ = self.work_tx.send(id);
@@ -218,16 +223,31 @@ impl OutboundQueue {
         meta.tries_count += 1;
         meta.last_attempt_unix = now_unix();
 
+        let rcpts_owned: Vec<String> = meta.recipients().into_iter().map(str::to_string).collect();
+        let rcpt_count = rcpts_owned.len();
         let job = OutboundJob {
             mail_from: meta.mail_from.clone(),
             rcpt_to: meta.rcpt_to.clone(),
+            rcpt_tos: if rcpt_count > 1 {
+                rcpts_owned
+            } else {
+                Vec::new()
+            },
             data,
         };
 
         match deliver_remote(&self.ctx, &job).await {
             DeliveryOutcome::Success => {
-                info!(%id, rcpt = %meta.rcpt_to, attempt = meta.tries_count, "outbound delivery succeeded");
-                chatmail_db::increment_outbound();
+                info!(
+                    %id,
+                    rcpt = %meta.rcpt_to,
+                    rcpt_count,
+                    attempt = meta.tries_count,
+                    "outbound delivery succeeded"
+                );
+                for _ in 0..rcpt_count {
+                    chatmail_db::increment_outbound();
+                }
                 self.store.remove(id).await;
             }
             DeliveryOutcome::Permanent { reason } => {
@@ -241,6 +261,64 @@ impl OutboundQueue {
                 self.tell_sender(&meta, &job.data, &reason, FailureKind::Permanent)
                     .await;
                 self.store.remove(id).await;
+            }
+            DeliveryOutcome::PartialPermanent {
+                delivered_count,
+                failed_rcpts,
+                reason,
+            } => {
+                for _ in 0..delivered_count {
+                    chatmail_db::increment_outbound();
+                }
+                warn!(
+                    %id,
+                    delivered_count,
+                    failed_count = failed_rcpts.len(),
+                    attempt = meta.tries_count,
+                    error = %reason,
+                    "outbound delivery partial permanent failure"
+                );
+                self.tell_sender_rcpts(
+                    &meta.mail_from,
+                    &failed_rcpts,
+                    &job.data,
+                    &reason,
+                    FailureKind::Permanent,
+                )
+                .await;
+                self.store.remove(id).await;
+            }
+            DeliveryOutcome::PartialTemporary {
+                delivered_count,
+                failed_rcpts,
+                reason,
+            } => {
+                for _ in 0..delivered_count {
+                    chatmail_db::increment_outbound();
+                }
+                if failed_rcpts.is_empty() {
+                    self.store.remove(id).await;
+                    return;
+                }
+                meta.rcpt_to = failed_rcpts[0].clone();
+                meta.rcpt_tos = if failed_rcpts.len() > 1 {
+                    failed_rcpts
+                } else {
+                    Vec::new()
+                };
+                meta.last_error = Some(reason.clone());
+                if meta.tries_count >= self.config.max_tries {
+                    self.tell_sender(&meta, &job.data, &reason, FailureKind::GaveUp)
+                        .await;
+                    self.store.remove(id).await;
+                    return;
+                }
+                let delay = self.config.retry_delay(meta.tries_count);
+                meta.next_attempt_unix = now_unix() + delay.as_secs();
+                if let Err(e) = self.store.update_meta(&meta).await {
+                    warn!(%id, error = %e, "failed to update queue meta after partial delivery");
+                }
+                self.schedule_id(id, meta.next_attempt_unix).await;
             }
             DeliveryOutcome::Temporary { reason } => {
                 meta.last_error = Some(reason.clone());
@@ -301,16 +379,32 @@ impl OutboundQueue {
         reason: &str,
         kind: FailureKind,
     ) {
-        deliver_failure_notice(
-            &self.ctx,
-            FailureNotice {
-                mail_from: &meta.mail_from,
-                rcpt_to: &meta.rcpt_to,
-                reason,
-                original: data,
-                kind,
-            },
-        )
-        .await;
+        let rcpts: Vec<String> = meta.recipients().into_iter().map(str::to_string).collect();
+        self.tell_sender_rcpts(&meta.mail_from, &rcpts, data, reason, kind)
+            .await;
+    }
+
+    async fn tell_sender_rcpts(
+        &self,
+        mail_from: &str,
+        rcpts: &[String],
+        data: &[u8],
+        reason: &str,
+        kind: FailureKind,
+    ) {
+        // TDD 07-federation: each failed recipient gets its own delivery status report.
+        for rcpt in rcpts {
+            deliver_failure_notice(
+                &self.ctx,
+                FailureNotice {
+                    mail_from,
+                    rcpt_to: rcpt,
+                    reason,
+                    original: data,
+                    kind,
+                },
+            )
+            .await;
+        }
     }
 }

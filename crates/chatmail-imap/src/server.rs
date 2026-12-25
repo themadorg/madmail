@@ -21,13 +21,41 @@ use chatmail_db::DbPool;
 use chatmail_state::AppState;
 use chatmail_types::Result;
 use rustls::ServerConfig;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::connection_stats;
 use crate::session::{ImapSession, ImapSessionConfig};
+
+/// Listen backlog large enough for big-group reconnect storms (500-4000 clients);
+/// `tokio::net::TcpListener::bind` uses mio's default backlog of 128 which overflows
+/// under simultaneous IMAP reconnects.
+const TCP_LISTEN_BACKLOG: u32 = 4096;
+
+async fn bind_tcp_listener(addr: &str) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for sa in tokio::net::lookup_host(addr).await? {
+        let sock = if sa.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }?;
+        #[cfg(not(windows))]
+        let _ = sock.set_reuseaddr(true);
+        match sock.bind(sa).and_then(|()| sock.listen(TCP_LISTEN_BACKLOG)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve any address",
+        )
+    }))
+}
 
 pub async fn run_imap_listener(
     addr: &str,
@@ -38,7 +66,7 @@ pub async fn run_imap_listener(
     pool: DbPool,
     mut cfg: ImapSessionConfig,
 ) -> Result<()> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = bind_tcp_listener(addr).await?;
     let implicit_tls = tls.is_some();
     let tls_acceptor = tls.map(TlsAcceptor::from);
     if !implicit_tls {

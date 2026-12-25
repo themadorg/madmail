@@ -15,7 +15,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::sync::Arc;
+use std::io::Write as _;
+use std::sync::{Arc, OnceLock};
 
 use chatmail_auth::{normalize_username, AuthContext};
 use chatmail_config::CredentialPolicy;
@@ -24,11 +25,11 @@ use chatmail_iroh::IrohDiscovery;
 use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::{AppState, NewMessageEvent};
 use chatmail_storage::{
-    commit_mailbox_blob_from_tmp, copy_message, delete_known_messages, expunge_deleted,
-    list_mailbox_messages, mailbox_exists, move_message, open_blob_for_stream, read_blob,
+    commit_mailbox_blob_from_tmp, copy_message, delete_known_messages_and_list, expunge_deleted,
+    list_mailbox_messages_shared, mailbox_exists, move_message, open_blob_for_stream, read_blob,
     read_blob_headers, read_blob_range_known, storage_policy::FsyncMode, store_add_flags_known,
     stream_append_direct_final_no_hash, stream_append_to_tmp, write_blob_mailbox, BlobSource,
-    MaildirFlags, StoredMessage,
+    MailboxMessages, StoredMessage,
 };
 use chatmail_turn::TurnDiscovery;
 use chatmail_types::{ChatmailError, Result};
@@ -38,7 +39,7 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
@@ -82,44 +83,20 @@ pub struct ImapSession {
     transport_authenticated: Option<Arc<std::sync::atomic::AtomicBool>>,
     selected_mailbox: Option<String>,
     selected_folder_needs_expunge: bool,
-    messages: Vec<MailMessage>,
-    /// EXISTS count last *announced* to the client for the selected mailbox. The IDLE catch-up
-    /// must compare against this, NOT `messages.len()`: FETCH reloads `messages` from disk
-    /// (line in `handle_fetch`), so a message that lands during the EXISTS→FETCH window gets
-    /// silently absorbed into `messages` and the next IDLE would see "no growth" and never push
-    /// an EXISTS for it — the client then only discovers it on Delta Chat's ~75s periodic
-    /// refresh. Tracking the announced count decouples "what the client knows" from the
-    /// connection's scratch view of the maildir.
+    messages: MailboxMessages,
+    /// EXISTS count last *announced* to the client for the selected mailbox.
     announced_exists: usize,
-    /// Memoized INBOX listing keyed by `EventBus::inbox_version`. FETCH/STORE/IDLE re-check the
-    /// listing many times per client cycle; without this each call did a full `read_dir` + per
-    /// file `stat`. Under a 60-recipient burst that per-command directory walk — not delivery —
-    /// was the throughput wall. The cache is invalidated whenever the version counter advances
-    /// (any local or remote mutation bumps it), so it never serves stale state.
+    /// Memoized INBOX listing keyed by `EventBus::inbox_version`, sharing the two-tier
+    /// `MailboxMessages` directly from `MaildirListCache` with zero per-command cloning.
     cached_inbox_version: u64,
-    cached_inbox_messages: Option<Vec<MailMessage>>,
-    /// Predicted next UID captured with `cached_inbox_messages`. A cache hit must return this
-    /// value: deriving it from the last remaining message decreases UIDNEXT after a deletion.
+    cached_inbox_messages: Option<MailboxMessages>,
+    /// Predicted next UID captured with `cached_inbox_messages`.
     cached_inbox_uid_next: u32,
+    /// Reusable line buffer for `IDLE` `DONE` reads.
+    idle_line_buf: String,
     /// Per-user delivery subscription kept alive for the whole connection so that messages
-    /// arriving while the client is *between* IDLE commands (i.e. mid FETCH/STORE/re-IDLE) stay
-    /// buffered in the broadcast channel instead of being dropped. Re-subscribing on every IDLE
-    /// (the old behaviour) lost every notification fired in that window, so under a 60-recipient
-    /// burst most receivers missed the live EXISTS push and only discovered the mail on Delta
-    /// Chat's ~75s periodic IDLE refresh — the cause of the heavy tail latency and message loss.
+    /// arriving while the client is *between* IDLE commands stay buffered instead of dropped.
     events_rx: Option<broadcast::Receiver<NewMessageEvent>>,
-}
-
-#[derive(Clone)]
-struct MailMessage {
-    uid: u32,
-    id: String,
-    /// Exact maildir filename discovered by the listing scan (`new/`/`cur/`, incl. `:2,` suffix).
-    /// Lets a body FETCH open the file directly instead of re-scanning the directory.
-    filename: String,
-    size: u64,
-    internal_date: String,
-    flags: chatmail_storage::MaildirFlags,
 }
 
 impl ImapSession {
@@ -133,11 +110,12 @@ impl ImapSession {
             transport_authenticated: None,
             selected_mailbox: None,
             selected_folder_needs_expunge: false,
-            messages: Vec::new(),
+            messages: MailboxMessages::default(),
             announced_exists: 0,
             cached_inbox_version: 0,
             cached_inbox_messages: None,
             cached_inbox_uid_next: 1,
+            idle_line_buf: String::with_capacity(64),
             events_rx: None,
         }
     }
@@ -187,16 +165,18 @@ impl ImapSession {
             .write_all(format!("* OK {} IMAP4rev1 ready\r\n", self.cfg.hostname).as_bytes())
             .await?;
 
+        let mut raw_line = String::with_capacity(256);
         loop {
-            let mut line = String::new();
-            if lines.read_line(&mut line).await? == 0 {
+            raw_line.clear();
+            if lines.read_line(&mut raw_line).await? == 0 {
                 break;
             }
-            let line = line.trim_end().to_string();
+            let line = raw_line.trim_end();
             if line.is_empty() {
                 continue;
             }
-            let (tag, cmd, args) = parse_command(&line);
+            let (tag_opt, cmd, args) = parse_command(line);
+            let tag = tag_opt;
             let cmd_upper = cmd.to_ascii_uppercase();
 
             if cmd_upper == "STARTTLS" {
@@ -233,7 +213,7 @@ impl ImapSession {
             }
 
             let resp = self
-                .dispatch(&mut lines, tag, &cmd, &args, &mut writer, false)
+                .dispatch(&mut lines, tag, cmd, args, &mut writer, false)
                 .await?;
             if let Some(r) = resp {
                 writer.write_all(r.as_bytes()).await?;
@@ -266,20 +246,20 @@ impl ImapSession {
             writer.flush().await?;
         }
 
+        let mut raw_line = String::with_capacity(256);
         loop {
-            let mut line = String::new();
-            if lines.read_line(&mut line).await? == 0 {
+            raw_line.clear();
+            if lines.read_line(&mut raw_line).await? == 0 {
                 break;
             }
-            let line = line.trim_end().to_string();
+            let line = raw_line.trim_end();
             if line.is_empty() {
                 continue;
             }
-            let (tag, cmd, args) = parse_command(&line);
-            let cmd_upper = cmd.to_ascii_uppercase();
+            let (tag_opt, cmd, args) = parse_command(line);
 
-            if cmd_upper == "STARTTLS" {
-                let t = tag.unwrap_or("*");
+            if cmd.eq_ignore_ascii_case("STARTTLS") {
+                let t = tag_opt.unwrap_or("*");
                 let msg = if tls_active {
                     format!("{t} BAD STARTTLS already active\r\n")
                 } else {
@@ -290,11 +270,11 @@ impl ImapSession {
                 continue;
             }
 
-            if (cmd_upper == "LOGIN" || cmd_upper == "AUTHENTICATE")
+            if (cmd.eq_ignore_ascii_case("LOGIN") || cmd.eq_ignore_ascii_case("AUTHENTICATE"))
                 && self.cfg.starttls_config.is_some()
                 && !tls_active
             {
-                let t = tag.unwrap_or("*");
+                let t = tag_opt.unwrap_or("*");
                 writer
                     .write_all(
                         format!("{t} NO [PRIVACYREQUIRED] TLS required for authentication\r\n")
@@ -305,21 +285,29 @@ impl ImapSession {
                 continue;
             }
 
+            let is_logout = cmd.eq_ignore_ascii_case("LOGOUT");
             let resp = self
-                .dispatch(&mut lines, tag, &cmd, &args, &mut writer, tls_active)
+                .dispatch(&mut lines, tag_opt, cmd, args, &mut writer, tls_active)
                 .await?;
             if let Some(r) = resp {
                 writer.write_all(r.as_bytes()).await?;
-                if cmd_upper != "LOGOUT" {
+                if !is_logout {
                     writer.flush().await?;
                 }
             }
-            if cmd_upper == "LOGOUT" {
+            if is_logout {
                 writer.write_all(b"* BYE Logging out\r\n").await?;
-                if let Some(t) = tag {
-                    writer
-                        .write_all(format!("{t} OK LOGOUT completed\r\n").as_bytes())
-                        .await?;
+                if let Some(t) = tag_opt {
+                    let mut buf = [0u8; 96];
+                    let mut cur = std::io::Cursor::new(&mut buf[..]);
+                    if write!(cur, "{t} OK LOGOUT completed\r\n").is_ok() {
+                        let len = cur.position() as usize;
+                        writer.write_all(&buf[..len]).await?;
+                    } else {
+                        writer
+                            .write_all(format!("{t} OK LOGOUT completed\r\n").as_bytes())
+                            .await?;
+                    }
                 }
                 writer.flush().await?;
                 break;
@@ -342,6 +330,55 @@ impl ImapSession {
         W: AsyncWriteExt + Unpin,
     {
         let t = tag.unwrap_or("*");
+        // Fast zero-allocation dispatch for the hottest group-messaging commands (IDLE / UID FETCH / UID STORE).
+        if cmd.eq_ignore_ascii_case("IDLE") {
+            self.handle_idle(lines, t, writer).await?;
+            return Ok(None);
+        }
+        if cmd.eq_ignore_ascii_case("UID") {
+            if starts_with_ignore_ascii_case(args, "FETCH") {
+                let user = self.require_user()?;
+                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
+                self.handle_fetch(t, rest, &user, true, writer).await?;
+                return Ok(None);
+            }
+            if starts_with_ignore_ascii_case(args, "STORE") {
+                let user = self.require_user()?;
+                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
+                self.handle_store_write(t, rest, &user, true, writer)
+                    .await?;
+                return Ok(None);
+            }
+            if starts_with_ignore_ascii_case(args, "MOVE") {
+                let user = self.require_user()?;
+                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
+                let resp = self.handle_move(t, rest, &user).await?;
+                return Ok(Some(resp));
+            }
+            if starts_with_ignore_ascii_case(args, "COPY") {
+                let user = self.require_user()?;
+                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
+                let resp = self.handle_copy(t, rest, &user).await?;
+                return Ok(Some(resp));
+            }
+        }
+        if cmd.eq_ignore_ascii_case("FETCH") {
+            let user = self.require_user()?;
+            self.handle_fetch(t, args, &user, false, writer).await?;
+            return Ok(None);
+        }
+        if cmd.eq_ignore_ascii_case("STORE") {
+            let user = self.require_user()?;
+            self.handle_store_write(t, args, &user, false, writer)
+                .await?;
+            return Ok(None);
+        }
+        if cmd.eq_ignore_ascii_case("NOOP") {
+            return Ok(Some(format!("{t} OK NOOP completed\r\n")));
+        }
+        if cmd.eq_ignore_ascii_case("LOGOUT") {
+            return Ok(None);
+        }
         match cmd.to_ascii_uppercase().as_str() {
             "CAPABILITY" => Ok(Some(format!(
                 "* CAPABILITY {}\r\n{t} OK CAPABILITY completed\r\n",
@@ -352,7 +389,6 @@ impl ImapSession {
                     self.cfg.starttls_config.is_some() && !tls_active,
                 )
             ))),
-            "NOOP" => Ok(Some(format!("{t} OK NOOP completed\r\n"))),
             "LOGIN" => {
                 let (user, pass) = match parse_login_args(args) {
                     Ok(v) => v,
@@ -423,7 +459,7 @@ impl ImapSession {
                     return Ok(Some(format!("{t} BAD No mailbox selected\r\n")));
                 }
                 self.selected_mailbox = None;
-                self.messages.clear();
+                self.messages = MailboxMessages::default();
                 self.announced_exists = 0;
                 Ok(Some(format!("{t} OK CLOSE completed\r\n")))
             }
@@ -438,40 +474,6 @@ impl ImapSession {
                 Ok(Some(format!(
                     "* STATUS \"{mailbox}\" (MESSAGES {exists} UIDNEXT {uid_next} UIDVALIDITY 1 UNSEEN {exists})\r\n{t} OK STATUS completed\r\n"
                 )))
-            }
-            "FETCH" => {
-                let user = self.require_user()?;
-                self.handle_fetch(t, args, &user, false, writer).await?;
-                Ok(None)
-            }
-            "UID" if args.to_ascii_uppercase().starts_with("FETCH") => {
-                let user = self.require_user()?;
-                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
-                self.handle_fetch(t, rest, &user, true, writer).await?;
-                Ok(None)
-            }
-            "UID" if args.to_ascii_uppercase().starts_with("STORE") => {
-                let user = self.require_user()?;
-                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
-                let resp = self.handle_store(t, rest, &user, true).await?;
-                Ok(Some(resp))
-            }
-            "UID" if args.to_ascii_uppercase().starts_with("MOVE") => {
-                let user = self.require_user()?;
-                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
-                let resp = self.handle_move(t, rest, &user).await?;
-                Ok(Some(resp))
-            }
-            "UID" if args.to_ascii_uppercase().starts_with("COPY") => {
-                let user = self.require_user()?;
-                let rest = args.split_once(' ').map(|(_, r)| r).unwrap_or("");
-                let resp = self.handle_copy(t, rest, &user).await?;
-                Ok(Some(resp))
-            }
-            "STORE" => {
-                let user = self.require_user()?;
-                let resp = self.handle_store(t, args, &user, false).await?;
-                Ok(Some(resp))
             }
             "APPEND" => {
                 let user = self.require_user()?;
@@ -549,15 +551,15 @@ impl ImapSession {
             .ok_or(ChatmailError::AuthFailed)
     }
 
-    /// Load a mailbox listing, serving the INBOX from an in-session cache keyed by the per-user
-    /// version counter so repeated re-checks within one client cycle don't re-scan the maildir.
-    async fn load_messages(&mut self, user: &str, mailbox: &str) -> Result<Vec<MailMessage>> {
+    /// Load a mailbox listing, serving the INBOX from an in-session cache keyed by the
+    /// per-user version counter so repeated re-checks within one client cycle do zero allocations
+    /// and zero maildir scans.
+    async fn load_messages(&mut self, user: &str, mailbox: &str) -> Result<MailboxMessages> {
         Ok(self.load_listing(user, mailbox).await?.0)
     }
 
-    /// Listing plus the persisted UIDNEXT. The INBOX pair is cached together so a later SELECT
-    /// cannot derive UIDNEXT from `messages.last()` after a message has been removed.
-    async fn load_listing(&mut self, user: &str, mailbox: &str) -> Result<(Vec<MailMessage>, u32)> {
+    /// Listing plus the persisted UIDNEXT.
+    async fn load_listing(&mut self, user: &str, mailbox: &str) -> Result<(MailboxMessages, u32)> {
         if !mailbox.eq_ignore_ascii_case("INBOX") {
             return list_messages(&self.ctx, user, mailbox).await;
         }
@@ -574,51 +576,67 @@ impl ImapSession {
         Ok((msgs, uid_next))
     }
 
-    /// Mark the INBOX listing changed after a local mutation so the cache (and any IDLE re-check)
-    /// reloads on next access.
-    fn bump_inbox(&self, user: &str, mailbox: &str) {
+    /// Mark the INBOX listing changed after a local mutation and return the new version (0 for
+    /// non-INBOX folders).
+    fn bump_inbox(&self, user: &str, mailbox: &str) -> u64 {
         if mailbox.eq_ignore_ascii_case("INBOX") {
-            self.ctx.events.bump_inbox_version(user);
+            self.ctx.events.bump_inbox_version(user)
+        } else {
+            0
         }
     }
 
     /// Stream a full message body either zero-copy from `BodyCache` (<= 4 MiB) or directly
-    /// from disk in constant 64 KiB chunks (preventing multi-GB RAM spikes when many clients
-    /// concurrently download 20–100 MB attachments).
+    /// from disk in bounded 256 KiB chunks.
     async fn stream_message_body<W>(
         &self,
         user: &str,
         mailbox: &str,
         seq: u32,
-        m: &MailMessage,
+        m: &StoredMessage,
         writer: &mut W,
     ) -> Result<()>
     where
         W: AsyncWriteExt + Unpin,
     {
-        match open_blob_for_stream(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename)
-            .await?
+        match open_blob_for_stream(
+            &self.ctx.mailbox_store,
+            user,
+            mailbox,
+            &m.base_id,
+            &m.filename,
+        )
+        .await?
         {
             BlobSource::Cached(body) => {
-                let header = format!(
+                let mut hdr = [0u8; 128];
+                let mut cur = std::io::Cursor::new(&mut hdr[..]);
+                let _ = write!(
+                    cur,
                     "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{}}}\r\n",
                     m.uid,
                     m.size,
                     body.len()
                 );
-                writer.write_all(header.as_bytes()).await?;
+                let hdr_len = cur.position() as usize;
+                writer.write_all(&hdr[..hdr_len]).await?;
                 writer.write_all(&body).await?;
                 writer.write_all(b")\r\n").await?;
                 Ok(())
             }
             BlobSource::File { mut file, len } => {
-                let header = format!(
+                let mut hdr = [0u8; 128];
+                let mut cur = std::io::Cursor::new(&mut hdr[..]);
+                let _ = write!(
+                    cur,
                     "* {seq} FETCH (UID {} RFC822.SIZE {} BODY[] {{{len}}}\r\n",
                     m.uid, m.size
                 );
-                writer.write_all(header.as_bytes()).await?;
+                let hdr_len = cur.position() as usize;
+                writer.write_all(&hdr[..hdr_len]).await?;
                 let mut remaining = len;
-                let mut buf = vec![0u8; 64 * 1024];
+                let chunk_cap = (len as usize).min(256 * 1024);
+                let mut buf = vec![0u8; chunk_cap.max(1)];
                 while remaining > 0 {
                     let want = (remaining as usize).min(buf.len());
                     let n = file.read(&mut buf[..want]).await?;
@@ -642,12 +660,12 @@ impl ImapSession {
         &self,
         user: &str,
         mailbox: &str,
-        m: &MailMessage,
+        m: &StoredMessage,
         offset: u64,
         count: Option<u64>,
     ) -> Result<Vec<u8>> {
         if mailbox.eq_ignore_ascii_case("INBOX") {
-            if let Some(cached) = self.ctx.mailbox_store.body_cache().get(user, &m.id) {
+            if let Some(cached) = self.ctx.mailbox_store.body_cache().get(user, &m.base_id) {
                 let start = (offset as usize).min(cached.len());
                 let end = match count {
                     Some(c) => (start + c as usize).min(cached.len()),
@@ -670,7 +688,7 @@ impl ImapSession {
                 return Ok(bytes);
             }
         }
-        let full = read_blob(&self.ctx.mailbox_store, user, mailbox, &m.id).await?;
+        let full = read_blob(&self.ctx.mailbox_store, user, mailbox, &m.base_id).await?;
         let start = (offset as usize).min(full.len());
         let end = match count {
             Some(c) => (start + c as usize).min(full.len()),
@@ -748,14 +766,22 @@ impl ImapSession {
                 }
             } else if mode == FetchResponseMode::Headers {
                 let mailbox = self.selected_mailbox.as_deref().unwrap_or("INBOX");
-                let raw_headers =
-                    read_blob_headers(&self.ctx.mailbox_store, user, mailbox, &m.id, &m.filename)
-                        .await?;
+                let raw_headers = read_blob_headers(
+                    &self.ctx.mailbox_store,
+                    user,
+                    mailbox,
+                    &m.base_id,
+                    &m.filename,
+                )
+                .await?;
                 let headers = filter_header_fields(&raw_headers, header_field_names(args));
                 let section = body_section_for_fetch(args);
                 let mut attrs = format!("UID {} RFC822.SIZE {}", m.uid, m.size);
                 if args.contains("INTERNALDATE") {
-                    attrs.push_str(&format!(" INTERNALDATE \"{}\"", m.internal_date));
+                    attrs.push_str(&format!(
+                        " INTERNALDATE \"{}\"",
+                        format_internal_date(m.internal_date)
+                    ));
                 }
                 out.extend_from_slice(
                     format!("* {seq} FETCH ({attrs} {section} {{{}}}\r\n", headers.len())
@@ -776,112 +802,160 @@ impl ImapSession {
             writer.write_all(&out).await?;
             out.clear();
         }
-        writer
-            .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
-            .await?;
+        let mut done_buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut done_buf[..]);
+        if write!(cur, "{tag} OK FETCH completed\r\n").is_ok() {
+            let len = cur.position() as usize;
+            writer.write_all(&done_buf[..len]).await?;
+        } else {
+            writer
+                .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
+                .await?;
+        }
         writer.flush().await?;
         Ok(())
     }
 
-    async fn handle_store(
+    async fn handle_store_write<W>(
         &mut self,
         tag: &str,
         args: &str,
         user: &str,
         by_uid: bool,
-    ) -> Result<String> {
+        writer: &mut W,
+    ) -> Result<()>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
         let mailbox = self
             .selected_mailbox
             .clone()
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
         let mailbox = mailbox.as_str();
-        let (set_str, mode, silent, flags) = parse_store_spec(args)?;
+        let (set_str, mode, silent, add_seen, add_deleted) = parse_store_spec_fast(args)?;
         if mode != StoreMode::Add {
-            return Ok(format!("{tag} BAD unsupported STORE mode\r\n"));
+            writer
+                .write_all(format!("{tag} BAD unsupported STORE mode\r\n").as_bytes())
+                .await?;
+            writer.flush().await?;
+            return Ok(());
         }
-        let Some(matched_refs) = select_fetch_messages(&self.messages, set_str, by_uid) else {
-            return Ok(format!("{tag} OK STORE completed\r\n"));
+        let msgs_snap = self.messages.clone();
+        let Some(matched_refs) = select_fetch_messages(&msgs_snap, set_str, by_uid) else {
+            let mut done_buf = [0u8; 96];
+            let mut cur = std::io::Cursor::new(&mut done_buf[..]);
+            if write!(cur, "{tag} OK STORE completed\r\n").is_ok() {
+                let len = cur.position() as usize;
+                writer.write_all(&done_buf[..len]).await?;
+            } else {
+                writer
+                    .write_all(format!("{tag} OK STORE completed\r\n").as_bytes())
+                    .await?;
+            }
+            writer.flush().await?;
+            return Ok(());
         };
         if matched_refs.is_empty() {
-            return Ok(format!("{tag} OK STORE completed\r\n"));
+            let mut done_buf = [0u8; 96];
+            let mut cur = std::io::Cursor::new(&mut done_buf[..]);
+            if write!(cur, "{tag} OK STORE completed\r\n").is_ok() {
+                let len = cur.position() as usize;
+                writer.write_all(&done_buf[..len]).await?;
+            } else {
+                writer
+                    .write_all(format!("{tag} OK STORE completed\r\n").as_bytes())
+                    .await?;
+            }
+            writer.flush().await?;
+            return Ok(());
         }
 
-        let add_seen =
-            mode == StoreMode::Add && flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-        let add_deleted =
-            mode == StoreMode::Add && flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"));
         if add_deleted {
             self.selected_folder_needs_expunge = true;
-        }
-
-        let matched: Vec<(u32, u32, String, String, MaildirFlags)> = matched_refs
-            .into_iter()
-            .map(|(seq, m)| {
-                (
-                    seq,
-                    m.uid,
-                    m.id.clone(),
-                    m.filename.clone(),
-                    m.flags.clone(),
-                )
-            })
-            .collect();
-
-        let mut out = String::new();
-        let deleted_count;
-        if add_deleted {
-            let items: Vec<(String, String)> = matched
+            let items: Vec<(&str, &str)> = matched_refs
                 .iter()
-                .map(|(_, _, id, filename, _)| (id.clone(), filename.clone()))
+                .map(|(_, m)| (m.base_id.as_str(), m.filename.as_str()))
                 .collect();
-            deleted_count =
-                delete_known_messages(&self.ctx.mailbox_store, user, mailbox, &items).await?;
+            let (deleted_count, updated_listing) =
+                delete_known_messages_and_list(&self.ctx.mailbox_store, user, mailbox, &items)
+                    .await?;
             if !silent {
-                for (seq, uid, _, _, orig_flags) in &matched {
-                    let mut cur_flags = orig_flags.clone();
+                for (seq, m) in &matched_refs {
+                    let mut cur_flags = m.flags.clone();
                     if add_seen {
                         cur_flags.seen = true;
                     }
                     cur_flags.deleted = true;
-                    out.push_str(&format!(
-                        "* {seq} FETCH (UID {uid}{})\r\n",
-                        format_fetch_flags(&cur_flags),
-                    ));
+                    writer
+                        .write_all(
+                            format!(
+                                "* {seq} FETCH (UID {}{})\r\n",
+                                m.uid,
+                                format_fetch_flags(&cur_flags),
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
                 }
             }
-            let deleted_uids: std::collections::HashSet<u32> =
-                matched.iter().map(|(_, uid, _, _, _)| *uid).collect();
-            self.messages.retain(|m| !deleted_uids.contains(&m.uid));
+            // Prefer the incrementally updated snapshot directly from MaildirListCache (O(1) tail delta!).
+            let next_msgs = if let Some(listing) = updated_listing {
+                listing.messages
+            } else {
+                let deleted_uids: Vec<u32> = matched_refs.iter().map(|(_, rm)| rm.uid).collect();
+                let mut next = msgs_snap.clone();
+                next.retain_excluding_uids(&deleted_uids);
+                next
+            };
+            self.messages = next_msgs.clone();
             self.announced_exists = self.announced_exists.saturating_sub(deleted_count);
-            self.bump_inbox(user, mailbox);
+            let new_ver = self.bump_inbox(user, mailbox);
+            if mailbox.eq_ignore_ascii_case("INBOX") && new_ver == self.cached_inbox_version + 1 {
+                self.cached_inbox_version = new_ver;
+                self.cached_inbox_messages = Some(next_msgs);
+            }
         } else {
-            for (seq, uid, id, filename, _) in &matched {
+            for (seq, m) in &matched_refs {
                 let new_flags = store_add_flags_known(
                     &self.ctx.mailbox_store,
                     user,
                     mailbox,
-                    id,
-                    filename,
+                    &m.base_id,
+                    &m.filename,
                     add_seen,
                     false,
                 )
                 .await?;
                 if !silent {
-                    out.push_str(&format!(
-                        "* {seq} FETCH (UID {uid}{})\r\n",
-                        format_fetch_flags(&new_flags),
-                    ));
+                    writer
+                        .write_all(
+                            format!(
+                                "* {seq} FETCH (UID {}{})\r\n",
+                                m.uid,
+                                format_fetch_flags(&new_flags),
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
                 }
             }
             self.bump_inbox(user, mailbox);
             self.messages = self.load_messages(user, mailbox).await?;
         }
 
-        out.push_str(&format!(
-            "{tag} OK {} completed\r\n",
-            if by_uid { "UID STORE" } else { "STORE" }
-        ));
-        Ok(out)
+        let cmd_label = if by_uid { "UID STORE" } else { "STORE" };
+        let mut done_buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut done_buf[..]);
+        if write!(cur, "{tag} OK {cmd_label} completed\r\n").is_ok() {
+            let len = cur.position() as usize;
+            writer.write_all(&done_buf[..len]).await?;
+        } else {
+            writer
+                .write_all(format!("{tag} OK {cmd_label} completed\r\n").as_bytes())
+                .await?;
+        }
+        writer.flush().await?;
+        Ok(())
     }
 
     async fn handle_move(&mut self, tag: &str, args: &str, user: &str) -> Result<String> {
@@ -891,7 +965,7 @@ impl ImapSession {
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
         let from = from.as_str();
         let (set_str, dest) = parse_set_and_mailbox(args)?;
-        let msgs: Vec<MailMessage> = select_fetch_messages(&self.messages, &set_str, true)
+        let msgs: Vec<StoredMessage> = select_fetch_messages(&self.messages, &set_str, true)
             .unwrap_or_default()
             .into_iter()
             .map(|(_, m)| m.clone())
@@ -904,7 +978,7 @@ impl ImapSession {
         }
         let moved = msgs.len();
         for m in &msgs {
-            move_message(&self.ctx.mailbox_store, user, from, &dest, &m.id).await?;
+            move_message(&self.ctx.mailbox_store, user, from, &dest, &m.base_id).await?;
         }
         // Client removed `moved` known messages from the source mailbox; lower the baseline so a
         // concurrently-delivered message is still announced on the next IDLE.
@@ -921,7 +995,7 @@ impl ImapSession {
             .as_deref()
             .ok_or_else(|| ChatmailError::protocol("No mailbox selected"))?;
         let (set_str, dest) = parse_set_and_mailbox(args)?;
-        let msgs: Vec<MailMessage> = select_fetch_messages(&self.messages, &set_str, true)
+        let msgs: Vec<StoredMessage> = select_fetch_messages(&self.messages, &set_str, true)
             .unwrap_or_default()
             .into_iter()
             .map(|(_, m)| m.clone())
@@ -933,7 +1007,7 @@ impl ImapSession {
             self.ctx.mailbox_store.init_mailbox_dir(user, &dest).await?;
         }
         for m in &msgs {
-            copy_message(&self.ctx.mailbox_store, user, from, &dest, &m.id).await?;
+            copy_message(&self.ctx.mailbox_store, user, from, &dest, &m.base_id).await?;
         }
         Ok(format!("{tag} OK UID COPY completed\r\n"))
     }
@@ -980,7 +1054,8 @@ impl ImapSession {
         // actually grew, so a duplicate buffered event in the loop below is a harmless no-op.
         self.emit_idle_updates(writer, &user).await?;
 
-        let mut idle_line = String::new();
+        let mut idle_line = std::mem::take(&mut self.idle_line_buf);
+        idle_line.clear();
         loop {
             tokio::select! {
                 // Client DONE must preempt waiting on mail (Delta Chat ends IDLE promptly).
@@ -1000,6 +1075,18 @@ impl ImapSession {
                 ev = rx.recv() => {
                     match ev {
                         Ok(ev) => {
+                            // Coalesce any additional already-buffered burst notifications into
+                            // one mailbox check + one EXISTS/RECENT socket write.
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(_) => continue,
+                                    Err(TryRecvError::Lagged(_)) => {
+                                        self.ctx.events.record_lag();
+                                        continue;
+                                    }
+                                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                                }
+                            }
                             debug!(%user, msg_id = %ev.msg_id, "IMAP IDLE delivery event");
                             match tokio::time::timeout(
                                 IDLE_EMIT_TIMEOUT,
@@ -1036,13 +1123,21 @@ impl ImapSession {
             }
         }
 
-        // Keep the subscription alive for the next IDLE so deliveries during FETCH/STORE/re-IDLE
-        // are buffered rather than lost.
+        // Keep the subscription and line buffer alive for the next IDLE.
+        idle_line.clear();
+        self.idle_line_buf = idle_line;
         self.events_rx = Some(rx);
 
-        writer
-            .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
-            .await?;
+        let mut done_buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut done_buf[..]);
+        if write!(cur, "{tag} OK IDLE terminated\r\n").is_ok() {
+            let len = cur.position() as usize;
+            writer.write_all(&done_buf[..len]).await?;
+        } else {
+            writer
+                .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
+                .await?;
+        }
         writer.flush().await?;
         Ok(())
     }
@@ -1053,20 +1148,30 @@ impl ImapSession {
         W: AsyncWriteExt + Unpin,
     {
         let prev_exists = self.announced_exists;
-        let mailbox = self
+        let is_inbox = self
             .selected_mailbox
-            .clone()
-            .unwrap_or_else(|| "INBOX".to_string());
-        self.messages = self.load_messages(user, &mailbox).await?;
+            .as_deref()
+            .is_none_or(|m| m.eq_ignore_ascii_case("INBOX"));
+        if is_inbox {
+            self.messages = self.load_messages(user, "INBOX").await?;
+        } else {
+            let mailbox = self
+                .selected_mailbox
+                .clone()
+                .unwrap_or_else(|| "INBOX".to_string());
+            self.messages = self.load_messages(user, &mailbox).await?;
+        }
         let new_exists = self.messages.len();
         if new_exists <= prev_exists {
             return Ok(());
         }
         self.announced_exists = new_exists;
         let recent = new_exists - prev_exists;
-        writer
-            .write_all(format!("* {new_exists} EXISTS\r\n* {recent} RECENT\r\n").as_bytes())
-            .await?;
+        let mut buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cur, "* {new_exists} EXISTS\r\n* {recent} RECENT\r\n");
+        let len = cur.position() as usize;
+        writer.write_all(&buf[..len]).await?;
         writer.flush().await?;
         debug!(
             %user,
@@ -1157,6 +1262,7 @@ impl ImapSession {
         };
 
         chatmail_push::upsert_device_token(&self.pool, user, &token).await?;
+        self.ctx.push.record_device_token(user, &token);
         Ok(format!("{tag} OK SETMETADATA completed\r\n"))
     }
 
@@ -1357,37 +1463,35 @@ impl ImapSession {
     }
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 async fn list_messages(
     ctx: &AppState,
     user: &str,
     mailbox: &str,
-) -> Result<(Vec<MailMessage>, u32)> {
-    let listing = list_mailbox_messages(&ctx.mailbox_store, user, mailbox).await?;
-    let uid_next = listing.uid_next;
-    Ok((
-        listing
-            .messages
-            .into_iter()
-            .map(stored_to_mail_message)
-            .collect(),
-        uid_next,
-    ))
+) -> Result<(MailboxMessages, u32)> {
+    let listing = list_mailbox_messages_shared(&ctx.mailbox_store, user, mailbox).await?;
+    Ok((listing.messages, listing.uid_next))
 }
 
-/// Carry the persistent uidlist UID through to the IMAP layer instead of renumbering by position,
-/// so UIDs stay stable for the life of the mailbox (IMAP UIDVALIDITY contract).
-fn stored_to_mail_message(m: StoredMessage) -> MailMessage {
-    MailMessage {
-        uid: m.uid,
-        id: m.base_id,
-        filename: m.filename,
-        size: m.size,
-        internal_date: format_internal_date(m.internal_date),
-        flags: m.flags,
-    }
-}
-
-fn format_fetch_attrs(m: &MailMessage) -> String {
+fn format_fetch_attrs(m: &StoredMessage) -> String {
     format!("UID {} RFC822.SIZE {}", m.uid, m.size)
 }
 
@@ -1413,21 +1517,25 @@ enum StoreMode {
     Replace,
 }
 
-fn parse_store_spec(args: &str) -> Result<(&str, StoreMode, bool, Vec<String>)> {
+/// Zero-allocation parser for `STORE` / `UID STORE` arguments on the hot delete path.
+fn parse_store_spec_fast(args: &str) -> Result<(&str, StoreMode, bool, bool, bool)> {
     let args = args.trim();
     let (uid_part, rest) = args
         .split_once('+')
         .or_else(|| args.split_once('-'))
-        .or_else(|| args.split_once("FLAGS"))
+        .or_else(|| {
+            args.as_bytes()
+                .windows(5)
+                .position(|w| w.eq_ignore_ascii_case(b"FLAGS"))
+                .map(|i| (&args[..i], &args[i..]))
+        })
         .ok_or_else(|| ChatmailError::protocol("invalid STORE args"))?;
     let uid_part = uid_part.trim();
-    let upper = args.to_ascii_uppercase();
-    let silent = upper.contains(".SILENT");
-
-    let mode = if rest.to_ascii_uppercase().starts_with("FLAGS") || upper.contains("-FLAGS") {
-        if upper.contains("+FLAGS") {
+    let silent = contains_ignore_ascii_case(rest, ".SILENT");
+    let mode = if starts_with_ignore_ascii_case(rest, "FLAGS") {
+        if contains_ignore_ascii_case(args, "+FLAGS") {
             StoreMode::Add
-        } else if upper.contains("-FLAGS") {
+        } else if contains_ignore_ascii_case(args, "-FLAGS") {
             StoreMode::Remove
         } else {
             StoreMode::Replace
@@ -1440,6 +1548,26 @@ fn parse_store_spec(args: &str) -> Result<(&str, StoreMode, bool, Vec<String>)> 
         StoreMode::Replace
     };
 
+    let mut add_seen = false;
+    let mut add_deleted = false;
+    if let Some(start) = args.find('(') {
+        if let Some(end) = args[start..].find(')') {
+            for tok in args[start + 1..start + end].split_whitespace() {
+                let flag = tok.trim_matches('"');
+                if flag.eq_ignore_ascii_case("\\Seen") {
+                    add_seen = true;
+                } else if flag.eq_ignore_ascii_case("\\Deleted") {
+                    add_deleted = true;
+                }
+            }
+        }
+    }
+    Ok((uid_part, mode, silent, add_seen, add_deleted))
+}
+
+#[cfg(test)]
+fn parse_store_spec(args: &str) -> Result<(&str, StoreMode, bool, Vec<String>)> {
+    let (uid_part, mode, silent, _, _) = parse_store_spec_fast(args)?;
     let flags = parse_flag_list(args);
     Ok((uid_part, mode, silent, flags))
 }
@@ -1451,6 +1579,7 @@ fn parse_store_args(args: &str) -> Result<(Vec<u32>, StoreMode, Vec<String>)> {
     Ok((uids, mode, flags))
 }
 
+#[cfg(test)]
 fn parse_flag_list(args: &str) -> Vec<String> {
     let Some(start) = args.find('(') else {
         return Vec::new();
@@ -1720,20 +1849,83 @@ fn parse_quota_root(args: &str) -> Option<String> {
     }
 }
 
+/// Read-only view over either `MailboxMessages` or `&[StoredMessage]` (tests).
+trait MessageListView {
+    fn list_len(&self) -> usize;
+    fn list_last(&self) -> Option<&StoredMessage>;
+    fn list_get(&self, idx: usize) -> Option<&StoredMessage>;
+    fn list_partition_point_uid(&self, target_uid: u32) -> usize;
+}
+
+impl MessageListView for MailboxMessages {
+    #[inline]
+    fn list_len(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn list_last(&self) -> Option<&StoredMessage> {
+        self.last()
+    }
+    #[inline]
+    fn list_get(&self, idx: usize) -> Option<&StoredMessage> {
+        self.get(idx)
+    }
+    #[inline]
+    fn list_partition_point_uid(&self, target_uid: u32) -> usize {
+        self.partition_point_uid(target_uid)
+    }
+}
+
+impl MessageListView for [StoredMessage] {
+    #[inline]
+    fn list_len(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn list_last(&self) -> Option<&StoredMessage> {
+        self.last()
+    }
+    #[inline]
+    fn list_get(&self, idx: usize) -> Option<&StoredMessage> {
+        self.get(idx)
+    }
+    #[inline]
+    fn list_partition_point_uid(&self, target_uid: u32) -> usize {
+        self.partition_point(|m| m.uid < target_uid)
+    }
+}
+
+impl MessageListView for Vec<StoredMessage> {
+    #[inline]
+    fn list_len(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn list_last(&self) -> Option<&StoredMessage> {
+        self.last()
+    }
+    #[inline]
+    fn list_get(&self, idx: usize) -> Option<&StoredMessage> {
+        self.get(idx)
+    }
+    #[inline]
+    fn list_partition_point_uid(&self, target_uid: u32) -> usize {
+        self.partition_point(|m| m.uid < target_uid)
+    }
+}
+
 /// Select messages for FETCH (sequence numbers) or UID FETCH (UIDs).
-fn select_fetch_messages<'a>(
-    messages: &'a [MailMessage],
+/// Uses O(log M) binary search on the sorted UID sequence for single-range UID queries.
+fn select_fetch_messages<'a, L: MessageListView + ?Sized>(
+    messages: &'a L,
     args: &str,
     by_uid: bool,
-) -> Option<Vec<(u32, &'a MailMessage)>> {
+) -> Option<Vec<(u32, &'a StoredMessage)>> {
+    let total = messages.list_len();
     let last = if by_uid {
-        messages
-            .iter()
-            .map(|message| message.uid)
-            .max()
-            .unwrap_or(0)
+        messages.list_last().map(|m| m.uid).unwrap_or(0)
     } else {
-        messages.len() as u32
+        total as u32
     };
     let parse_endpoint = |endpoint: &str| match endpoint {
         "*" => Some(last),
@@ -1741,7 +1933,7 @@ fn select_fetch_messages<'a>(
     };
 
     let prefix = args.split('(').next()?.split_ascii_whitespace().next()?;
-    let mut ranges = Vec::new();
+    let mut ranges = Vec::with_capacity(1);
     for part in prefix.split(',').map(str::trim) {
         let (start, end) = match part.split_once(':') {
             Some((start, end)) => (parse_endpoint(start)?, parse_endpoint(end)?),
@@ -1753,33 +1945,62 @@ fn select_fetch_messages<'a>(
         ranges.push(start.min(end)..=start.max(end));
     }
 
-    Some(
-        messages
-            .iter()
-            .enumerate()
-            .filter_map(|(index, message)| {
-                let seq = (index + 1) as u32;
-                let number = if by_uid { message.uid } else { seq };
-                ranges
-                    .iter()
-                    .any(|range| range.contains(&number))
-                    .then_some((seq, message))
-            })
-            .collect(),
-    )
+    if ranges.len() == 1 {
+        let r = &ranges[0];
+        if by_uid {
+            let start_idx = messages.list_partition_point_uid(*r.start());
+            let mut out = Vec::new();
+            for idx in start_idx..total {
+                let Some(msg) = messages.list_get(idx) else {
+                    break;
+                };
+                if msg.uid > *r.end() {
+                    break;
+                }
+                out.push(((idx + 1) as u32, msg));
+            }
+            return Some(out);
+        } else {
+            let start_idx = (*r.start()).saturating_sub(1) as usize;
+            let end_idx = (*r.end() as usize).min(total);
+            if start_idx >= end_idx {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::with_capacity(end_idx - start_idx);
+            for idx in start_idx..end_idx {
+                if let Some(msg) = messages.list_get(idx) {
+                    out.push(((idx + 1) as u32, msg));
+                }
+            }
+            return Some(out);
+        }
+    }
+
+    let mut out = Vec::new();
+    for idx in 0..total {
+        let Some(msg) = messages.list_get(idx) else {
+            break;
+        };
+        let seq = (idx + 1) as u32;
+        let number = if by_uid { msg.uid } else { seq };
+        if ranges.iter().any(|range| range.contains(&number)) {
+            out.push((seq, msg));
+        }
+    }
+    Some(out)
 }
 
-/// True for `DONE` or tagged `a042 DONE` (RFC 2177 continuation).
+/// True for `DONE` or tagged `a042 DONE` (RFC 2177 continuation), with zero heap allocations.
 fn is_idle_done(line: &str) -> bool {
-    let upper = line.trim().to_ascii_uppercase();
-    if upper.is_empty() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    if upper == "DONE" {
+    if trimmed.eq_ignore_ascii_case("DONE") {
         return true;
     }
-    let mut parts = upper.split_whitespace();
-    matches!(parts.next(), Some(_tag)) && parts.any(|p| p == "DONE")
+    let mut parts = trimmed.split_whitespace();
+    matches!(parts.next(), Some(_tag)) && parts.any(|p| p.eq_ignore_ascii_case("DONE"))
 }
 
 /// Expand a bounded set for mailbox mutation commands.
@@ -1933,33 +2154,36 @@ fn filter_header_fields(body: &[u8], names: Vec<String>) -> Vec<u8> {
     out
 }
 
-/// RFC 3501 `date-time` in UTC for INTERNALDATE.
+/// RFC 3501 `date-time` in UTC for INTERNALDATE (parsed format cached once per process).
 fn format_internal_date(st: std::time::SystemTime) -> String {
+    static FMT: OnceLock<Vec<time::format_description::FormatItem<'static>>> = OnceLock::new();
+    let fmt = FMT.get_or_init(|| {
+        time::format_description::parse(
+            "[day padding:zero]-[month repr:short]-[year] [hour]:[minute]:[second] +0000",
+        )
+        .expect("valid format")
+    });
     let secs = st
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
     let dt = time::OffsetDateTime::from_unix_timestamp(secs)
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    dt.format(
-        &time::format_description::parse(
-            "[day padding:zero]-[month repr:short]-[year] [hour]:[minute]:[second] +0000",
-        )
-        .expect("valid format"),
-    )
-    .unwrap_or_else(|_| "01-Jan-1970 00:00:00 +0000".into())
+    dt.format(fmt)
+        .unwrap_or_else(|_| "01-Jan-1970 00:00:00 +0000".into())
 }
 
-fn parse_command(line: &str) -> (Option<&str>, String, String) {
+fn parse_command(line: &str) -> (Option<&str>, &str, &str) {
     let mut parts = line.splitn(3, ' ');
     let first = parts.next().unwrap_or("");
-    if first.chars().all(|c| c.is_ascii_alphanumeric()) && first.len() <= 8 {
+    if first.bytes().all(|b| b.is_ascii_alphanumeric()) && first.len() <= 8 {
         let tag = Some(first);
-        let cmd = parts.next().unwrap_or("").to_string();
-        let args = parts.next().unwrap_or("").to_string();
+        let cmd = parts.next().unwrap_or("");
+        let args = parts.next().unwrap_or("");
         (tag, cmd, args)
     } else {
-        (None, first.to_string(), parts.collect::<Vec<_>>().join(" "))
+        let rest = line[first.len()..].trim_start_matches(' ');
+        (None, first, rest)
     }
 }
 
@@ -2067,43 +2291,43 @@ mod tests {
     #[test]
     fn test_fetch_sequence_uses_index_not_uid() {
         let msgs = vec![
-            MailMessage {
+            StoredMessage {
                 uid: 100,
-                id: "first".into(),
+                base_id: "first".into(),
                 filename: "first".into(),
                 size: 1,
-                internal_date: "01-Jan-2020 00:00:00 +0000".into(),
+                internal_date: std::time::UNIX_EPOCH,
                 flags: Default::default(),
             },
-            MailMessage {
+            StoredMessage {
                 uid: 200,
-                id: "second".into(),
+                base_id: "second".into(),
                 filename: "second".into(),
                 size: 2,
-                internal_date: "02-Jan-2020 00:00:00 +0000".into(),
+                internal_date: std::time::UNIX_EPOCH,
                 flags: Default::default(),
             },
         ];
         let by_seq = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", false).unwrap();
         assert_eq!(by_seq.len(), 1);
-        assert_eq!(by_seq[0].1.id, "second");
+        assert_eq!(by_seq[0].1.base_id, "second");
         let by_uid = select_fetch_messages(&msgs, "2 (BODY.PEEK[])", true).unwrap();
         assert!(by_uid.is_empty());
         let by_uid2 = select_fetch_messages(&msgs, "200 (BODY.PEEK[])", true).unwrap();
         assert_eq!(by_uid2.len(), 1);
-        assert_eq!(by_uid2[0].1.id, "second");
+        assert_eq!(by_uid2[0].1.base_id, "second");
     }
 
     #[test]
     fn fetch_large_sparse_uid_ranges() {
         let messages: Vec<_> = [1, 257, 259, 1000, 1001]
             .into_iter()
-            .map(|uid| MailMessage {
+            .map(|uid| StoredMessage {
                 uid,
-                id: uid.to_string(),
+                base_id: uid.to_string(),
                 filename: uid.to_string(),
                 size: 1,
-                internal_date: String::new(),
+                internal_date: std::time::UNIX_EPOCH,
                 flags: Default::default(),
             })
             .collect();

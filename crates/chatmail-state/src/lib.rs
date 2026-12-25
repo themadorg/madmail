@@ -93,6 +93,8 @@ pub struct AppState {
     pub jit_flights: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Short-TTL cache for `push_runtime_enabled` so hot SMTP fan-out avoids N SQLite reads.
     pub push_enabled_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Short-TTL cache for `dns_overrides` lookups during outbound federation fan-out.
+    pub endpoint_override_cache: Arc<DashMap<String, (std::time::Instant, Option<String>)>>,
 }
 
 impl AppState {
@@ -147,6 +149,7 @@ impl AppState {
             listener_ports: Arc::new(ListenerPortsStore::new()),
             jit_flights: Arc::new(DashMap::new()),
             push_enabled_cache: Arc::new(std::sync::Mutex::new(None)),
+            endpoint_override_cache: Arc::new(DashMap::new()),
         }
     }
 
@@ -225,7 +228,9 @@ impl AppState {
         self.federation_silent_dismiss.hydrate(pool).await?;
         self.inbound_remote_rcpt.hydrate(pool, config).await?;
         self.shared_port.hydrate(pool, config).await?;
+        let _ = self.is_push_enabled(pool).await;
         self.federation_tracker.hydrate(pool).await?;
+        self.push.hydrate().await?;
         // Seed durable INBOX modseq so change-ids stay monotonic across restarts.
         for (user, modseq) in chatmail_db::load_all_modseq(pool).await? {
             self.events.seed_inbox_version(&user, modseq.max(0) as u64);

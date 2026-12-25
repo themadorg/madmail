@@ -204,10 +204,11 @@ async fn run_smtp_transaction(
         .await?;
     read_smtp_reply(transport, 250).await?;
 
-    transport
-        .write_all(format!("RCPT TO:<{}>\r\n", job.rcpt_to))
-        .await?;
-    read_smtp_reply(transport, 250).await?;
+    // Send all recipients in this domain batch in one SMTP transaction.
+    for rcpt in job.recipients() {
+        transport.write_all(format!("RCPT TO:<{rcpt}>\r\n")).await?;
+        read_smtp_reply(transport, 250).await?;
+    }
 
     transport.write_all(b"DATA\r\n").await?;
     read_smtp_reply(transport, 354).await?;
@@ -393,11 +394,7 @@ mod tests {
             .unwrap()
             .replace("sender@test", "sender@other.test")
             .into_bytes();
-        let job = OutboundJob {
-            mail_from: "sender@other.test".into(),
-            rcpt_to: "rcpt@test".into(),
-            data,
-        };
+        let job = OutboundJob::single("sender@other.test".into(), "rcpt@test".into(), data);
 
         deliver_to_endpoint(&addr.to_string(), "mx.test", "test", &job)
             .await
@@ -417,11 +414,11 @@ mod tests {
     /// failure path without touching the network.
     #[tokio::test]
     async fn p7_ut07_no_implicit_tls_retry_on_443() {
-        let job = OutboundJob {
-            mail_from: "sender@test".into(),
-            rcpt_to: "rcpt@peer.invalid".into(),
-            data: b"test".to_vec(),
-        };
+        let job = OutboundJob::single(
+            "sender@test".into(),
+            "rcpt@peer.invalid".into(),
+            b"test".to_vec(),
+        );
 
         let err = deliver("peer.invalid", &job, "mx.test")
             .await

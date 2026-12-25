@@ -33,7 +33,29 @@ use crate::queue::{OutboundQueue, QueueConfig};
 pub struct OutboundJob {
     pub mail_from: String,
     pub rcpt_to: String,
+    /// Optional multi-recipient batch sharing the same destination domain.
+    /// Empty for single-recipient jobs (falls back to `rcpt_to`).
+    pub rcpt_tos: Vec<String>,
     pub data: Vec<u8>,
+}
+
+impl OutboundJob {
+    pub fn single(mail_from: String, rcpt_to: String, data: Vec<u8>) -> Self {
+        Self {
+            mail_from,
+            rcpt_to,
+            rcpt_tos: Vec::new(),
+            data,
+        }
+    }
+
+    pub fn recipients(&self) -> Vec<&str> {
+        if self.rcpt_tos.is_empty() {
+            vec![self.rcpt_to.as_str()]
+        } else {
+            self.rcpt_tos.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 pub struct DeliveryContext {
@@ -91,11 +113,7 @@ impl DeliveryContext {
         rcpt_to: String,
         data: Vec<u8>,
     ) -> Result<()> {
-        let job = OutboundJob {
-            mail_from,
-            rcpt_to,
-            data,
-        };
+        let job = OutboundJob::single(mail_from, rcpt_to, data);
         let queue = OUTBOUND_QUEUE
             .get()
             .ok_or_else(|| ChatmailError::storage("outbound queue not started"))?;
@@ -147,16 +165,17 @@ impl DeliveryContext {
 
         let ingest_start = std::time::Instant::now();
         let total_rcpts = recipients.len();
-        let mut local_deliveries: Vec<(String, String)> = Vec::new();
+        let batch_prefix = uuid::Uuid::new_v4().to_string();
+        let mut local_deliveries: Vec<(String, String)> = Vec::with_capacity(recipients.len());
         let mut remote_rcpts: Vec<String> = Vec::new();
 
-        for raw_rcpt in recipients {
+        for (idx, raw_rcpt) in recipients.iter().enumerate() {
             let rcpt = normalize_username(raw_rcpt)?;
             self.state.check_quota(&rcpt, data.len() as u64, path)?;
 
             if self.is_local(&rcpt) {
                 // Authenticated submission may deliver to any local address (SMTP AUTH parity).
-                local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
+                local_deliveries.push((rcpt, format!("{batch_prefix}-{idx}")));
                 continue;
             }
 
@@ -289,15 +308,16 @@ impl DeliveryContext {
 
         let ingest_start = std::time::Instant::now();
         let total_rcpts = recipients.len();
-        let mut local_deliveries: Vec<(String, String)> = Vec::new();
+        let batch_prefix = uuid::Uuid::new_v4().to_string();
+        let mut local_deliveries: Vec<(String, String)> = Vec::with_capacity(recipients.len());
         let mut remote_rcpts: Vec<String> = Vec::new();
 
-        for raw_rcpt in recipients {
+        for (idx, raw_rcpt) in recipients.iter().enumerate() {
             let rcpt = normalize_username(raw_rcpt)?;
             self.state.check_quota(&rcpt, size, path)?;
 
             if self.is_local(&rcpt) {
-                local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
+                local_deliveries.push((rcpt, format!("{batch_prefix}-{idx}")));
                 continue;
             }
 
@@ -393,6 +413,8 @@ impl DeliveryContext {
             return Ok(());
         }
 
+        let batch_id = uuid::Uuid::new_v4();
+        let mut local_idx = 0usize;
         let mut local_deliveries: Vec<(String, String)> = Vec::new();
         let mut remote_rcpts: Vec<String> = Vec::new();
 
@@ -414,7 +436,8 @@ impl DeliveryContext {
                     }
                     self.state
                         .check_quota(&rcpt, data.len() as u64, "federation.inbound")?;
-                    local_deliveries.push((rcpt, uuid::Uuid::new_v4().to_string()));
+                    local_deliveries.push((rcpt, format!("{batch_id}-{local_idx}")));
+                    local_idx += 1;
                 }
             } else {
                 let mode = self.state.federation_policy.global_mode();
@@ -550,10 +573,9 @@ mod tests {
         assert_eq!(store.count_entries().await.unwrap(), 0);
     }
 
-    /// Federated group fan-out writes a durable queue entry for every remote
-    /// recipient (shared-body + hard-link batch path). Uses the returned queue
-    /// handle directly to stay isolated from the process-wide `OUTBOUND_QUEUE`
-    /// other tests may set.
+    /// Federated group fan-out coalesces recipients by destination domain (up to
+    /// `MAX_RCPTS_PER_DOMAIN_BATCH` per entry) and hard-links the shared body across
+    /// distinct domain batches (one inode on disk).
     #[tokio::test]
     async fn enqueue_remote_batch_writes_every_recipient() {
         let pool = init_memory_db().await.unwrap();
@@ -575,37 +597,58 @@ mod tests {
         .await
         .unwrap();
 
-        let recipients: Vec<String> = (0..25).map(|i| format!("u{i}@remote.test")).collect();
+        // 25 recipients across 3 remote domains -> 3 domain batches sharing 1 body inode.
+        let mut recipients: Vec<String> = (0..10).map(|i| format!("a{i}@peer1.test")).collect();
+        recipients.extend((0..10).map(|i| format!("b{i}@peer2.test")));
+        recipients.extend((0..5).map(|i| format!("c{i}@peer3.test")));
         let body = b"From: a@local.test\r\nTo: g@remote.test\r\n\r\nx";
         queue
             .enqueue_batch("a@local.test", &recipients, body)
             .await
             .unwrap();
 
-        // Every remote recipient got its own durable queue entry. Delivery to the
-        // bogus domain fails transiently and requeues (max_tries=3), so all entries
-        // remain on disk for this assertion.
         let queue_dir = dir.path().join("remote_queue");
         let store = crate::queue::QueueStore::new(queue_dir.clone());
-        assert_eq!(store.count_entries().await.unwrap(), recipients.len());
+        let ids = store.list_ids().await.unwrap();
+        assert_eq!(
+            ids.len(),
+            3,
+            "expected 1 batched queue entry per remote domain"
+        );
 
-        // madmail single-write + hard-link principle: the body bytes exist once on
-        // disk (one inode) and every recipient's `.body` is a hard link to it.
+        let mut all_queued = std::collections::HashSet::new();
+        for id in &ids {
+            let meta = store.read_meta(id).await.unwrap();
+            for r in meta.recipients() {
+                all_queued.insert(r.to_string());
+            }
+        }
+        assert_eq!(all_queued.len(), recipients.len());
+        for r in &recipients {
+            assert!(all_queued.contains(r), "missing recipient {r}");
+        }
+
+        // Single-write + hard-link principle: the body bytes exist once on disk (one inode)
+        // and every domain batch's `.body` is a hard link to it.
         use std::os::unix::fs::MetadataExt;
-        let mut bodies = std::fs::read_dir(&queue_dir)
+        let bodies = std::fs::read_dir(&queue_dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "body"))
             .collect::<Vec<_>>();
-        assert_eq!(bodies.len(), recipients.len());
+        assert_eq!(bodies.len(), 3);
         let inodes: std::collections::HashSet<u64> = bodies
-            .iter_mut()
-            .map(|p| std::fs::metadata(&*p).unwrap().ino())
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().ino())
             .collect();
-        assert_eq!(inodes.len(), 1, "all bodies must share a single inode");
+        assert_eq!(
+            inodes.len(),
+            1,
+            "all domain batches must share a single inode"
+        );
         let nlink = std::fs::metadata(&bodies[0]).unwrap().nlink();
-        assert_eq!(nlink as usize, recipients.len());
+        assert_eq!(nlink as usize, 3);
     }
 
     #[tokio::test]

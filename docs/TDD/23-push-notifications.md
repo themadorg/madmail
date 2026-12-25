@@ -20,7 +20,7 @@ Reference: Dovecot/chatmaild `notifier.py`, cmdeploy `XDELTAPUSH` capability.
    SETMETADATA INBOX (/private/devicetoken "openpgp:…")
    ```
 2. Token is stored in SQLite `push_tokens` (per user, multiple devices).
-3. On **inbound local delivery** (not self-sent), `AppState::notify_inbound_push()` queues one notification job per token.
+3. On **inbound local delivery** (not self-sent), `AppState::notify_inbound_push()` notifies `PushNotifier`, which keeps **at most one pending notification per `(address, token)` pair** while queued, sending, or retrying (matching `chatmail/relay#1104`). Startup recovery loads pending pairs once and removes duplicate queue files for the same pair. Once a job finishes, subsequent inbound mail can queue a fresh wake-up.
 4. `PushNotifier` POSTs the **raw token string** as the HTTP body to the notify URL (no JSON, no mail content).
 5. HTTP **2xx** → success counter + reset consecutive-failure counter. **410 Gone** → remove stale token.
 
@@ -148,6 +148,7 @@ Successful deliveries increment `push_successful_notifications` in the `message_
 | `p9_push_service_toggle` | Admin GET/POST `/admin/services/push` |
 | `p9_status_push_stats` | `push` block in `/admin/status` |
 | `push_mode_and_circuit_breaker` | Auto trip after 5 failures (`chatmail-push`) |
+| `coalesces_recovered_and_live_jobs_until_completion` | One pending job per `(address, token)` across recovery, in-flight requests, and completion |
 | `successful_delivery_increments_push_stats` | Wiremock notify + counter |
 | `setmetadata-devicetoken` | `tools/relay-ping` IMAP check |
 
@@ -165,6 +166,7 @@ Run: `cargo test -p chatmail-push -p chatmail-admin`, `cargo test -p chatmail-in
 
 ## Related docs
 
+- [../guide/push-notifications.md](../guide/push-notifications.md) — operator guide (behavior, coalescing, modes)
 - [03-imap-server.md](03-imap-server.md) — `XDELTAPUSH`, METADATA
 - [09-admin-api.md](09-admin-api.md) — resource catalogue + admin-web
 - [13-configuration.md](13-configuration.md) — `__PUSH_MODE__` settings keys

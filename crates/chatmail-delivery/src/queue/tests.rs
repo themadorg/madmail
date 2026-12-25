@@ -58,6 +58,7 @@ mod unit {
             id: "a".into(),
             mail_from: "b@c".into(),
             rcpt_to: "d@e".into(),
+            rcpt_tos: Vec::new(),
             tries_count: 0,
             queued_at_unix: now,
             last_attempt_unix: 0,
@@ -113,6 +114,7 @@ mod unit {
             id: "legacy".into(),
             mail_from: "a@b".into(),
             rcpt_to: "c@d".into(),
+            rcpt_tos: Vec::new(),
             tries_count: 1,
             queued_at_unix: 0,
             last_attempt_unix: now.saturating_sub(120),
@@ -130,6 +132,7 @@ mod unit {
             id: "x".into(),
             mail_from: "a@b".into(),
             rcpt_to: "c@d".into(),
+            rcpt_tos: Vec::new(),
             tries_count: 0,
             queued_at_unix: 100,
             last_attempt_unix: 200,
@@ -226,11 +229,11 @@ mod wiring {
         let (ctx, state, config, _dir) = setup(ALL_BLOCKED, 3).await;
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
-            .enqueue(OutboundJob {
-                mail_from: SENDER.into(),
-                rcpt_to: "b@other.org".into(),
-                data: ORIGINAL.to_vec(),
-            })
+            .enqueue(OutboundJob::single(
+                SENDER.into(),
+                "b@other.org".into(),
+                ORIGINAL.to_vec(),
+            ))
             .await
             .unwrap();
         let report = wait_for_report(&state).await;
@@ -262,11 +265,11 @@ mod wiring {
         .unwrap();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
-            .enqueue(OutboundJob {
-                mail_from: SENDER.into(),
-                rcpt_to: "b@other.org".into(),
-                data: ORIGINAL.to_vec(),
-            })
+            .enqueue(OutboundJob::single(
+                SENDER.into(),
+                "b@other.org".into(),
+                ORIGINAL.to_vec(),
+            ))
             .await
             .unwrap();
         let report = wait_for_report(&state).await;
@@ -307,5 +310,116 @@ mod wiring {
         );
         assert!(report.contains("Message-ID: <q@example.org>"), "{report}");
         wait_for_empty_queue(&queue).await;
+    }
+
+    struct PartialOnceResponder {
+        fail_recipient: &'static str,
+    }
+
+    impl wiremock::Respond for PartialOnceResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let has_fail = request
+                .headers
+                .get_all("x-mail-to")
+                .iter()
+                .any(|v| v.to_str().ok() == Some(self.fail_recipient));
+            if has_fail {
+                wiremock::ResponseTemplate::new(503)
+            } else {
+                wiremock::ResponseTemplate::new(200)
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn domain_batch_writes_one_entry_deserializes_legacy_and_shrinks_on_partial_retry() {
+        let policy = TransportPolicy {
+            https: false,
+            http: true,
+            smtp: false,
+        };
+        let (ctx, state, config, _dir) = setup(policy, 3).await;
+        let store = QueueStore::new(config.location.clone());
+        store.ensure_dir().await.unwrap();
+
+        // 1. Legacy single-recipient `.meta` JSON (no `rcpt_tos` field) still deserializes.
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "mail_from": "sender@example.org",
+            "rcpt_to": "old@other.org",
+            "tries_count": 0,
+            "queued_at_unix": 1700000000,
+            "last_attempt_unix": 0,
+            "next_attempt_unix": 1700000000
+        }"#;
+        tokio::fs::write(config.location.join("legacy-1.meta"), legacy_json)
+            .await
+            .unwrap();
+        let legacy_meta = store.read_meta("legacy-1").await.unwrap();
+        assert_eq!(legacy_meta.recipients(), vec!["old@other.org"]);
+        tokio::fs::remove_file(config.location.join("legacy-1.meta"))
+            .await
+            .unwrap();
+
+        // 2. 130 recipients on one domain produce exactly ONE queue entry on disk.
+        let rcpts: Vec<String> = (0..130).map(|i| format!("u{i}@other.org")).collect();
+        let ids = store
+            .write_domain_batches(
+                SENDER,
+                &rcpts,
+                ORIGINAL,
+                now_unix() + 3600,
+                state.mailbox_store.fsync(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1, "one queue entry per remote domain");
+        let batch_meta = store.read_meta(&ids[0]).await.unwrap();
+        assert_eq!(batch_meta.recipients().len(), 130);
+        store.remove(&ids[0]).await;
+
+        // 3. Partial chunk failure updates `.meta` on disk to ONLY the failed recipients
+        //    so retries never re-deliver already-succeeded recipients.
+        let peer = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(PartialOnceResponder {
+                fail_recipient: "u64@other.org",
+            })
+            .mount(&peer)
+            .await;
+        chatmail_db::set_endpoint_override(
+            &ctx.pool,
+            "other.org",
+            &format!("http://{}/mxdeliv", peer.address()),
+            "test",
+        )
+        .await
+        .unwrap();
+
+        let queue = OutboundQueue::start(ctx, config.clone()).await.unwrap();
+        queue.enqueue_batch(SENDER, &rcpts, ORIGINAL).await.unwrap();
+
+        // Poll until the worker finishes attempt 1 and shrinks meta.rcpt_tos to 64 failed rcpts.
+        let mut shrunk = None;
+        for _ in 0..200 {
+            let entry_ids = store.list_ids().await.unwrap();
+            if let Some(id) = entry_ids.first() {
+                if let Ok(m) = store.read_meta(id).await {
+                    if m.tries_count >= 1 {
+                        shrunk = Some(m);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let shrunk = shrunk.expect("queue entry should have recorded partial retry");
+        assert_eq!(
+            shrunk.recipients().len(),
+            64,
+            "meta must shrink to only the 64 failed recipients after partial delivery"
+        );
+        assert!(shrunk.recipients().contains(&"u64@other.org"));
+        assert!(!shrunk.recipients().contains(&"u0@other.org"));
     }
 }

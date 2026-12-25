@@ -33,7 +33,9 @@ madmail reload --insecure
 
 ## When to use
 
-After changing DB-backed settings: ports, admin-web path, html-serve directory, push mode, etc.
+After changing DB-backed settings: ports, admin-web path, push mode, etc.
+
+It does not re-read the config file, so changes written there (such as `html-serve` or `iroh install`) need a service restart.
 
 Requires the server to be running and reachable at the admin API.
 

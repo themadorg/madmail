@@ -22,13 +22,10 @@
 use std::collections::HashSet;
 
 /// True if `s` looks like an IPv4 address (no port).
+#[inline]
 pub fn is_ipv4_literal(s: &str) -> bool {
     let s = s.trim().trim_matches(|c| c == '[' || c == ']');
-    let parts: Vec<_> = s.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    parts.iter().all(|p| p.parse::<u8>().is_ok())
+    s.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
 /// Canonical account domain: IPv4 uses brackets; IPv6 retains its legacy bare spelling.
@@ -88,14 +85,31 @@ pub fn address_domain(addr: &str) -> Option<String> {
 }
 
 /// Whether `addr` is a local recipient on this server.
+///
+/// Zero-allocation hot path called on every SMTP `RCPT TO` and local/remote routing check.
 pub fn address_is_local(addr: &str, accepted_domains: &[String]) -> bool {
-    let Some(rcpt_domain) = address_domain(addr) else {
+    let trimmed = addr.trim().trim_start_matches('<').trim_end_matches('>');
+    let Some((_, raw_domain)) = trimmed.rsplit_once('@') else {
         return false;
     };
+    let rcpt_domain = raw_domain.trim();
+    let rcpt_bare = rcpt_domain.trim_matches(|c| c == '[' || c == ']');
+    let rcpt_is_ip = (rcpt_bare.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rcpt_bare.parse::<std::net::Ipv4Addr>().is_ok())
+        || (rcpt_bare.contains(':') && rcpt_bare.parse::<std::net::Ipv6Addr>().is_ok());
+
     accepted_domains.iter().any(|allowed| {
-        domain_forms(allowed)
-            .iter()
-            .any(|form| form.eq_ignore_ascii_case(&rcpt_domain))
+        let allowed_trim = allowed.trim();
+        if allowed_trim.eq_ignore_ascii_case(rcpt_domain) {
+            return true;
+        }
+        if rcpt_is_ip {
+            let allowed_bare = allowed_trim.trim_matches(|c| c == '[' || c == ']');
+            if allowed_bare.eq_ignore_ascii_case(rcpt_bare) {
+                return true;
+            }
+        }
+        false
     })
 }
 

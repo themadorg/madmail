@@ -42,9 +42,10 @@ pub use blob::{
 pub use cas::{hash_bytes, ContentStore};
 pub use maildir::{mailbox_exists, MailboxStore, MaildirPaths};
 pub use maildir_message::{
-    copy_message, delete_known_messages, expunge_deleted, list_mailbox_messages, move_message,
-    split_maildir_filename, store_add_flags, store_add_flags_known, MailboxListing, MaildirFlags,
-    StoredMessage,
+    copy_message, delete_known_messages, delete_known_messages_and_list, expunge_deleted,
+    list_mailbox_messages, list_mailbox_messages_shared, move_message, split_maildir_filename,
+    store_add_flags, store_add_flags_known, MailboxListing, MailboxMessages, MaildirFlags,
+    SharedMailboxListing, StoredMessage,
 };
 pub use purge::{
     prune_unread_older, purge_all_mail_blobs, purge_mail_blobs_older, purge_read_messages,

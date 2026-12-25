@@ -27,19 +27,22 @@ Content-Type: application/octet-stream
 <complete RFC 5322 message>
 ```
 
-The RFC 5322 body is **DKIM-signed** (`rsa-sha256`, selector `default`, relaxed/relaxed, `d=` = From domain) immediately before POST / SMTP when `{state_dir}/dkim/default.private` exists (created on first outbound, at `madmail install`, or by `madmail dkim show` for DNS names). cmdeploy `filtermail` rejects unsigned mail (`554 5.7.1 No DKIM signature found`, HTTP 400 on `/mxdeliv`) and requires a signature that verifies against DNS with **strict From/`d=` alignment**. IP-literal From is left unsigned (filtermail treats that as a no-op). Run **`madmail dkim show`**, publish the printed TXT at `default._domainkey`, then **`madmail dkim check`**.
+The RFC 5322 body is **DKIM-signed once per remote destination domain batch** (`rsa-sha256`, selector `default`, relaxed/relaxed, `d=` = From domain) immediately before POST / SMTP when `{state_dir}/dkim/default.private` exists (created on first outbound, at `madmail install`, or by `madmail dkim show` for DNS names). cmdeploy `filtermail` rejects unsigned mail (`554 5.7.1 No DKIM signature found`, HTTP 400 on `/mxdeliv`) and requires a signature that verifies against DNS with **strict From/`d=` alignment**. IP-literal From is left unsigned (filtermail treats that as a no-op). Run **`madmail dkim show`**, publish the printed TXT at `default._domainkey`, then **`madmail dkim check`**.
+
+For large federated groups with more than 64 recipients on a single peer domain, `chatmail-delivery::transport` signs the message body once and dispatches wire chunks of at most **`MAX_RCPTS_PER_DOMAIN_BATCH` (= 64)** `X-Mail-To` headers concurrently over the pooled HTTP keep-alive client (and uses the same 64-recipient chunk ceiling on SMTP fallback). 64 stays safely below default HTTP/1.1 100-header caps (including reverse proxies/CDNs and unpatched peers) and RFC 5321's 100-recipient minimum. On partial chunk failure (`PartialTemporary` / `PartialPermanent`), only the failed recipients remain queued (or receive DSNs) so already-delivered chunks are never duplicated on retry.
 
 *(Historically called “RFC 822”; use [RFC 5322](RFC/rfc5322.txt) — [datatracker](https://datatracker.ietf.org/doc/html/rfc5322).)*
 
 ### Receiving (Inbound)
 Server must:
-1. Validate `X-Mail-From` and at least one `X-Mail-To`
-2. Parse RFC 5322 body
-3. Run federation policy check on sender domain
-4. Run PGP enforcement
-5. Enforce **`max_federation_size`** (default **70M**, separate from SMTP/IMAP `max_message_size`) — Axum `DefaultBodyLimit` on `/mxdeliv` matches the effective cap so large Delta Chat post-messages are not rejected at 2 MiB
-6. Deliver to each recipient's mailbox via `DeliveryTarget`
-7. Return `403 Forbidden` when federation policy rejects the sender (Madmail); do not accept and answer `200` for blocked mail
+1. Accept up to **512 HTTP/1.1 headers** per connection (`HTTP1_MAX_HEADERS = 512` on both TLS and cleartext listeners) so Madmail v1 (Go `net/http`) peers sending 100+ `X-Mail-To` headers in a single POST are not rejected by hyper's default 100-header cap
+2. Validate `X-Mail-From` and at least one `X-Mail-To`
+3. Parse RFC 5322 body
+4. Run federation policy check on sender domain
+5. Run PGP enforcement
+6. Enforce **`max_federation_size`** (default **70M**, separate from SMTP/IMAP `max_message_size`) — Axum `DefaultBodyLimit` on `/mxdeliv` matches the effective cap so large Delta Chat post-messages are not rejected at 2 MiB
+7. Deliver to each recipient's mailbox via `DeliveryTarget`
+8. Return `403 Forbidden` when federation policy rejects the sender (Madmail); do not accept and answer `200` for blocked mail
 
 ### Response Codes
 | Code | Meaning |
@@ -65,7 +68,7 @@ Madmail persists failed remote deliveries under `target.queue remote_queue` and 
 | `max_delivery_time` / `delivery_timeout` | **10m** | **madmail-v2 only:** max wall-clock time in queue; older messages are logged as failed and removed, and the local sender gets a delivery report (Madmail has no equivalent cap and may retry for days) |
 | `location` | `{state_dir}/remote_queue` | On-disk queue directory |
 
-Each queued message: `{id}.meta` (JSON, includes `queued_at_unix`) + `{id}.body` (RFC 5322 bytes). Remote SMTP/IMAP accept enqueues immediately; the worker delivers via HTTPS/HTTP `/mxdeliv` (same as before). Temporary failures requeue until `max_tries` or `max_delivery_time`. An HTTP 4xx from `/mxdeliv` ends the HTTP step only: with `smtp` allowed, SMTP is tried next, and an SMTP failure is temporary; with `smtp` blocked, the 4xx is a permanent failure. When an entry fails permanently, reaches `max_tries`, or passes `max_delivery_time`, it is removed and a local sender gets a delivery report (see above).
+Each queued remote domain batch writes **one** entry per destination domain: `{id}.meta` (JSON with `rcpt_to` + optional `rcpt_tos` array for backward compatibility with legacy single-recipient `.meta` files, plus `queued_at_unix`) and `{id}.body` (RFC 5322 bytes written once and hard-linked across distinct destination domains). Durability follows `MailboxStore`'s `FsyncMode` via `FsyncCoordinator::commit_files_and_directory` (`Always` syncs inline; `Optimized` coalesces file/directory syncs; `Never` skips fsync). Remote SMTP/IMAP accept enqueues immediately; the worker delivers via HTTPS/HTTP `/mxdeliv` (chunking >64 recipients per domain concurrently). Temporary failures requeue (shrinking `rcpt_tos` to failed chunks on partial failure) until `max_tries` or `max_delivery_time`. An HTTP 4xx from `/mxdeliv` ends the HTTP step only: with `smtp` allowed, SMTP is tried next, and an SMTP failure is temporary; with `smtp` blocked, the 4xx is a permanent failure. When an entry fails permanently, reaches `max_tries`, or passes `max_delivery_time`, it is removed and a local sender gets a delivery report per failed recipient (see above).
 
 **Delivery reports:** local senders get one (see above); remote senders get none. **Not yet:** full MX lookup for SMTP (madmail-v2 uses direct `:25` to resolved host).
 
@@ -82,7 +85,7 @@ against a peer serving plain HTTPS there it blocked for the full 30s connect tim
 on every federation failure (`p7_ut07_no_implicit_tls_retry_on_443`).
 
 ## Endpoint Override System
-Database table `dns_overrides` + in-memory cache.
+Database table `dns_overrides` + short-lived in-memory TTL cache (`EndpointOverrideCache`, 2-second TTL in `chatmail-state`, avoiding repeated SQLite queries during multi-domain bursts while reflecting CLI/admin edits promptly).
 
 Used to:
 - Route traffic through exchangers (`madexchanger`)

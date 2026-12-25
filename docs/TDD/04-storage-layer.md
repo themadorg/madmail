@@ -39,16 +39,17 @@ Per-user mailboxes may also use subfolders (e.g. `folders/DeltaChat/cur|new|tmp`
 
 | Module | Role |
 |--------|------|
-| `maildir` | `MailboxStore` — paths, policy, listing cache, uidlist, CAS, fsync coordinator |
-| `blob` | Delivery (`deliver_local_messages`), APPEND streaming, multi-recipient link |
+| `maildir` | `MailboxStore` — cached paths, policy, listing cache, uidlist, body cache, CAS, fsync coordinator |
+| `blob` | Delivery (`deliver_local_messages`), APPEND streaming, multi-recipient hard-link fan-out via persistent `FanoutPool` |
+| `body_cache` | Sharded per-user shared-body RAM cache (64 MiB cap) with O(1) atomic refcount reclamation |
 | `cas` | `ContentStore` — SHA-256 dedup under `{state_dir}/blobs/` |
 | `external_store` | `ExternalStore` trait + `FsStore` default (Madmail `ExternalStore` seam) |
 | `storage_policy` | `FsyncMode` (`always` / `optimized` / `never`) + `StoragePolicy` |
-| `uidlist` | Stable IMAP UIDs via `chatmail-uidlist` (no renumbering on delete) |
-| `maildir_cache` | `MaildirListCache` — skip `readdir` when `new/` + `cur/` mtimes unchanged |
-| `fsync_batch` | Coalesce directory fsyncs under `mail_fsync = optimized` |
+| `uidlist` | Stable IMAP UIDs via `chatmail-uidlist` (atomic UID+cache publish, `O_APPEND` tombstones, 250 ms coalesced flush) |
+| `maildir_cache` | `MaildirListCache` — two-tier `MailboxMessages` (`base` + `tail`), 500 ms mtime recheck window, race-free concurrent deliver+delete |
+| `fsync_batch` | Coalesce inode + directory fsyncs under `mail_fsync = optimized` (single-journal ext4 dedup; no whole-FS `syncfs`) |
 | `delivery_batch` | Per-mailbox coordinator for `mail_fsync = never` high-concurrency path |
-| `maildir_message` | Flags, list, move, copy, expunge |
+| `maildir_message` | Flags, list, move, copy, expunge (`delete_known_messages_and_list` zero-clone path) |
 | `purge` | Retention / seen / unread purge helpers (`chatmail-tasks`) |
 | `inbox` | Inbox listing helper |
 
@@ -60,8 +61,8 @@ Parsed from `storage.imapsql` in `maddy.conf` (see [`13-configuration.md`](13-co
 
 | `mail_fsync` | Behaviour |
 |--------------|-----------|
-| `always` | `sync_data` + directory fsync on every write |
-| `optimized` (default, as in Dovecot) | Per-file fsync; directory fsyncs batched via `FsyncCoordinator` (on Linux, four or more directories within 50 ms become one `syncfs(2)` per filesystem) |
+| `always` | Synchronous `sync_data` + directory fsync on every write |
+| `optimized` (default, as in Dovecot) | Coalesced 250 ms batch durability via `FsyncCoordinator`: tracks surviving fan-out hard links (`PendingInode::Fanout`, skipping `fdatasync` if already fetched & expunged), deduplicates directory fsyncs to one per `ext4` filesystem (`EXT4_SUPER_MAGIC`) instead of calling whole-FS `syncfs(2)`, and flushes synchronously on `MailboxStore::Drop` |
 | `never` | Skip fsync (relay throughput); uses `DeliveryBatcher` to serialize visibility steps per mailbox |
 
 | `blob_dedup` | Behaviour |
@@ -69,16 +70,24 @@ Parsed from `storage.imapsql` in `maddy.conf` (see [`13-configuration.md`](13-co
 | `on` (default) | Identical payloads stored once in `blobs/`; maildir entries hardlink |
 | `off` | Every message written as a distinct maildir file |
 
-Large APPEND bodies (≥ 64 KiB) stream socket → `tmp/` instead of buffering in RAM. PGP policy scans the first 64 KiB during streaming (`cas::HEADER_SCAN_PREFIX`). SMTP DATA over 256 KiB is spooled to a staged file, checked by the streaming PGP validator, then renamed (one recipient) or hard-linked (group fan-out) into the recipients' maildirs without copying the body through RAM. IMAP FETCH streams bodies from disk in 64 KiB chunks; bodies up to 4 MiB can be served from a shared in-memory cache capped at 16 MiB.
+Large APPEND bodies (≥ 64 KiB) stream socket → `tmp/` instead of buffering in RAM. PGP policy scans the first 64 KiB during streaming (`cas::HEADER_SCAN_PREFIX`). SMTP DATA over 256 KiB is spooled to a staged file, checked by the streaming PGP validator, then renamed (one recipient) or hard-linked (group fan-out) into the recipients' maildirs without copying the body through RAM. IMAP FETCH streams bodies from disk in 64 KiB chunks; bodies up to 4 MiB can be served from a shared in-memory cache capped at 64 MiB.
 
 When committing a streamed file with CAS disabled, reopen it with write access
 for the durability flush, then close the handle before renaming it into `new/`.
 Windows `FlushFileBuffers` rejects read-only handles. Both `always` and
 `optimized` modes must preserve the full body through this path.
 
-### Message metadata
+### Message metadata & big-group fan-out
 
 UID, flags, size, and internal date are cached in `chatmail-uidlist` on disk and in `MaildirListCache` in RAM. The SQL database holds only account/quota/policy rows — not per-message indexes (Madmail go-imap-sql `msgs` table is **not** replicated).
+
+To sustain high fan-out throughput for large Delta Chat groups (200–1,000+ recipients) without lock contention, `readdir` storms, or out-of-order UID publication:
+
+- **Persistent fan-out thread pool (`blob::FanoutPool`)**: Multi-recipient deliveries (`>= 16` recipients) reuse 7 pre-warmed worker threads plus the calling thread (executed via `tokio::task::block_in_place` on multi-threaded runtimes) to hard-link the single canonical payload into every recipient's `new/` directory in parallel.
+- **Shared-body cache (`body_cache::BodyCache`)**: Per-user sharded `DashMap` capped at 64 MiB. One `Arc<[u8]>` covers all $K$ recipients of a group message (counted once in the byte budget), reclaimed in O(1) via an atomic refcount when the last online recipient deletes the message.
+- **Atomic UID allocation + list-cache publication (`uidlist::pre_register_batch_with_publish`)**: Each mailbox's `MaildirListCache` update executes while still holding its per-mailbox `uidlist` lock (`io_lock -> entry -> list_cache_shard`), preventing concurrent multi-sender deliveries from exposing UID $N+1$ before UID $N$ (RFC 3501 strict monotonic UID visibility). `sync()` snapshots `pre_scan_next_uid` before `readdir` so concurrently pre-registered messages are never pruned, and serializes disk rewrites through `io_lock`.
+- **Coalesced `chatmail-uidlist` persistence**: Under `FsyncMode::Optimized`, appends and delete tombstones (`- <uid> :<base_id>`, compacted at 64 tombstones) buffer in memory and flush in parallel every 250 ms (and synchronously on `sync()` / `Drop`) using unique `.chatmail-uidlist.<seq>.tmp` names so concurrent `sync()` and flush calls never collide.
+- **Two-tier `MailboxMessages` + warm `MaildirListCache`**: Listings store an immutable `base` (`Arc<Vec<Arc<StoredMessage>>>`) plus a small `tail` (compacted at 32 items) so delivering or expunging recent relay messages in large backlog mailboxes is O(1) without cloning `base`. `MaildirListCache` tracks `in_flight_mutations` and a bounded `recently_deleted` ring so overlapping deliveries and deletes preserve the warm cache without resurrecting deleted IDs, and skips redundant directory `stat` calls within a 500 ms verification window (`MTIME_RECHECK_INTERVAL`).
 
 ### Maildir flag filenames on Windows (#254)
 
@@ -130,7 +139,8 @@ All frequently accessed data is loaded into memory at startup and kept consisten
 | **Quotas**             | `QuotaCache` (`Arc`)               | Write-through            | Periodic + on change | Hot-path quota checks |
 | **Federation policy**  | `FederationPolicyCache`            | Write-through            | On add/remove        | Global ACCEPT/REJECT + per-domain rules |
 | **Silent dismiss**     | `FederationSilentDismissCache`     | Write-through            | On add/remove        | Outbound domains accepted but not delivered |
-| **Endpoint overrides** | DB (`chatmail-db::endpoint_cache`) | Read on outbound route   | On admin change      | Not a full in-memory hot cache |
+| **Endpoint overrides** | `EndpointOverrideCache` (`DashMap`, 2s TTL) + DB (`chatmail-db::endpoint_cache`) | Read-through TTL cache   | On admin change      | Avoids per-delivery SQLite reads while picking up CLI/admin updates within 2s |
+| **Push device tokens** | `PushNotifier::token_cache` (`DashMap`) | Hydrated + write-through | On `SETMETADATA` / 410 | Eliminates per-recipient SQLite reads & writes on group fan-out |
 | **FederationTracker**  | `Arc<FederationTracker>`           | In-memory increments     | Every 30s            | High-frequency updates |
 | **Message Counters**   | Atomic counters + struct           | In-memory                | Every 30s            | `sent`, `received`, push stats, etc. |
 | **INBOX modseq**       | `EventBus` + `mailbox_modseq` DB   | In-memory + periodic     | Every 30s (`flusher`) | Monotonic change-ids for future CONDSTORE |
