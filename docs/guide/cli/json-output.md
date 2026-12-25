@@ -1606,13 +1606,16 @@ Certificate renewal task:
 {
   "ok": true,
   "command": "html-export",
-  "message": "Exported default HTML",
+  "message": "Exported 53 files",
   "data": {
-    "dest": "/opt/www-backup",
-    "files": 24
+    "dest": "/var/lib/madmail/www",
+    "files": 53,
+    "warning": null
   }
 }
 ```
+
+`warning` is a string when the command runs in a container and `dest` is outside the state and config directories (the files may be lost when the container is recreated).
 
 ### `html-serve`
 
@@ -1620,14 +1623,17 @@ Certificate renewal task:
 {
   "ok": true,
   "command": "html-serve",
-  "message": "WWW directory updated",
+  "message": "Updated config to serve HTML from /var/lib/madmail/www",
   "data": {
-    "www_dir": "/opt/custom-www"
+    "config": "/etc/madmail/madmail.conf",
+    "embedded": false,
+    "www_dir": "/var/lib/madmail/www",
+    "warning": null
   }
 }
 ```
 
-Setting `embedded` reverts to built-in HTML.
+Setting `embedded` reverts to built-in HTML (`embedded: true`, `www_dir: null`). `warning` follows the same rule as `html-export`.
 
 ### `html-migrate`
 
