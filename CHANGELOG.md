@@ -1,3 +1,9 @@
+# [2.49.5](https://github.com/themadorg/madmail/compare/v2.49.4-unstable...v2.49.5-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* **cli:** explain read-only errors from html-export and html-serve in Docker ([7840080](https://github.com/themadorg/madmail/commit/78400801df7db564e2dfe0318a37e605d7ff033f))
+
 # [2.49.4](https://github.com/themadorg/madmail/compare/v2.49.3-unstable...v2.49.4-unstable) (2026-12-25)
 
 ### Bug Fixes
