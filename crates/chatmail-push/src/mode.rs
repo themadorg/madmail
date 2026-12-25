@@ -180,5 +180,6 @@ mod tests {
             record_delivery_failure(&pool_on).await;
         }
         assert_eq!(push_mode(&pool_on).await.unwrap(), PushMode::On);
+        reset_consecutive_failures();
     }
 }
