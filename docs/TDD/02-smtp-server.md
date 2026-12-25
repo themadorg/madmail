@@ -111,7 +111,7 @@ Location: `context/madmail/internal/pgp_verify/`
 
 Single function: `EnforceEncryption(header, body, Options{From, ...})`
 
-Madmail uses deep OpenPGP packet inspection. **madmail-v2** (`chatmail-pgp`) implements Madmail-compatible policy via `mail-parser` MIME/header checks: `application/pgp-encrypted`, PGP-MIME structure, Secure-Join bypass, bounce detection. See `12-security.md` and `chatmail-pgp` unit tests.
+Madmail uses deep OpenPGP packet inspection. **madmail-v2** (`chatmail-pgp`) implements Madmail-compatible policy via `mail-parser` MIME/header checks: an exact two-part RFC 3156 structure, the Secure-Join exception, and bounces from the null reverse-path or `mailer-daemon@`. See [`12-security.md`](12-security.md#1-pgp-only-enforcement) for the rules and `chatmail-pgp` unit tests.
 
 ### Error codes (Chatmail-specific)
 
@@ -128,6 +128,8 @@ Madmail uses deep OpenPGP packet inspection. **madmail-v2** (`chatmail-pgp`) imp
 - **Blocklist**: After `SIGUSR2` reload, close authenticated SMTP sessions for banned users (mirror IMAP)
 - **Proxy protocol**: Optional HAProxy PROXY v1/v2 on listeners
 - **SMTPUTF8**: Supported in Madmail tests (`smtputf8_test.go`)
+- **PIPELINING** (RFC 2920): advertised in EHLO; MAIL/RCPT replies to a pipelined batch are written together
+- **Null reverse-path**: `MAIL FROM:<>` is accepted and followed by RCPT and DATA, so bounces from other servers arrive
 - **Metrics**: MAIL/RCPT/DATA failure counters (`metrics.go`)
 
 ---

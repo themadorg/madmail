@@ -218,7 +218,9 @@ madmail tasks run-all
 ### Other Useful Commands
 
 ```bash
-madmail reload                     # apply most config/DB changes without full restart
+madmail reload                     # apply database settings (ports, paths, toggles) without a restart
+madmail sharing disable            # turn the public contact-sharing pages off (saved links are kept)
+madmail admin-api path /api-xyz    # move the admin API off the default /api/admin
 madmail upgrade <path-or-url>      # securely upgrade using signed binaries
 madmail html-serve /path/to/custom/www   # serve custom HTML instead of built-in UI
 madmail html-export /backup/www    # export the default web files
@@ -245,7 +247,7 @@ Installer / Defender / UAC: [Windows packaging](../../../packaging/windows/READM
 
 - Almost every command supports `--help` (e.g. `madmail accounts --help` or `madmail registration-tokens create --help`).
 - On **Linux**, many operators use the **admin web dashboard** when it is enabled and embedded. On **Windows** release builds the admin SPA is typically **not** embedded — use the **CLI** and `POST /api/admin` with the admin token (see [Quick Start — Windows](./02-quick-start.md)).
-- After changing ports, paths, or certain settings, a `madmail reload` (or full restart / `Restart-Service Madmail`) is often required.
+- After changing ports, paths, or other database settings, run `madmail reload`. Changes to the config file itself (for example by `html-serve` or `iroh install`) need a full restart (`systemctl restart madmail` / `Restart-Service Madmail`).
 
 For the complete list of subcommands and flags, run `madmail --help`.
 

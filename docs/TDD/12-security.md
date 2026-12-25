@@ -6,16 +6,17 @@
 **Mandatory** for all user-submitted messages (SMTP submission and IMAP APPEND).
 
 Accepted:
-- Properly formed `multipart/encrypted` PGP/MIME messages
-- Secure Join handshake messages (`Secure-Join: vc-request`)
-- Certain automated bounces (`mailer-daemon@` + `multipart/report`), including the local delivery report written when outbound federation fails
+- PGP/MIME as RFC 3156 section 4 defines it: a `multipart/encrypted` root with exactly two children, the `application/pgp-encrypted` control part and then the `application/octet-stream` data part. A lone control part, a plaintext second part, a third part, or a control part nested in an attached message is rejected. Mentioning `application/pgp-encrypted` in a header, a parameter or the body does not count.
+- Secure Join handshake messages: a `Secure-Join: vc-*` or `vg-*` header on a `multipart/mixed` message with `Secure-Join:` near the start of the body
+- Bounces: a parsed `multipart/report` root from the null reverse-path (`MAIL FROM:<>`) or a `mailer-daemon@` envelope sender, including the local delivery report written when outbound federation fails. A `multipart/report` string in the body does not count.
 
 Rejected with `523 Encryption Needed`:
 - Plain text
-- Invalid PGP structure
-- Header mismatches (MIME From != Envelope From)
+- Invalid PGP/MIME structure
 
-**Implementation**: Deep packet inspection in `pgp_verify` module (see Madmail reference).
+A submission whose MIME `From` does not match the envelope sender is rejected separately with `554` (see [SMTP server](02-smtp-server.md#error-codes-chatmail-specific)).
+
+**Implementation**: `chatmail-pgp` checks MIME structure and headers with `mail-parser`; it does not parse OpenPGP packets. SMTP DATA over 256 KiB is spooled to disk, and staged files over 512 KiB go through a constant-memory validator that streams the whole file (`enforce_encryption_file`), so a part appended after the first megabytes is still rejected. IMAP APPEND checks the whole message below 64 KiB; for larger literals it checks only the first 64 KiB it captures while streaming to disk.
 
 ### 2. No-Log Policy
 When `log off` in config (the default if `log` is omitted):
