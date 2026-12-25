@@ -392,6 +392,7 @@ impl OutboundQueue {
         reason: &str,
         kind: FailureKind,
     ) {
+        crate::failure_stats::record(&self.ctx, rcpts, reason, kind).await;
         // TDD 07-federation: each failed recipient gets its own delivery status report.
         for rcpt in rcpts {
             deliver_failure_notice(

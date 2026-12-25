@@ -130,6 +130,19 @@ Seeds `chatmail-state::EventBus` at boot; flushed every 30s by `flusher`. Requir
 
 Per-domain counters flushed from `FederationTracker` every 30s. Columns match Madmail `FederationStat` snapshot fields.
 
+## `federation_failures`
+
+Final outbound federation failures, counted per recipient domain, reason code, and hour. Holds no addresses, message IDs, or error text (No-Log).
+
+| Column | Type |
+|--------|------|
+| `domain` | TEXT |
+| `reason` | TEXT (`federation_policy`, `transport_policy`, `remote_rejected`, `bad_address`, `gave_up`, `expired`) |
+| `hour` | INTEGER unix, start of the hour |
+| `count` | INTEGER |
+
+Primary key: (`domain`, `reason`, `hour`). Written by the outbound queue; rows older than 30 days are deleted hourly by `flusher`. Read by `/admin/federation/failures` and `madmail federation failures`.
+
 ## `message_stats`
 
 | Column | Type |

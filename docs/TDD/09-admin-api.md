@@ -58,6 +58,7 @@ Madmail-compatible JSON-RPC admin API. Full operator reference: [`context/madmai
 | `/admin/federation/rules` | GET, POST, DELETE | Implemented |
 | `/admin/federation/silent-dismiss` | GET, POST, DELETE | Implemented — outbound domains accepted but not delivered (`federation_silent_dismiss` table) |
 | `/admin/federation/servers` | GET | Implemented (`FederationTracker`) |
+| `/admin/federation/failures` | GET | Implemented — final outbound failures per recipient domain and reason code (`federation_failures` table). Optional body `hours` (1–720, default 24) and `domain`; a bad value returns 400 |
 | `/admin/accounts` | GET, DELETE | Implemented |
 | `/admin/blocklist` | GET, POST, DELETE | Implemented |
 | `/admin/quota` | GET, PUT, DELETE | Implemented |

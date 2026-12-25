@@ -113,6 +113,21 @@ Critical for diagnostics:
 
 Flushed to DB every 30s. Exposed via `/admin/federation/servers`
 
+## Failure reasons (`federation_failures`)
+
+When the outbound queue drops an entry, it adds one per failed recipient to an hourly counter keyed by recipient domain and reason code (`chatmail-delivery::failure_stats`). This is the point where a local sender gets a delivery report. The write goes straight to the DB; a write error is logged and does not affect delivery.
+
+| Reason | Source |
+|--------|--------|
+| `federation_policy` | Domain policy refused an entry that was already queued |
+| `transport_policy` | Permanent failure caused by the outbound transport policy, including a 4xx from `/mxdeliv` while `smtp` is blocked |
+| `remote_rejected` | Any other permanent failure |
+| `bad_address` | Recipient address has no domain; counted under `(none)` |
+| `gave_up` | `max_tries` reached |
+| `expired` | `max_delivery_time` passed |
+
+Only the domain, code, hour, and count are stored, so the table stays within No-Log ([12-security.md](12-security.md)). Rows older than 30 days are deleted hourly. A recipient refused by the domain policy at submission never enters the queue and is not counted. Exposed via `/admin/federation/failures` and `madmail federation failures`. **Difference from v1:** v1 has no equivalent.
+
 ## Implementation modules (`crates/`)
 
 | Madmail path | madmail-v2 crate | Notes |

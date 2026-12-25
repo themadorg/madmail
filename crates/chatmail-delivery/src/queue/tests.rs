@@ -214,6 +214,17 @@ mod wiring {
         panic!("no delivery report in {}", new_dir.display());
     }
 
+    /// The failure was counted once for `other.org` under `reason`.
+    async fn assert_counted(pool: &chatmail_db::DbPool, reason: &str) {
+        let totals = chatmail_db::list_federation_failures(pool, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(totals.len(), 1, "{totals:?}");
+        assert_eq!(totals[0].domain, "other.org");
+        assert_eq!(totals[0].reason, reason);
+        assert_eq!(totals[0].count, 1);
+    }
+
     async fn wait_for_empty_queue(queue: &OutboundQueue) {
         for _ in 0..200 {
             if queue.depth().await.unwrap() == 0 {
@@ -227,6 +238,7 @@ mod wiring {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn transport_policy_block_reports_a_permanent_failure() {
         let (ctx, state, config, _dir) = setup(ALL_BLOCKED, 3).await;
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
             .enqueue(OutboundJob::single(
@@ -243,6 +255,7 @@ mod wiring {
         assert!(report.contains(ALL_BLOCKED_REASON), "{report}");
         assert!(report.contains("recipient domain other.org"), "{report}");
         assert!(report.contains("Message-ID: <q@example.org>"), "{report}");
+        assert_counted(&pool, "transport_policy").await;
         wait_for_empty_queue(&queue).await;
     }
 
@@ -263,6 +276,7 @@ mod wiring {
         )
         .await
         .unwrap();
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
             .enqueue(OutboundJob::single(
@@ -279,6 +293,7 @@ mod wiring {
             report.contains("smtp blocked by outbound transport policy"),
             "{report}"
         );
+        assert_counted(&pool, "gave_up").await;
         wait_for_empty_queue(&queue).await;
     }
 
@@ -297,6 +312,7 @@ mod wiring {
         meta.last_error = Some("peer unreachable: connection refused".into());
         store.update_meta(&meta).await.unwrap();
 
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         let report = wait_for_report(&state).await;
         assert!(
@@ -309,6 +325,7 @@ mod wiring {
             "{report}"
         );
         assert!(report.contains("Message-ID: <q@example.org>"), "{report}");
+        assert_counted(&pool, "expired").await;
         wait_for_empty_queue(&queue).await;
     }
 
