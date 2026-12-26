@@ -1,4 +1,4 @@
-//! HTTP/WebIMAP helpers mirroring the `/app` Delta Chat web client flow.
+//! HTTP/WebIMAP helpers for the flow of a web client.
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ pub struct RegisteredUser {
     pub password: String,
 }
 
-/// `POST /new` — auto-register (same as web app connect step 1).
+/// `POST /new` — auto-register (the first step of a web client).
 pub async fn http_register(http_addr: std::net::SocketAddr) -> RegisteredUser {
     let (status, body) = http_request(http_addr, "POST", "/new", &[], None).await;
     assert_eq!(status, 200, "POST /new failed: {body}");
@@ -24,7 +24,7 @@ pub async fn http_register(http_addr: std::net::SocketAddr) -> RegisteredUser {
     RegisteredUser { email, password }
 }
 
-/// `GET /webimap/mailboxes` — verify credentials (web app connect step 3).
+/// `GET /webimap/mailboxes` — verify credentials (the login step of a web client).
 pub async fn webimap_login(http_addr: std::net::SocketAddr, user: &RegisteredUser) {
     let (status, body) = http_request(
         http_addr,
@@ -121,7 +121,7 @@ Content-Type: application/octet-stream\r\n\
     )
 }
 
-/// Encrypted 1:1 chat message (`app.js` `sendMessage` shape).
+/// Encrypted 1:1 chat message in the form a web client sends.
 pub fn build_encrypted_chat_raw(from: &str, to: &str, chat_text: &str) -> String {
     let domain = from.rsplit('@').next().unwrap_or("test");
     let msg_id = format!("<chat-{domain}@{domain}>");

@@ -648,7 +648,7 @@ matching installation and connection commands while keeping shared migration ste
 This is the site embedded in `chatmail-www`, not the marketing site above.
 
 Three tests in `crates/chatmail-www/src/tests.rs` walk the embedded tree. Every
-`.html` page except `app.html` must declare a favicon and carry the colour-mode
+`.html` page must declare a favicon and carry the colour-mode
 control, so a page added later without either fails immediately. Every page
 carrying the copied icon artwork must also carry the Lucide and Feather notices,
 keyed on the artwork rather than on a list of pages, so adding the control

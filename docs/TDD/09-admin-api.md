@@ -234,7 +234,6 @@ Madmail embeds `internal/endpoint/chatmail/www/` as the main site (index, docs, 
 | `/qr` | QR PNG for `dclogin:` links |
 | `/docs/` | Operator documentation |
 | `/share` | Contact share form |
-| `/app` | Delta Chat web client shell |
 
 Mounted on the HTTP listener together with `/mxdeliv` and `/api/admin` (see `crates/chatmail/src/servers.rs`).
 

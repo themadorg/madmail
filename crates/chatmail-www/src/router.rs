@@ -180,7 +180,6 @@ pub fn www_router(state: WwwState) -> Router {
             "/share",
             get(handlers::share_get).post(handlers::share_post),
         )
-        .route("/app", get(handlers::app_page))
         .route("/docs", get(handlers::docs_redirect))
         .route("/docs/", get(handlers::docs_index))
         .route("/docs/{*path}", get(handlers::docs_path))
