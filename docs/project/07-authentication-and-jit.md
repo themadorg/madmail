@@ -113,7 +113,7 @@ After `/new`, the client still has to do a real IMAP/SMTP login (which will succ
 - "User cannot register" → check `JIT_REGISTRATION_ENABLED` / `REGISTRATION_OPEN` in settings, and that the domain matches `jit_domain` if set.
 - "Password rejected after registration" → normalization difference between registration and login, or hashing mismatch.
 - "Account disappeared after first login" → registration token validation failed in `record_first_login`.
-- "Works in Delta Chat but not via webmail" → different credential policy or domain handling.
+- "Works in Delta Chat but not in another mail client" → different credential policy or domain handling.
 
 Useful queries:
 ```sql

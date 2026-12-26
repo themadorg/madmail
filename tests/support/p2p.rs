@@ -24,7 +24,7 @@ pub async fn http_register(http_addr: std::net::SocketAddr) -> RegisteredUser {
     RegisteredUser { email, password }
 }
 
-/// `GET /webimap/mailboxes` — verify credentials (web app connect step 3).
+/// `GET /webimap/mailboxes` — verify credentials (the login step of a web client).
 pub async fn webimap_login(http_addr: std::net::SocketAddr, user: &RegisteredUser) {
     let (status, body) = http_request(
         http_addr,
@@ -121,7 +121,7 @@ Content-Type: application/octet-stream\r\n\
     )
 }
 
-/// Encrypted 1:1 chat message (`app.js` `sendMessage` shape).
+/// Encrypted 1:1 chat message in the form a web client sends.
 pub fn build_encrypted_chat_raw(from: &str, to: &str, chat_text: &str) -> String {
     let domain = from.rsplit('@').next().unwrap_or("test");
     let msg_id = format!("<chat-{domain}@{domain}>");

@@ -61,15 +61,15 @@ This is very useful when you run a public or community server — users can read
 ## Security Considerations for Web Access
 
 - All modern chatmail servers redirect HTTP to HTTPS when a proper certificate is installed.
-- The web interfaces use the same login system as normal IMAP/SMTP (the user’s regular password).
-- Even if someone only uses the web interface, their messages are still stored encrypted on disk (following the normal PGP-only rules).
+- Clients that connect through WebIMAP and WebSMTP log in with the same address and password as IMAP and SMTP.
+- Messages sent through WebSMTP follow the same PGP-only rules as SMTP.
 
-## When to Recommend Web Access
+## When to Recommend the Web Pages
 
 - For creating an account or reading the server's documentation
 - For the initial contact-sharing step before switching to Delta Chat
 
-Most regular users will still prefer Delta Chat on their phone and desktop for daily use.
+For daily messaging, recommend Delta Chat on phone and desktop.
 
 ## Next
 
