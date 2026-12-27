@@ -18,51 +18,30 @@
 
 use std::collections::HashMap;
 
-use chatmail_db::FederationFailureReason;
+use chatmail_db::{failure_domain, FederationFailureReason};
 use tracing::warn;
 
-use crate::dsn::FailureKind;
 use crate::router::DeliveryContext;
 
-/// Marker shared by every reason the outbound transport policy produces.
-const TRANSPORT_POLICY_MARKER: &str = "blocked by outbound transport policy";
-const FEDERATION_POLICY_REASON: &str = "Federation policy rejection";
-const BAD_ADDRESS_REASON: &str = "bad rcpt address";
-
-/// Map a final failure to its reason code.
-///
-/// An expiry or a `max_tries` give-up is classified by `kind`. A permanent failure is
-/// classified from the reason text `transport::deliver_remote` produced: this server's
-/// domain policy, the transport policy (also when a peer's 4xx was final only because
-/// `smtp` is blocked, as TDD 07 treats it), an unparsable address, or else the peer.
-pub fn classify(kind: FailureKind, reason: &str) -> FederationFailureReason {
-    match kind {
-        FailureKind::Expired => FederationFailureReason::Expired,
-        FailureKind::GaveUp => FederationFailureReason::GaveUp,
-        FailureKind::Permanent => {
-            if reason == FEDERATION_POLICY_REASON {
-                FederationFailureReason::FederationPolicy
-            } else if reason == BAD_ADDRESS_REASON {
-                FederationFailureReason::BadAddress
-            } else if reason.contains(TRANSPORT_POLICY_MARKER) {
-                FederationFailureReason::TransportPolicy
-            } else {
-                FederationFailureReason::RemoteRejected
-            }
-        }
+/// Reason code for a message whose retries ended: the peer's refusal when the last attempt
+/// got one, else `ended` (`max_tries` reached or `max_delivery_time` passed).
+pub fn unless_refused(refused: bool, ended: FederationFailureReason) -> FederationFailureReason {
+    if refused {
+        FederationFailureReason::RemoteRejected
+    } else {
+        ended
     }
 }
 
 /// Recipient domain for counting, or `None` when the address has no domain.
-fn rcpt_domain(rcpt: &str) -> Option<String> {
+pub fn rcpt_domain(rcpt: &str) -> Option<String> {
     let (_, domain) = rcpt.rsplit_once('@')?;
-    let domain = domain.trim().trim_end_matches('.');
-    (!domain.is_empty()).then(|| domain.to_ascii_lowercase())
+    let domain = failure_domain(domain);
+    (!domain.trim_matches(['[', ']']).is_empty()).then_some(domain)
 }
 
 /// Count one failure per recipient. A store error is logged and does not affect delivery.
-pub async fn record(ctx: &DeliveryContext, rcpts: &[String], reason: &str, kind: FailureKind) {
-    let code = classify(kind, reason);
+pub async fn record(ctx: &DeliveryContext, rcpts: &[String], cause: FederationFailureReason) {
     let mut per_domain: HashMap<String, i64> = HashMap::new();
     for rcpt in rcpts {
         let domain = rcpt_domain(rcpt).unwrap_or_else(|| "(none)".to_string());
@@ -74,9 +53,9 @@ pub async fn record(ctx: &DeliveryContext, rcpts: &[String], reason: &str, kind:
         .unwrap_or(0);
     for (domain, count) in per_domain {
         if let Err(error) =
-            chatmail_db::record_federation_failures(&ctx.pool, &domain, code, count, now).await
+            chatmail_db::record_federation_failures(&ctx.pool, &domain, cause, count, now).await
         {
-            warn!(%domain, reason = code.as_str(), %error, "failed to count federation failure");
+            warn!(%domain, reason = cause.as_str(), %error, "failed to count federation failure");
         }
     }
 }
@@ -87,48 +66,20 @@ mod tests {
     use FederationFailureReason::*;
 
     #[test]
-    fn classifies_by_kind_and_reason() {
-        assert_eq!(classify(FailureKind::Expired, "anything"), Expired);
-        assert_eq!(
-            classify(FailureKind::GaveUp, "503 Service Unavailable"),
-            GaveUp
-        );
-        assert_eq!(
-            classify(FailureKind::Permanent, FEDERATION_POLICY_REASON),
-            FederationPolicy
-        );
-        assert_eq!(
-            classify(FailureKind::Permanent, BAD_ADDRESS_REASON),
-            BadAddress
-        );
-        assert_eq!(
-            classify(
-                FailureKind::Permanent,
-                &format!(
-                    "{} (recipient domain x.test)",
-                    chatmail_state::ALL_BLOCKED_REASON
-                )
-            ),
-            TransportPolicy
-        );
-        assert_eq!(
-            classify(
-                FailureKind::Permanent,
-                "404 Not Found; smtp blocked by outbound transport policy (recipient domain x.test)"
-            ),
-            TransportPolicy
-        );
-        assert_eq!(
-            classify(FailureKind::Permanent, "https: 403 Forbidden"),
-            RemoteRejected
-        );
+    fn a_refusal_wins_over_how_the_retries_ended() {
+        assert_eq!(unless_refused(true, GaveUp), RemoteRejected);
+        assert_eq!(unless_refused(true, Expired), RemoteRejected);
+        assert_eq!(unless_refused(false, GaveUp), GaveUp);
+        assert_eq!(unless_refused(false, Expired), Expired);
     }
 
     #[test]
     fn rcpt_domain_normalizes() {
         assert_eq!(rcpt_domain("a@Peer.Example."), Some("peer.example".into()));
         assert_eq!(rcpt_domain("a@[1.2.3.4]"), Some("[1.2.3.4]".into()));
-        assert_eq!(rcpt_domain("nodomain"), None);
-        assert_eq!(rcpt_domain("a@"), None);
+        assert_eq!(rcpt_domain("a@1.2.3.4"), Some("[1.2.3.4]".into()));
+        for none in ["nodomain", "a@", "a@.", "a@[]"] {
+            assert_eq!(rcpt_domain(none), None, "{none}");
+        }
     }
 }

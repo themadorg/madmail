@@ -19,17 +19,17 @@ madmail federation failures [--since DURATION] [--domain DOMAIN]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--since <DURATION>` | `24h` | Window to report, such as `1h`, `24h`, or `7d`. At most `30d`. Counts are hourly, so the start is rounded down to the hour. |
-| `--domain <DOMAIN>` | all | Only show this recipient domain. |
+| `--domain <DOMAIN>` | all | Only show this recipient domain. An IP address works with or without brackets. |
 
 ## Reasons
 
 | Reason | Meaning | What to check |
 |--------|---------|---------------|
 | `federation_policy` | This server's accept/reject domain policy refused a message that was already queued. | [`federation list`](federation-list.md) |
-| `transport_policy` | The outbound transport policy left no usable path. This includes a 4xx from the other server when `smtp` is blocked, because no fallback is left. | [`federation transport`](federation-transport.md) |
-| `remote_rejected` | The other server refused the message permanently. | The sender's delivery report |
-| `bad_address` | The recipient address has no domain. It is listed under the domain `(none)`. | The sender's delivery report |
-| `gave_up` | Temporary errors until `max_tries` was reached. | Whether the other server is reachable |
+| `transport_policy` | The outbound transport policy left no usable path. This includes a server that has no `/mxdeliv` when `smtp` is blocked, because no other path is left. | [`federation transport`](federation-transport.md) |
+| `remote_rejected` | The other server was reached and refused the message, for example because it blocks this server or does not know the recipient. | The sender's delivery report, which has the other server's answer |
+| `bad_address` | The recipient address has no domain, such as `user@`. It is listed under the domain `(none)`. | The sender's delivery report |
+| `gave_up` | Temporary errors until `max_tries` was reached, such as no connection or a busy server. | Whether the other server is reachable |
 | `expired` | The message passed the maximum time in the queue. | Whether the other server is reachable |
 
 A recipient that the domain policy refuses at submission never enters the queue. The sending client gets the error directly, and it is not counted here.

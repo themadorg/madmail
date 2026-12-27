@@ -21,7 +21,7 @@
 //! The sender still gets the full reason in their delivery report.
 
 use crate::pool::DbPool;
-use chatmail_types::Result;
+use chatmail_types::{wrap_ip_domain, Result};
 
 /// Why an outbound federation delivery finally failed. Stored as [`Self::as_str`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,7 +32,7 @@ pub enum FederationFailureReason {
     TransportPolicy,
     /// The peer refused the message permanently.
     RemoteRejected,
-    /// The recipient address could not be parsed.
+    /// The recipient address has no domain.
     BadAddress,
     /// Temporary failures until `max_tries` was reached.
     GaveUp,
@@ -70,6 +70,12 @@ pub fn failure_hour(unix: i64) -> i64 {
     unix - unix.rem_euclid(3600)
 }
 
+/// Spelling of `domain` in the table and in queries: lower case, no trailing dot, and an
+/// IPv4 address in brackets as in recipient addresses.
+pub fn failure_domain(domain: &str) -> String {
+    wrap_ip_domain(domain.trim().trim_end_matches('.')).to_ascii_lowercase()
+}
+
 /// Add `count` failures for `domain` and `reason` to the bucket of the hour containing `now`.
 pub async fn record_federation_failures(
     pool: &DbPool,
@@ -85,7 +91,7 @@ pub async fn record_federation_failures(
         pool,
         "INSERT INTO federation_failures (domain, reason, hour, count) VALUES (?, ?, ?, ?) \
          ON CONFLICT(domain, reason, hour) DO UPDATE SET count = federation_failures.count + excluded.count",
-        domain.trim_end_matches('.').to_ascii_lowercase(),
+        failure_domain(domain),
         reason.as_str(),
         failure_hour(now),
         count
@@ -114,7 +120,8 @@ pub struct FederationFailureTotal {
 /// Totals per domain and reason for buckets whose hour overlaps `[since, now]`.
 ///
 /// Counts are kept per hour, so `since` is rounded down to the start of its hour.
-/// Results are ordered by count, highest first.
+/// Results are ordered by count, highest first. `domain` may be an IP address with or
+/// without brackets.
 pub async fn list_federation_failures(
     pool: &DbPool,
     since: i64,
@@ -129,7 +136,7 @@ pub async fn list_federation_failures(
              FROM federation_failures WHERE hour >= ? AND domain = ? \
              GROUP BY domain, reason ORDER BY 3 DESC, domain, reason",
             since_hour,
-            d.trim_end_matches('.').to_ascii_lowercase()
+            failure_domain(d)
         )?,
         None => crate::db_fetch_all!(
             pool,
@@ -207,6 +214,28 @@ mod tests {
             .unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].reason, "expired");
+    }
+
+    #[tokio::test]
+    async fn ip_domain_is_found_with_and_without_brackets() {
+        let pool = init_memory_db().await.unwrap();
+        for (stored, count) in [("[192.0.2.7]", 2), ("192.0.2.7", 1), ("2001:db8::7", 4)] {
+            record_federation_failures(&pool, stored, GaveUp, count, NOW)
+                .await
+                .unwrap();
+        }
+        for (filter, domain, count) in [
+            ("192.0.2.7", "[192.0.2.7]", 3),
+            ("[192.0.2.7]", "[192.0.2.7]", 3),
+            ("2001:DB8::7", "2001:db8::7", 4),
+            ("[2001:db8::7]", "2001:db8::7", 4),
+        ] {
+            let rows = list_federation_failures(&pool, NOW, Some(filter))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{filter}");
+            assert_eq!((rows[0].domain.as_str(), rows[0].count), (domain, count));
+        }
     }
 
     #[tokio::test]

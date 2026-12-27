@@ -56,8 +56,9 @@ pub use endpoint_cache::{
     set_endpoint_override, EndpointOverrideRow,
 };
 pub use federation_failures::{
-    failure_hour, list_federation_failures, prune_federation_failures, record_federation_failures,
-    FederationFailureReason, FederationFailureTotal, FEDERATION_FAILURE_RETENTION_SECS,
+    failure_domain, failure_hour, list_federation_failures, prune_federation_failures,
+    record_federation_failures, FederationFailureReason, FederationFailureTotal,
+    FEDERATION_FAILURE_RETENTION_SECS,
 };
 pub use federation_policy::{
     federation_policy_label, normalize_federation_domain, parse_federation_policy_label,
