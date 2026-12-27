@@ -67,7 +67,7 @@ Environment substitution `{env:VAR}` in values is expanded when the variable is 
 | `retention` | `retention` (e.g. `24h`) — hourly maildir purge when server runs; see [`21-scheduled-maintenance.md`](21-scheduled-maintenance.md) |
 | `unused_account_retention` | `unused_account_retention` (e.g. `720h`) — delete never-logged-in accounts |
 | `appendlimit` | `appendlimit` (e.g. `32M`) |
-| `mail_fsync` | `mail_fsync` — `always` (default), `optimized`, or `never` (Dovecot parity; see [`04-storage-layer.md`](04-storage-layer.md)) |
+| `mail_fsync` | `mail_fsync` — `always`, `optimized` (default), or `never` (Dovecot parity; see [`04-storage-layer.md`](04-storage-layer.md)) |
 | `blob_dedup` | `blob_dedup` — `on` (default) or `off`; content-addressed dedup under `{state_dir}/blobs/` |
 
 ### `smtp` / `submission` blocks

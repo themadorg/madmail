@@ -62,7 +62,7 @@ async fn securejoin_vc_request_smtp_to_imap() {
     );
 }
 
-/// Web app path: POST `/webimap/send` (not raw SMTP) must deliver vc-request to INBOX.
+/// POST `/webimap/send` (not raw SMTP) must deliver vc-request to INBOX.
 #[tokio::test]
 async fn securejoin_webimap_send_delivers_vc_request() {
     let dir = tempfile::tempdir().expect("tempdir");

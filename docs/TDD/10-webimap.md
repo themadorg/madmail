@@ -38,7 +38,7 @@ CORS (shared with `POST /new`): when browser access is on (WebIMAP **and** WebSM
 | GET | `/webimap/messages?mailbox=&since_uid=&wait=` | WebIMAP | Long-poll up to `wait` seconds (max 120) |
 | GET | `/webimap/message/{uid}?mailbox=` | WebIMAP | Full `MessageDetail` |
 | DELETE | `/webimap/message/{uid}` | WebIMAP | Delete by UID |
-| DELETE | `/webimap/messages/{mailbox}/{uid}` | WebIMAP | Alias used by `/app` |
+| DELETE | `/webimap/messages/{mailbox}/{uid}` | WebIMAP | Alias |
 | POST | `/webimap/message/flags` | WebIMAP | Flag ops acknowledged (no persistent flags in maildir v1) |
 | POST | `/webimap/send` | WebSMTP | JSON `{from,to,body}` — `from` forced to authenticated user |
 | POST | `/websmtp/send` | WebSMTP | Legacy alias (same handler) |

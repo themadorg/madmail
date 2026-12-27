@@ -15,7 +15,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Madmail-compatible WebIMAP REST + WebSocket for the `/app` web UI.
+//! Madmail-compatible WebIMAP REST + WebSocket for web clients and bots.
 
 use std::time::Duration;
 
@@ -406,7 +406,7 @@ pub async fn message_delete(
     delete_by_uid(&st, headers, path.uid, q.mailbox).await
 }
 
-/// DELETE `/webimap/messages/:mailbox/:uid` (path used by app.js)
+/// DELETE `/webimap/messages/:mailbox/:uid` (alias)
 pub async fn messages_delete(
     State(st): State<WwwState>,
     headers: HeaderMap,

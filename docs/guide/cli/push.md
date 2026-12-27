@@ -69,6 +69,6 @@ Schema: [json-output.md](json-output.md#push).
 
 
 ---
-[← CLI index](README.md) · [Global flags](global-flags.md)
+[← CLI index](README.md) · [Push notifications guide](../push-notifications.md) · [Global flags](global-flags.md)
 
 [Source: `crates/chatmail/src/ctl/push.rs`](https://github.com/themadorg/madmail/blob/main/crates/chatmail/src/ctl/push.rs)
