@@ -897,6 +897,30 @@ Does not create a key (`generated` is always `false`). Missing key or IP-literal
 }
 ```
 
+### `federation failures`
+
+```json
+{
+  "ok": true,
+  "command": "federation failures",
+  "data": {
+    "since": 1799913600,
+    "domain": null,
+    "failures": [
+      {
+        "domain": "partner.org",
+        "reason": "expired",
+        "count": 3,
+        "last_hour": 1799996400
+      }
+    ],
+    "total": 3
+  }
+}
+```
+
+`since` and `last_hour` are unix seconds at the start of an hour. `domain` is the `--domain` filter, or `null`. `failures` is ordered by `count`, highest first. Reason codes are listed in [`federation failures`](federation-failures.md#reasons).
+
 ### `federation transport status`
 
 ```json

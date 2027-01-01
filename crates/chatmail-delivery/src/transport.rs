@@ -15,13 +15,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use chatmail_db::FederationFailureReason;
 use chatmail_state::TransportPolicy;
 use chatmail_types::is_ipv4_literal;
 use reqwest::Client;
 use tracing::debug;
 use tracing::warn;
 
+use crate::failure_stats::rcpt_domain;
 use crate::federation_http::{federation_http_client, is_cleartext_redirect_blocked};
+use crate::federation_smtp::SmtpAnswer;
 use crate::queue::MAX_RCPTS_PER_DOMAIN_BATCH;
 use crate::router::{DeliveryContext, OutboundJob};
 
@@ -30,21 +33,27 @@ pub enum DeliveryOutcome {
     Success,
     Temporary {
         reason: String,
+        /// The peer refused this attempt permanently (see [`refused_by_peer`]).
+        refused: bool,
     },
     Permanent {
         reason: String,
+        cause: FederationFailureReason,
     },
     /// Multi-chunk domain batch where some chunks succeeded and remaining recipients need retry.
     PartialTemporary {
         delivered_count: usize,
         failed_rcpts: Vec<String>,
         reason: String,
+        /// The peer refused every remaining recipient permanently.
+        refused: bool,
     },
     /// Multi-chunk domain batch where some chunks succeeded and remaining recipients failed permanently.
     PartialPermanent {
         delivered_count: usize,
         failed_rcpts: Vec<String>,
         reason: String,
+        cause: FederationFailureReason,
     },
 }
 
@@ -59,10 +68,11 @@ enum FederationTarget {
 
 pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> DeliveryOutcome {
     let domain = match job.rcpt_to.rsplit_once('@') {
-        Some((_, d)) => d.to_string(),
-        None => {
+        Some((_, d)) if rcpt_domain(&job.rcpt_to).is_some() => d.to_string(),
+        _ => {
             return DeliveryOutcome::Permanent {
                 reason: "bad rcpt address".into(),
+                cause: FederationFailureReason::BadAddress,
             };
         }
     };
@@ -76,6 +86,7 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
     {
         return DeliveryOutcome::Permanent {
             reason: "Federation policy rejection".into(),
+            cause: FederationFailureReason::FederationPolicy,
         };
     }
 
@@ -88,7 +99,10 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
             chatmail_state::ALL_BLOCKED_REASON
         );
         warn!(rcpt = %job.rcpt_to, error = %reason, "federation: all transports blocked");
-        return DeliveryOutcome::Permanent { reason };
+        return DeliveryOutcome::Permanent {
+            reason,
+            cause: FederationFailureReason::TransportPolicy,
+        };
     }
 
     ctx.state.federation_tracker.increment_queue(&domain);
@@ -161,6 +175,7 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
                     PostError {
                         reason: format!("mxdeliv task join error: {e}"),
                         permanent: false,
+                        refused: false,
                         scheme: "HTTP",
                     },
                 ));
@@ -176,11 +191,13 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
     let mut still_failed_rcpts: Vec<String> = Vec::new();
     let mut last_reason = String::new();
     let mut all_permanent = true;
+    let mut all_refused = true;
 
     if !transports.smtp {
         for (rcpts, err) in failed_chunks {
             record_failure(ctx, &domain, err.scheme);
             all_permanent &= err.permanent;
+            all_refused &= err.refused;
             last_reason = format!(
                 "{}; smtp blocked by outbound transport policy (recipient domain {domain})",
                 err.reason
@@ -193,21 +210,25 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
                     delivered_count,
                     failed_rcpts: still_failed_rcpts,
                     reason: last_reason,
+                    cause: smtp_blocked_cause(all_refused),
                 }
             } else {
                 DeliveryOutcome::PartialTemporary {
                     delivered_count,
                     failed_rcpts: still_failed_rcpts,
                     reason: last_reason,
+                    refused: all_refused,
                 }
             }
         } else if all_permanent {
             DeliveryOutcome::Permanent {
                 reason: last_reason,
+                cause: smtp_blocked_cause(all_refused),
             }
         } else {
             DeliveryOutcome::Temporary {
                 reason: last_reason,
+                refused: all_refused,
             }
         };
     }
@@ -240,6 +261,7 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
             }
             Err(e) => {
                 record_failure(ctx, &domain, "SMTP");
+                all_refused &= refused_by_peer(http_err.refused, e.answer);
                 last_reason = format!("federation failed (http: {}; smtp: {e})", http_err.reason);
                 still_failed_rcpts.extend(rcpts);
             }
@@ -253,10 +275,12 @@ pub async fn deliver_remote(ctx: &DeliveryContext, job: &OutboundJob) -> Deliver
             delivered_count,
             failed_rcpts: still_failed_rcpts,
             reason: last_reason,
+            refused: all_refused,
         }
     } else {
         DeliveryOutcome::Temporary {
             reason: last_reason,
+            refused: all_refused,
         }
     }
 }
@@ -310,9 +334,15 @@ async fn deliver_domain_chunk(
             "federation: SMTP blocked by transport policy"
         );
         return if http_error.permanent {
-            DeliveryOutcome::Permanent { reason }
+            DeliveryOutcome::Permanent {
+                reason,
+                cause: smtp_blocked_cause(http_error.refused),
+            }
         } else {
-            DeliveryOutcome::Temporary { reason }
+            DeliveryOutcome::Temporary {
+                reason,
+                refused: http_error.refused,
+            }
         };
     }
 
@@ -322,6 +352,7 @@ async fn deliver_domain_chunk(
         error = %http_error.reason,
         "federation: HTTP /mxdeliv failed, trying SMTP fallback"
     );
+    let http_refused = http_error.refused;
     let http_reason = http_error.reason;
 
     let smtp_host = match target {
@@ -355,6 +386,7 @@ async fn deliver_domain_chunk(
             record_failure(ctx, domain, "SMTP");
             DeliveryOutcome::Temporary {
                 reason: format!("federation failed (http: {http_reason}; smtp: {e})"),
+                refused: refused_by_peer(http_refused, e.answer),
             }
         }
     }
@@ -382,9 +414,39 @@ fn helo_name_for(ctx: &DeliveryContext) -> String {
     }
 }
 
+/// Whether the peer refused the message, given its `/mxdeliv` and SMTP answers.
+///
+/// An SMTP reply decides. Without one, for example when port 25 is closed, the
+/// `/mxdeliv` answer does.
+fn refused_by_peer(http_refused: bool, smtp: SmtpAnswer) -> bool {
+    match smtp {
+        SmtpAnswer::Refused => true,
+        SmtpAnswer::Deferred => false,
+        SmtpAnswer::None => http_refused,
+    }
+}
+
+/// Cause of a permanent `/mxdeliv` failure while the policy blocks SMTP: the peer when it
+/// refused the message, else the policy that leaves no other path.
+fn smtp_blocked_cause(refused: bool) -> FederationFailureReason {
+    if refused {
+        FederationFailureReason::RemoteRejected
+    } else {
+        FederationFailureReason::TransportPolicy
+    }
+}
+
+/// A 4xx from `/mxdeliv` that refuses the message itself. 404 and 405 only mean that the
+/// peer has no `/mxdeliv`; 408, 425 and 429 ask to try again.
+fn status_refuses_message(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && !matches!(status.as_u16(), 404 | 405 | 408 | 425 | 429)
+}
+
 struct PostError {
     reason: String,
     permanent: bool,
+    /// The peer refused the message itself (see [`status_refuses_message`]).
+    refused: bool,
     /// Last `/mxdeliv` scheme tried or blocked (`"HTTPS"` / `"HTTP"`), for federation stats.
     scheme: &'static str,
 }
@@ -405,6 +467,7 @@ async fn try_mxdeliv_host(
         return Err(PostError {
             reason: format!("{HTTPS_BLOCKED}; {HTTP_BLOCKED}"),
             permanent: true,
+            refused: false,
             scheme: "HTTPS",
         });
     }
@@ -429,6 +492,7 @@ async fn try_mxdeliv_host(
         return Err(PostError {
             reason: format!("{https_reason}; {HTTP_BLOCKED}"),
             permanent: false,
+            refused: false,
             scheme: "HTTPS",
         });
     }
@@ -442,6 +506,7 @@ async fn try_mxdeliv_host(
                 None => format!("{HTTPS_BLOCKED}; http: {}", e2.reason),
             },
             permanent: e2.permanent,
+            refused: e2.refused,
             scheme: "HTTP",
         }),
     }
@@ -462,6 +527,7 @@ async fn try_mxdeliv_url(
             return Err(PostError {
                 reason: format!("{HTTPS_BLOCKED}; {HTTP_BLOCKED}"),
                 permanent: true,
+                refused: false,
                 scheme: "HTTPS",
             });
         }
@@ -471,6 +537,7 @@ async fn try_mxdeliv_url(
             Err(e) => Err(PostError {
                 reason: format!("{HTTPS_BLOCKED}; http: {}", e.reason),
                 permanent: e.permanent,
+                refused: e.refused,
                 scheme: "HTTP",
             }),
         };
@@ -479,6 +546,7 @@ async fn try_mxdeliv_url(
         return Err(PostError {
             reason: format!("{HTTP_BLOCKED} (endpoint rewrite {url})"),
             permanent: true,
+            refused: false,
             scheme: "HTTP",
         });
     }
@@ -493,6 +561,7 @@ async fn try_mxdeliv_url(
                 Err(e2) => Err(PostError {
                     reason: format!("https: {}; http: {}", e.reason, e2.reason),
                     permanent: e2.permanent,
+                    refused: e2.refused,
                     scheme: "HTTP",
                 }),
             }
@@ -500,6 +569,7 @@ async fn try_mxdeliv_url(
         Err(e) if https => Err(PostError {
             reason: format!("https: {}; {HTTP_BLOCKED}", e.reason),
             permanent: false,
+            refused: false,
             scheme: "HTTPS",
         }),
         Err(e) => Err(e),
@@ -526,12 +596,14 @@ async fn post_mxdeliv(
             PostError {
                 reason: format!("{HTTP_BLOCKED} (refused redirect from {url})"),
                 permanent: true,
+                refused: false,
                 scheme,
             }
         } else {
             PostError {
                 reason: e.to_string(),
                 permanent: false,
+                refused: false,
                 scheme,
             }
         }
@@ -548,6 +620,7 @@ async fn post_mxdeliv(
                 res.status().canonical_reason().unwrap_or("")
             ),
             permanent: true,
+            refused: status_refuses_message(res.status()),
             scheme,
         });
     }
@@ -558,6 +631,7 @@ async fn post_mxdeliv(
             res.status().canonical_reason().unwrap_or("")
         ),
         permanent: false,
+        refused: false,
         scheme,
     })
 }
@@ -846,7 +920,7 @@ mod tests {
         let (outcome, ctx, _dir) = deliver_via(HTTPS_ONLY, &host).await;
         assert_eq!(requests(&peer).await, 0, "http:// must not be dialed");
         match outcome {
-            DeliveryOutcome::Temporary { reason } => {
+            DeliveryOutcome::Temporary { reason, .. } => {
                 assert!(reason.contains(HTTP_BLOCKED), "{reason}");
                 assert!(
                     reason.contains("smtp blocked by outbound transport policy"),
@@ -878,7 +952,7 @@ mod tests {
 
         let (outcome, ctx, _dir) = deliver_via(HTTPS_ONLY, &format!("http://{addr}/mxdeliv")).await;
         match outcome {
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, .. } => {
                 assert!(reason.contains(HTTP_BLOCKED), "{reason}");
                 assert!(reason.contains(RCPT_DOMAIN), "{reason}");
             }
@@ -889,7 +963,7 @@ mod tests {
         let (outcome, _ctx, _dir) =
             deliver_via(HTTPS_ONLY, &format!("https://{addr}/mxdeliv")).await;
         match outcome {
-            DeliveryOutcome::Temporary { reason } => {
+            DeliveryOutcome::Temporary { reason, .. } => {
                 assert!(reason.contains(HTTP_BLOCKED), "{reason}");
             }
             other => panic!("expected temporary failure, got {other:?}"),
@@ -903,7 +977,7 @@ mod tests {
         let url = format!("http://{}/mxdeliv", peer.address());
         let (outcome, ctx, _dir) = deliver_via(NO_SMTP, &url).await;
         match outcome {
-            DeliveryOutcome::Temporary { reason } => {
+            DeliveryOutcome::Temporary { reason, .. } => {
                 assert!(reason.contains("503"), "{reason}");
                 assert!(
                     reason.contains("smtp blocked by outbound transport policy"),
@@ -924,7 +998,7 @@ mod tests {
         let url = format!("http://{}/mxdeliv", peer.address());
         let (outcome, ctx, _dir) = deliver_via(NO_SMTP, &url).await;
         match outcome {
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, .. } => {
                 assert!(reason.contains("404"), "{reason}");
                 assert!(
                     reason.contains("smtp blocked by outbound transport policy"),
@@ -955,7 +1029,7 @@ mod tests {
         )
         .await;
         match outcome {
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, .. } => {
                 assert!(
                     reason.starts_with(chatmail_state::ALL_BLOCKED_REASON),
                     "{reason}"
@@ -1002,7 +1076,7 @@ mod tests {
         )
         .await;
         match outcome {
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, .. } => {
                 assert!(
                     reason.starts_with(chatmail_state::ALL_BLOCKED_REASON),
                     "{reason}"
@@ -1020,14 +1094,14 @@ mod tests {
         let job =
             |rcpt: &str| OutboundJob::single("a@example.org".into(), rcpt.into(), b"x".to_vec());
         match deliver_remote(&ctx, &job("no-at-sign")).await {
-            DeliveryOutcome::Permanent { reason } => assert_eq!(reason, "bad rcpt address"),
+            DeliveryOutcome::Permanent { reason, .. } => assert_eq!(reason, "bad rcpt address"),
             other => panic!("{other:?}"),
         }
         ctx.state
             .federation_policy
             .set_global_mode(chatmail_state::PolicyMode::Reject);
         match deliver_remote(&ctx, &job(&format!("b@{RCPT_DOMAIN}"))).await {
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, .. } => {
                 assert_eq!(reason, "Federation policy rejection")
             }
             other => panic!("{other:?}"),
@@ -1048,12 +1122,56 @@ mod tests {
         let url = format!("https://{}/mxdeliv", peer.address());
         let (outcome, _ctx, _dir) = deliver_via(NO_SMTP, &url).await;
         match outcome {
-            DeliveryOutcome::Temporary { reason } => {
+            DeliveryOutcome::Temporary { reason, .. } => {
                 assert!(reason.contains("https:"), "{reason}");
                 assert!(reason.contains("http:"), "{reason}");
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A `/mxdeliv` 4xx is final while SMTP is blocked. It counts for the peer when the peer
+    /// refused the message, and for the policy when only the blocked SMTP path was left.
+    #[tokio::test]
+    async fn smtp_blocked_client_error_names_who_refused() {
+        use FederationFailureReason::{RemoteRejected, TransportPolicy as Policy};
+        for (status, expected) in [
+            (403, RemoteRejected),
+            (413, RemoteRejected),
+            (404, Policy),
+            (405, Policy),
+            (429, Policy),
+        ] {
+            let peer = http_peer(status).await;
+            let url = format!("http://{}/mxdeliv", peer.address());
+            match deliver_via(NO_SMTP, &url).await.0 {
+                DeliveryOutcome::Permanent { cause, .. } => assert_eq!(cause, expected, "{status}"),
+                other => panic!("{status}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn smtp_reply_decides_before_the_http_answer() {
+        assert!(refused_by_peer(false, SmtpAnswer::Refused));
+        assert!(!refused_by_peer(true, SmtpAnswer::Deferred));
+        assert!(refused_by_peer(true, SmtpAnswer::None));
+        assert!(!refused_by_peer(false, SmtpAnswer::None));
+    }
+
+    #[tokio::test]
+    async fn recipient_without_a_domain_is_a_bad_address() {
+        let (ctx, _dir) = test_ctx(NO_SMTP).await;
+        for rcpt in ["no-at-sign", "a@", "a@.", "a@[]"] {
+            let job = OutboundJob::single("a@example.org".into(), rcpt.into(), b"x".to_vec());
+            match deliver_remote(&ctx, &job).await {
+                DeliveryOutcome::Permanent { cause, .. } => {
+                    assert_eq!(cause, FederationFailureReason::BadAddress, "{rcpt}")
+                }
+                other => panic!("{rcpt}: {other:?}"),
+            }
+        }
+        assert!(ctx.state.federation_tracker.snapshot().is_empty());
     }
 
     struct PartialChunkResponder {

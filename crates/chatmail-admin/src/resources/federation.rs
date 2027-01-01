@@ -373,3 +373,68 @@ pub async fn servers(st: &AdminState, method: &str) -> AdminResult {
         Some(json!({ "servers": servers, "total": servers.len() })),
     ))
 }
+
+/// Longest window `GET /admin/federation/failures` accepts: the retention period.
+const FAILURE_MAX_HOURS: i64 = chatmail_db::FEDERATION_FAILURE_RETENTION_SECS / 3600;
+const FAILURE_DEFAULT_HOURS: i64 = 24;
+
+/// Final outbound federation failures per domain and reason code (TDD 07-federation).
+///
+/// Body: optional `hours` (1..=720, default 24) and `domain`.
+pub async fn failures(st: &AdminState, method: &str, body: &Value) -> AdminResult {
+    if method != "GET" {
+        return Err((405, "use GET".into()));
+    }
+    let hours = match body.get("hours") {
+        None | Some(Value::Null) => FAILURE_DEFAULT_HOURS,
+        Some(v) => match v.as_i64() {
+            Some(h) if (1..=FAILURE_MAX_HOURS).contains(&h) => h,
+            _ => {
+                return Err((
+                    400,
+                    format!("hours must be an integer from 1 to {FAILURE_MAX_HOURS}"),
+                ))
+            }
+        },
+    };
+    let domain = match body.get("domain") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(d)) if !d.trim().is_empty() => Some(d.trim().to_string()),
+        Some(_) => return Err((400, "domain must be a non-empty string".into())),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let since = chatmail_db::failure_hour(now - hours * 3600);
+    let rows = chatmail_db::list_federation_failures(&st.pool, since, domain.as_deref())
+        .await
+        .map_err(db_err)?;
+    let total: i64 = rows.iter().map(|r| r.count).sum();
+    let failures: Vec<_> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "domain": r.domain,
+                "reason": r.reason,
+                "count": r.count,
+                "last_hour": r.last_hour,
+            })
+        })
+        .collect();
+    let reasons: Vec<&str> = chatmail_db::FederationFailureReason::ALL
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+    Ok((
+        200,
+        Some(json!({
+            "hours": hours,
+            "since": since,
+            "domain": domain,
+            "failures": failures,
+            "total": total,
+            "reasons": reasons,
+        })),
+    ))
+}

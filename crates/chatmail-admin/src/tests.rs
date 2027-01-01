@@ -2652,3 +2652,66 @@ mod resource_tour {
         assert!(msg.contains("without status"), "{msg}");
     }
 }
+
+#[tokio::test]
+async fn federation_failures_reports_window_and_domain() {
+    let (st, _dir) = test_state(
+        "secret-token-01234567890123456789012345678901",
+        AppConfig::default(),
+    )
+    .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    use chatmail_db::FederationFailureReason::{Expired, TransportPolicy};
+    chatmail_db::record_federation_failures(&st.pool, "peer.example", Expired, 3, now)
+        .await
+        .unwrap();
+    chatmail_db::record_federation_failures(&st.pool, "other.example", TransportPolicy, 1, now)
+        .await
+        .unwrap();
+    chatmail_db::record_federation_failures(&st.pool, "peer.example", Expired, 5, now - 48 * 3600)
+        .await
+        .unwrap();
+
+    let (code, body) = resources::dispatch(&st, "GET", "/admin/federation/failures", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(code, 200);
+    let body = body.unwrap();
+    assert_eq!(body["hours"], 24);
+    assert_eq!(body["total"], 4);
+    assert_eq!(body["failures"][0]["domain"], "peer.example");
+    assert_eq!(body["failures"][0]["reason"], "expired");
+    assert_eq!(body["failures"][0]["count"], 3);
+    assert_eq!(body["reasons"].as_array().unwrap().len(), 6);
+
+    let (_, body) = resources::dispatch(
+        &st,
+        "GET",
+        "/admin/federation/failures",
+        &json!({ "hours": 72, "domain": "Peer.Example" }),
+    )
+    .await
+    .unwrap();
+    let body = body.unwrap();
+    assert_eq!(body["total"], 8);
+    assert_eq!(body["failures"].as_array().unwrap().len(), 1);
+
+    for bad in [
+        json!({ "hours": 0 }),
+        json!({ "hours": 721 }),
+        json!({ "hours": "24" }),
+        json!({ "domain": "" }),
+    ] {
+        let err = resources::dispatch(&st, "GET", "/admin/federation/failures", &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400, "{bad}");
+    }
+    let err = resources::dispatch(&st, "POST", "/admin/federation/failures", &json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 405);
+}

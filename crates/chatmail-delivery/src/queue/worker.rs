@@ -18,11 +18,13 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use chatmail_db::FederationFailureReason;
 use chatmail_types::Result;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
 
 use crate::dsn::{deliver_failure_notice, FailureKind, FailureNotice};
+use crate::failure_stats::unless_refused;
 use crate::router::{DeliveryContext, OutboundJob};
 use crate::transport::{deliver_remote, DeliveryOutcome};
 
@@ -250,7 +252,7 @@ impl OutboundQueue {
                 }
                 self.store.remove(id).await;
             }
-            DeliveryOutcome::Permanent { reason } => {
+            DeliveryOutcome::Permanent { reason, cause } => {
                 warn!(
                     %id,
                     rcpt = %meta.rcpt_to,
@@ -258,7 +260,7 @@ impl OutboundQueue {
                     error = %reason,
                     "outbound delivery permanent failure"
                 );
-                self.tell_sender(&meta, &job.data, &reason, FailureKind::Permanent)
+                self.tell_sender(&meta, &job.data, &reason, FailureKind::Permanent, cause)
                     .await;
                 self.store.remove(id).await;
             }
@@ -266,6 +268,7 @@ impl OutboundQueue {
                 delivered_count,
                 failed_rcpts,
                 reason,
+                cause,
             } => {
                 for _ in 0..delivered_count {
                     chatmail_db::increment_outbound();
@@ -284,6 +287,7 @@ impl OutboundQueue {
                     &job.data,
                     &reason,
                     FailureKind::Permanent,
+                    cause,
                 )
                 .await;
                 self.store.remove(id).await;
@@ -292,6 +296,7 @@ impl OutboundQueue {
                 delivered_count,
                 failed_rcpts,
                 reason,
+                refused,
             } => {
                 for _ in 0..delivered_count {
                     chatmail_db::increment_outbound();
@@ -307,8 +312,10 @@ impl OutboundQueue {
                     Vec::new()
                 };
                 meta.last_error = Some(reason.clone());
+                meta.last_refused = refused;
                 if meta.tries_count >= self.config.max_tries {
-                    self.tell_sender(&meta, &job.data, &reason, FailureKind::GaveUp)
+                    let cause = unless_refused(refused, FederationFailureReason::GaveUp);
+                    self.tell_sender(&meta, &job.data, &reason, FailureKind::GaveUp, cause)
                         .await;
                     self.store.remove(id).await;
                     return;
@@ -320,8 +327,9 @@ impl OutboundQueue {
                 }
                 self.schedule_id(id, meta.next_attempt_unix).await;
             }
-            DeliveryOutcome::Temporary { reason } => {
+            DeliveryOutcome::Temporary { reason, refused } => {
                 meta.last_error = Some(reason.clone());
+                meta.last_refused = refused;
                 if meta.tries_count >= self.config.max_tries {
                     warn!(
                         %id,
@@ -330,7 +338,8 @@ impl OutboundQueue {
                         error = %reason,
                         "outbound delivery exceeded max_tries, dropping"
                     );
-                    self.tell_sender(&meta, &job.data, &reason, FailureKind::GaveUp)
+                    let cause = unless_refused(refused, FederationFailureReason::GaveUp);
+                    self.tell_sender(&meta, &job.data, &reason, FailureKind::GaveUp, cause)
                         .await;
                     self.store.remove(id).await;
                     return;
@@ -367,7 +376,8 @@ impl OutboundQueue {
             .last_error
             .clone()
             .unwrap_or_else(|| "delivery time expired".into());
-        self.tell_sender(meta, data, &reason, FailureKind::Expired)
+        let cause = unless_refused(meta.last_refused, FederationFailureReason::Expired);
+        self.tell_sender(meta, data, &reason, FailureKind::Expired, cause)
             .await;
         self.store.remove(id).await;
     }
@@ -378,9 +388,10 @@ impl OutboundQueue {
         data: &[u8],
         reason: &str,
         kind: FailureKind,
+        cause: FederationFailureReason,
     ) {
         let rcpts: Vec<String> = meta.recipients().into_iter().map(str::to_string).collect();
-        self.tell_sender_rcpts(&meta.mail_from, &rcpts, data, reason, kind)
+        self.tell_sender_rcpts(&meta.mail_from, &rcpts, data, reason, kind, cause)
             .await;
     }
 
@@ -391,7 +402,9 @@ impl OutboundQueue {
         data: &[u8],
         reason: &str,
         kind: FailureKind,
+        cause: FederationFailureReason,
     ) {
+        crate::failure_stats::record(&self.ctx, rcpts, cause).await;
         // TDD 07-federation: each failed recipient gets its own delivery status report.
         for rcpt in rcpts {
             deliver_failure_notice(

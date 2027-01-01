@@ -4,7 +4,7 @@ madmail-v2 uses **one consolidated database** (`state_dir/chatmail.db` for SQLit
 
 **Backends:** SQLite (default) and **Postgres** (`DbPool::Postgres`, `migrations/postgres/`). Postgres supports Madmail schema import plus extension migrations. Copy SQLite application tables with [`madmail db sqlite-to-postgres`](../guide/cli/db-sqlite-to-postgres.md). Operator how-to: [user-guide/18-postgres.md](../project/user-guide/18-postgres.md).
 
-Schema source of truth in code: `crates/chatmail-db/migrations/` (SQLite + Postgres variants).
+Schema source of truth in code: `crates/chatmail-db/migrations/` (SQLite + Postgres variants), and `crates/chatmail-db/src/startup_tables.rs` for tables created at startup without a migration ([04-storage-layer.md](04-storage-layer.md#tables-created-at-startup)).
 
 Madmail GORM models: [`context/madmail/internal/db/models.go`](../../context/madmail/internal/db/models.go).
 
@@ -130,6 +130,19 @@ Seeds `chatmail-state::EventBus` at boot; flushed every 30s by `flusher`. Requir
 
 Per-domain counters flushed from `FederationTracker` every 30s. Columns match Madmail `FederationStat` snapshot fields.
 
+## `federation_failures`
+
+Final outbound federation failures, counted per recipient domain, reason code, and hour. Holds no addresses, message IDs, or error text (No-Log).
+
+| Column | Type |
+|--------|------|
+| `domain` | TEXT |
+| `reason` | TEXT (`federation_policy`, `transport_policy`, `remote_rejected`, `bad_address`, `gave_up`, `expired`) |
+| `hour` | INTEGER unix, start of the hour |
+| `count` | INTEGER |
+
+Created at startup, not by a migration. Primary key: (`domain`, `reason`, `hour`). Written by the outbound queue; rows older than 30 days are deleted hourly by `flusher`. Read by `/admin/federation/failures` and `madmail federation failures`.
+
 ## `message_stats`
 
 | Column | Type |
@@ -202,6 +215,7 @@ Full module map: [`04-storage-layer.md`](04-storage-layer.md).
 | Area | Path |
 |------|------|
 | Migrations | `crates/chatmail-db/migrations/` |
+| Tables created at startup | `crates/chatmail-db/src/startup_tables.rs` |
 | Passwords dual-read | `crates/chatmail-db/src/passwords.rs` |
 | Settings keys | `crates/chatmail-db/src/settings_keys.rs` |
 | Message retention (DB) | `crates/chatmail-db/src/message_retention.rs` — `__MESSAGE_RETENTION_*__` |

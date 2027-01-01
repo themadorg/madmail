@@ -18,6 +18,7 @@
 pub mod account_info;
 pub mod blocklist;
 pub mod endpoint_cache;
+pub mod federation_failures;
 pub mod federation_policy;
 pub mod inbound;
 pub mod mail_ports;
@@ -37,6 +38,7 @@ pub mod settings_keys;
 pub mod sharing;
 pub mod signup;
 pub mod sqlite_to_postgres;
+mod startup_tables;
 
 use std::path::Path;
 
@@ -53,6 +55,11 @@ pub use blocklist::{
 pub use endpoint_cache::{
     get_endpoint_override, list_endpoint_overrides, remove_endpoint_override,
     set_endpoint_override, EndpointOverrideRow,
+};
+pub use federation_failures::{
+    failure_domain, failure_hour, list_federation_failures, prune_federation_failures,
+    record_federation_failures, FederationFailureReason, FederationFailureTotal,
+    FEDERATION_FAILURE_RETENTION_SECS,
 };
 pub use federation_policy::{
     federation_policy_label, normalize_federation_domain, parse_federation_policy_label,
@@ -148,6 +155,7 @@ mod tests {
         "exchangers",
         "passwords",
         "push_tokens",
+        "federation_failures",
     ];
 
     /// P1-UT03: migrations are idempotent on the same pool.

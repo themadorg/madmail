@@ -386,7 +386,7 @@ pub(crate) async fn run_migrations(pool: &DbPool) -> Result<()> {
             .execute(p)
             .await?;
         }
-        return Ok(());
+        return crate::startup_tables::ensure(pool).await;
     }
 
     match pool.connection() {
@@ -398,7 +398,7 @@ pub(crate) async fn run_migrations(pool: &DbPool) -> Result<()> {
             .await
             .map_err(map_migration_error)?,
     }
-    Ok(())
+    crate::startup_tables::ensure(pool).await
 }
 
 /// Ensure application tables when skipping full sqlx migrations.

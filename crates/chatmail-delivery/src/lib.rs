@@ -17,6 +17,7 @@
 
 pub mod dkim;
 mod dsn;
+mod failure_stats;
 mod federation_http;
 mod federation_smtp;
 pub mod queue;

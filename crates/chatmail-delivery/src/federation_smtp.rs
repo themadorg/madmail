@@ -88,6 +88,39 @@ impl ServerCertVerifier for SkipServerVerification {
     }
 }
 
+/// How the peer's SMTP server answered a failed delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpAnswer {
+    /// A 5xx reply: the peer refused the message permanently.
+    Refused,
+    /// A 4xx reply: the peer asked to try again later.
+    Deferred,
+    /// No usable reply, for example a failed connection, TLS error or timeout.
+    None,
+}
+
+/// A failed SMTP delivery.
+#[derive(Debug)]
+pub struct SmtpError {
+    pub reason: String,
+    pub answer: SmtpAnswer,
+}
+
+impl std::fmt::Display for SmtpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl From<String> for SmtpError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            answer: SmtpAnswer::None,
+        }
+    }
+}
+
 enum SmtpTransport {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
@@ -118,7 +151,7 @@ impl SmtpTransport {
 /// HTTPS `/mxdeliv` route in [`crate::transport`], which runs first.
 ///
 /// `helo_name` is this server's identity for EHLO (primary_domain / public IP), not the remote host.
-pub async fn deliver(host: &str, job: &OutboundJob, helo_name: &str) -> Result<(), String> {
+pub async fn deliver(host: &str, job: &OutboundJob, helo_name: &str) -> Result<(), SmtpError> {
     let connect_host = host.trim_matches(|c| c == '[' || c == ']');
     let helo = if helo_name.trim().is_empty() {
         connect_host
@@ -156,7 +189,7 @@ async fn deliver_plain_starttls(
     rcpt_domain: &str,
     helo_name: &str,
     job: &OutboundJob,
-) -> Result<(), String> {
+) -> Result<(), SmtpError> {
     debug!(endpoint, "federation: SMTP plain connect");
 
     let stream = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(endpoint))
@@ -176,7 +209,7 @@ async fn deliver_plain_starttls(
         read_smtp_reply(&mut transport, 220).await?;
 
         let SmtpTransport::Plain(stream) = transport else {
-            return Err("smtp starttls: expected plain transport".into());
+            return Err("smtp starttls: expected plain transport".to_string().into());
         };
         let server_name = smtp_tls_server_name(connect_host, rcpt_domain)?;
         let tls_stream = tokio::time::timeout(
@@ -198,7 +231,7 @@ async fn deliver_plain_starttls(
 async fn run_smtp_transaction(
     transport: &mut SmtpTransport,
     job: &OutboundJob,
-) -> Result<(), String> {
+) -> Result<(), SmtpError> {
     transport
         .write_all(format!("MAIL FROM:<{}>\r\n", job.mail_from))
         .await?;
@@ -232,7 +265,7 @@ async fn deliver_to_endpoint(
     connect_host: &str,
     rcpt_domain: &str,
     job: &OutboundJob,
-) -> Result<(), String> {
+) -> Result<(), SmtpError> {
     deliver_plain_starttls(endpoint, connect_host, rcpt_domain, connect_host, job).await
 }
 
@@ -259,14 +292,14 @@ fn ehlo_advertises_starttls(ehlo_response: &str) -> bool {
 async fn read_smtp_reply(
     transport: &mut SmtpTransport,
     expect_code: u16,
-) -> Result<String, String> {
+) -> Result<String, SmtpError> {
     let mut acc = String::new();
     let mut buf = [0u8; 4096];
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let n = transport.read(&mut buf).await?;
             if n == 0 {
-                return Err("smtp: connection closed".into());
+                return Err("smtp: connection closed".to_string().into());
             }
             acc.push_str(&String::from_utf8_lossy(&buf[..n]));
             if let Some(err) = smtp_final_line_error(&acc, expect_code) {
@@ -286,7 +319,7 @@ fn smtp_has_final_line(acc: &str, expect_code: u16) -> bool {
         .any(|line| smtp_line_code(line) == Some((expect_code, false)))
 }
 
-fn smtp_final_line_error(acc: &str, expect_code: u16) -> Option<String> {
+fn smtp_final_line_error(acc: &str, expect_code: u16) -> Option<SmtpError> {
     for line in acc.lines() {
         let Some((code, continued)) = smtp_line_code(line) else {
             continue;
@@ -298,7 +331,14 @@ fn smtp_final_line_error(acc: &str, expect_code: u16) -> Option<String> {
             return None;
         }
         if code >= 400 {
-            return Some(format!("smtp expected {expect_code}, got: {line}"));
+            return Some(SmtpError {
+                reason: format!("smtp expected {expect_code}, got: {line}"),
+                answer: if code >= 500 {
+                    SmtpAnswer::Refused
+                } else {
+                    SmtpAnswer::Deferred
+                },
+            });
         }
     }
     None
@@ -401,6 +441,52 @@ mod tests {
             .expect("STARTTLS SMTP federation delivery");
     }
 
+    /// Answer every connection with `replies`, one per client line after the banner.
+    async fn scripted_peer(replies: &'static [&'static str]) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            for reply in replies {
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn the_peers_answer_tells_a_refusal_from_a_delay() {
+        let cases: [(&'static [&'static str], SmtpAnswer); 4] = [
+            (
+                &["220 mx\r\n", "250 mx\r\n", "554 5.7.1 Policy Rejection\r\n"],
+                SmtpAnswer::Refused,
+            ),
+            (
+                &[
+                    "220 mx\r\n",
+                    "250 mx\r\n",
+                    "250 OK\r\n",
+                    "451 4.7.1 Greylisted\r\n",
+                ],
+                SmtpAnswer::Deferred,
+            ),
+            (&["554 No SMTP service here\r\n"], SmtpAnswer::Refused),
+            (&["220 mx\r\n"], SmtpAnswer::None),
+        ];
+        let job = OutboundJob::single("a@test".into(), "b@peer.test".into(), b"x".to_vec());
+        for (replies, answer) in cases {
+            let addr = scripted_peer(replies).await.to_string();
+            let err = deliver_to_endpoint(&addr, "mx.test", "peer.test", &job)
+                .await
+                .unwrap_err();
+            assert_eq!(err.answer, answer, "{replies:?}: {err}");
+        }
+    }
+
     /// P7-UT07: a peer with no reachable SMTP on :25 fails there and nowhere else.
     ///
     /// There used to be an implicit-TLS retry on :443. It could never deliver mail:
@@ -424,6 +510,10 @@ mod tests {
             .await
             .expect_err("unresolvable peer must fail");
 
-        assert!(!err.contains("443"), "must not retry on :443, got: {err}");
+        assert_eq!(err.answer, SmtpAnswer::None);
+        assert!(
+            !err.reason.contains("443"),
+            "must not retry on :443, got: {err}"
+        );
     }
 }

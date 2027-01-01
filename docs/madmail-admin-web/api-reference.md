@@ -91,6 +91,7 @@ From `src/lib/pageRefresh.ts` — used for prefetch and header **Refresh**:
 | `/admin/federation/rules` | POST | `{ "domain" }` | Rules, traffic |
 | `/admin/federation/rules` | DELETE | `{ "domain" }` | Rules, traffic |
 | `/admin/federation/servers` | GET | — | Federation layout, traffic |
+| `/admin/federation/failures` | GET | `{ "hours"?, "domain"? }` (`hours`: 1–720, default 24). Returns `hours`, `since`, `domain`, `failures: [{ domain, reason, count, last_hour }]`, `total`, and `reasons` (every reason code) | — |
 | `/admin/dns` | GET | — | Endpoints |
 | `/admin/dkim` | GET | — | Federation DKIM (`api.dkim`) — selector, `d=`, TXT to publish |
 | `/admin/dkim/check` | GET | — | Federation DKIM (`api.dkimCheck`) — DNS vs local TXT |

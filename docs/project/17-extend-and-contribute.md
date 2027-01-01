@@ -28,6 +28,7 @@ You have read the step-by-step tour. Now you want to change something.
 | Admin web UI change                | `external/madmail-admin-web/` (then `make build-with-admin-web`) |
 | New public web page or API         | `chatmail-www/src/handlers.rs`, `router.rs`, `webimap*` |
 | Config / effective_* logic         | `chatmail-config` (the effective_* functions are the contract) |
+| New table                          | `chatmail-db/src/startup_tables.rs` (not a migration, so that going back to an older release keeps working) |
 | New migration or schema change     | `chatmail-db/migrations/sqlite/` (and postgres/), `schema.rs` |
 
 ## Adding Tests

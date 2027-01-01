@@ -132,6 +132,7 @@ pub async fn dispatch(st: &AdminState, method: &str, resource: &str, body: &Valu
         "/admin/federation/rules" => federation::rules(st, method, body).await,
         "/admin/federation/silent-dismiss" => federation::silent_dismiss(st, method, body).await,
         "/admin/federation/servers" => federation::servers(st, method).await,
+        "/admin/federation/failures" => federation::failures(st, method, body).await,
         "/admin/accounts" => accounts::accounts(st, method, body).await,
         "/admin/blocklist" => blocklist::blocklist(st, method, body).await,
         "/admin/quota" => quota::quota(st, method, body).await,

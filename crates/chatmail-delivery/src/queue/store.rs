@@ -50,6 +50,9 @@ pub struct QueueMeta {
     pub next_attempt_unix: u64,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// The peer refused the last attempt permanently; decides the failure count at the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_refused: bool,
 }
 
 impl QueueMeta {
@@ -139,6 +142,7 @@ impl QueueStore {
             last_attempt_unix: 0,
             next_attempt_unix,
             last_error: None,
+            last_refused: false,
         };
         self.write_body(id, body).await?;
         self.write_meta(&meta).await?;
@@ -239,6 +243,7 @@ impl QueueStore {
                     last_attempt_unix: 0,
                     next_attempt_unix,
                     last_error: None,
+                    last_refused: false,
                 };
                 let data =
                     serde_json::to_vec(&meta).map_err(|e| ChatmailError::storage(e.to_string()))?;
@@ -369,6 +374,7 @@ impl QueueStore {
                 last_attempt_unix: 0,
                 next_attempt_unix,
                 last_error: None,
+                last_refused: false,
             };
             self.write_meta(&meta).await?;
 
