@@ -139,6 +139,7 @@ directory and remove what madmail created yourself.
 - The user is trying to register with a registration token that is invalid, expired, or already used up.
 - The username contains characters that are not allowed by the server’s credential policy.
 - The user is connecting to the wrong hostname or port.
+- The service cannot create mail folders. Delta Chat shows "Mail folder is not available", or "connection lost" with version 2.49.2 and earlier. See [below](#mail-folder-is-not-available).
 
 ### What to check
 
@@ -146,6 +147,26 @@ directory and remove what madmail created yourself.
 2. If you use registration tokens, create a fresh one and test with it.
 3. Ask the user to try a very simple username (only lowercase letters and numbers) during testing.
 4. Check the server logs (or ask the user to tell you the exact error message they see in Delta Chat).
+
+### Mail folder is not available
+
+The password is correct, but the service cannot write to the `mail` folder in the state directory. In version 2.49.2 and earlier, creating an account as root on a new server caused this. Accounts created that way could log in, but not receive mail.
+
+1. Check the owner. It must be the service account, not `root`:
+
+   ```bash
+   ls -ld /var/lib/madmail/mail
+   ```
+
+2. If it belongs to `root`, run this once. A restart is not needed:
+
+   ```bash
+   chown -R madmail:madmail /var/lib/madmail/mail
+   ```
+
+3. If the owner is correct, check for a full or read-only disk with `df -h` and `mount`.
+
+Newer versions give the mail folders to the service account when root creates an account.
 
 ## Users Cannot Receive Mail (“Quota Exceeded”)
 

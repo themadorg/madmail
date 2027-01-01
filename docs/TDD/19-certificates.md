@@ -17,7 +17,9 @@ tls file /var/lib/madmail/certs/fullchain.pem /var/lib/madmail/certs/privkey.pem
 
 Let's Encrypt is obtained **out-of-band** via CLI (`madmail certificate get`) or during `madmail install --tls-mode autocert`. The server only loads PEM files.
 
-**Key algorithms:** install / self-signed / ACME `finalize` emit **ECDSA P-256** (PKCS#8 PEM). `tls file` / `--tls-mode file` also loads operator PEMs: PKCS#8 (RSA or EC), traditional PKCS#1 RSA (`BEGIN RSA PRIVATE KEY`), and SEC1 EC (`BEGIN EC PRIVATE KEY`). Madmail generates only ECDSA keys, so RSA remains bring-your-own. DKIM stays RSA-2048 (`k=rsa`) for cmdeploy `filtermail`.
+**Key algorithms:** install / self-signed / ACME `finalize` emit **ECDSA P-256** (PKCS#8 PEM). `tls file` / `--tls-mode file` also loads operator PEMs: PKCS#8 (RSA or EC), traditional PKCS#1 RSA (`BEGIN RSA PRIVATE KEY`), and SEC1 EC (`BEGIN EC PRIVATE KEY`). ML-DSA (post-quantum) PKCS#8 keys also load. Madmail generates only ECDSA keys, so RSA and ML-DSA remain bring-your-own. DKIM stays RSA-2048 (`k=rsa`) for cmdeploy `filtermail`.
+
+**Crypto provider:** rustls runs on `aws-lc-rs`. Every TLS listener and outgoing connection (federation SMTP STARTTLS, HTTPS `/mxdeliv`, ACME) prefers the hybrid post-quantum key exchange `X25519MLKEM768` and falls back to classical groups for peers without it. Outbound SMTP STARTTLS accepts the provider's full set of signature schemes, including ECDSA P-384 peer certificates.
 
 ## TLS modes (`install` / auto-detect)
 

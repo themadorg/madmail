@@ -105,10 +105,10 @@ ZIG_VERSION = "0.14.1"
 
 CARGO_ZIGBUILD_URL = (
     "https://github.com/rust-cross/cargo-zigbuild/releases/download/"
-    "v0.23.4/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
+    "v0.25.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
 )
-CARGO_ZIGBUILD_SHA256 = "6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59"
-CARGO_ZIGBUILD_SIZE = 1_160_688
+CARGO_ZIGBUILD_SHA256 = "58b40e7992d49d967f0f024577d608524ef10dc125ea6edc5aa9ab5828c80ecd"
+CARGO_ZIGBUILD_SIZE = 1_173_544
 CARGO_ZIGBUILD_MEMBER = "cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild"
 
 TESTING_MARK = "TESTING ONLY"

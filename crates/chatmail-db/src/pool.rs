@@ -125,6 +125,19 @@ impl DbPool {
             "?"
         }
     }
+
+    /// Placeholder for Unix seconds (`i64`) used with a `TIMESTAMP` column.
+    ///
+    /// Postgres does not compare or assign a number to a timestamp, so it needs
+    /// a conversion (to UTC, whatever the session time zone is). SQLite stores
+    /// the number as-is.
+    pub fn unix_timestamp_param(&self) -> &'static str {
+        if self.is_postgres() {
+            "(to_timestamp(?) AT TIME ZONE 'UTC')"
+        } else {
+            "?"
+        }
+    }
 }
 
 /// Fetch zero or one row (`?` placeholders; adapted for PostgreSQL).

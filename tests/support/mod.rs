@@ -260,7 +260,7 @@ pub async fn spawn_mail_servers_opts(dir: &std::path::Path, opts: MailServersOpt
     }
 }
 
-/// POST `/webimap/send` (web app transport) with X-Email / X-Password auth.
+/// POST `/webimap/send` with X-Email / X-Password auth.
 pub async fn webimap_send(
     http_addr: std::net::SocketAddr,
     from: &str,

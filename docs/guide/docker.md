@@ -30,6 +30,7 @@ Madmail publishes container images to **GitHub Container Registry (GHCR)**. Stab
 - [Ports](#ports)
 - [TURN (calls)](#turn-calls)
 - [Iroh (WebXDC realtime)](#iroh-webxdc-realtime)
+- [Custom HTML pages](#custom-html-pages)
 - [Volumes and layout](#volumes-and-layout)
 - [Environment variables](#environment-variables-bundled-config-only)
 - [Custom configuration](#custom-configuration)
@@ -662,6 +663,37 @@ Confirm from inside the container:
 docker exec madmail madmail iroh status
 ```
 
+## Custom HTML pages
+
+[`html-export`](cli/html-export.md) and [`html-serve`](cli/html-serve.md) work in Docker, with two rules:
+
+- **Export under `/var/lib/madmail`.** Paths are inside the container. The Compose `madmail` service has a read-only root filesystem, and its working directory is `/`, so `html-export www` fails with `Read-only file system`. With a writable root filesystem (the `docker run` examples) the export appears to work, but the files live in the container and are lost when it is recreated. `/var/lib/madmail/www` is on the state volume, so it survives upgrades and the server can read it.
+- **`html-serve` rewrites `/etc/madmail/madmail.conf`**, so the config must be mounted writable. Then restart the container: `madmail reload` does not pick up a new `www_dir`.
+
+Compose (both directories are writable):
+
+```bash
+docker compose exec madmail madmail html-export /var/lib/madmail/www
+docker compose exec madmail madmail html-serve /var/lib/madmail/www
+docker compose restart madmail
+```
+
+Edit the files on the host under `${MADMAIL_STATE_DIR}/www` (default `/var/lib/madmail/www`). They are owned by uid 999, the user the Compose service runs as. Content edits are live, with no restart. Use `sudo` on the host or keep that owner.
+
+`docker run` with `-v /etc/madmail:/etc/madmail:ro` (as in [Custom configuration](#custom-configuration)): export from the running container, then run `html-serve` in a one-off container with a writable config mount, as for [`iroh install`](#enable-on-an-existing-container):
+
+```bash
+docker exec madmail madmail html-export /var/lib/madmail/www
+docker run --rm \
+  -v /var/lib/madmail:/var/lib/madmail \
+  -v /etc/madmail:/etc/madmail \
+  ghcr.io/themadorg/madmail:latest \
+  html-serve /var/lib/madmail/www
+docker restart madmail
+```
+
+To go back to the built-in pages, run `html-serve embedded` the same way and restart. Walkthrough and template notes: [Customizing HTML pages](../project/user-guide/17-customizing-html-pages.md).
+
 ## Volumes and layout
 
 The image uses the same paths as a native systemd install so you can bind-mount host directories directly:
@@ -695,7 +727,7 @@ After `madmail install`, hostname and domain are written into `/etc/madmail/madm
 
 ## Custom configuration
 
-To use your own config (domain, autocert, Postgres, Shadowsocks, etc.), place `madmail.conf` under `/etc/madmail` on the host and bind-mount the three paths. Keep `/etc/madmail` writable when the config uses `tls_mode autocert` (renewal rewrites the PEMs); `:ro` below suits `tls file` / `self_signed` only. The default image entrypoint already points at `/etc/madmail/madmail.conf` and `/var/lib/madmail`. Postgres is a **driver/DSN in that file**, not a Compose environment variable; use it for an empty database, not to convert SQLite — [PostgreSQL operator guide](../project/user-guide/18-postgres.md).
+To use your own config (domain, autocert, Postgres, Shadowsocks, etc.), place `madmail.conf` under `/etc/madmail` on the host and bind-mount the three paths. Keep `/etc/madmail` writable when the config uses `tls_mode autocert` (renewal rewrites the PEMs); `:ro` below suits `tls file` / `self_signed` only, and commands that rewrite the config (`html-serve`, `iroh install`) then need a one-off container with a writable mount ([Custom HTML pages](#custom-html-pages)). The default image entrypoint already points at `/etc/madmail/madmail.conf` and `/var/lib/madmail`. Postgres is a **driver/DSN in that file**, not a Compose environment variable; use it for an empty database, not to convert SQLite — [PostgreSQL operator guide](../project/user-guide/18-postgres.md).
 
 ```bash
 cp assets/madmail.conf.docker /etc/madmail/madmail.conf
