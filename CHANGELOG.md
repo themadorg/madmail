@@ -1,3 +1,13 @@
+# [2.52.0](https://github.com/themadorg/madmail/compare/v2.51.0-unstable...v2.52.0-unstable) (2027-01-01)
+
+### Features
+
+* **turn:** count the bytes of relayed calls ([9d47a23](https://github.com/themadorg/madmail/commit/9d47a23e4a2a0e701f24c7d691455d404595738d))
+
+### Bug Fixes
+
+* **admin:** leave calls out of the totals per account ([48f55f3](https://github.com/themadorg/madmail/commit/48f55f381617c170cedb3899ce00a65231efebc0))
+
 # [2.51.0](https://github.com/themadorg/madmail/compare/v2.50.0-unstable...v2.51.0-unstable) (2027-01-01)
 
 ### Features
