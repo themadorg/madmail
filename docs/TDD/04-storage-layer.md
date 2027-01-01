@@ -126,6 +126,18 @@ locking and validation also run. PostgreSQL migration behavior is unchanged.
 An unrecognized checksum reports backup and compatible-binary guidance rather
 than recommending a development database reset.
 
+### Tables created at startup
+
+Because an unknown version is an error, a release that adds a migration cannot be
+downgraded: the previous build refuses to start on that database. A new table
+that older builds can ignore is therefore added to
+`chatmail-db::startup_tables`, not as a migration. Startup creates it when it is
+missing, on SQLite and PostgreSQL, and on new, existing, and legacy databases.
+An older build leaves the table alone, and its rows are still there after the next
+upgrade. `bandwidth_site_daily` and `bandwidth_user_monthly` are created this way.
+
+This covers new tables only. Changing an existing table still needs a migration.
+
 ## 2. In-Memory Hot Data Architecture
 
 All frequently accessed data is loaded into memory at startup and kept consistent via **write-through** or **write-behind** strategies.

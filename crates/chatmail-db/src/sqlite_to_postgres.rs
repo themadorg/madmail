@@ -776,7 +776,7 @@ fn unix_now() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::init_db;
 
@@ -889,14 +889,14 @@ mod tests {
         }
     }
 
-    struct LivePg {
+    pub(crate) struct LivePg {
         admin: DbPool,
         dbname: String,
         dsn: String,
     }
 
     impl LivePg {
-        async fn create() -> Option<Self> {
+        pub(crate) async fn create() -> Option<Self> {
             let base = live_pg_dsn()?;
             let admin = connect_database(&DatabaseConfig {
                 driver: DbDriver::Postgres,
@@ -924,7 +924,7 @@ mod tests {
             })
         }
 
-        async fn connect(&self) -> DbPool {
+        pub(crate) async fn connect(&self) -> DbPool {
             connect_database(&DatabaseConfig {
                 driver: DbDriver::Postgres,
                 dsn: self.dsn.clone(),
@@ -933,7 +933,7 @@ mod tests {
             .expect("connect to isolated Postgres database")
         }
 
-        async fn drop(self) {
+        pub(crate) async fn drop(self) {
             if let crate::pool::DbConnection::Postgres(pg) = self.admin.connection() {
                 let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DROP DATABASE IF EXISTS {} WITH (FORCE)",

@@ -4,7 +4,7 @@ madmail-v2 uses **one consolidated database** (`state_dir/chatmail.db` for SQLit
 
 **Backends:** SQLite (default) and **Postgres** (`DbPool::Postgres`, `migrations/postgres/`). Postgres supports Madmail schema import plus extension migrations. Copy SQLite application tables with [`madmail db sqlite-to-postgres`](../guide/cli/db-sqlite-to-postgres.md). Operator how-to: [user-guide/18-postgres.md](../project/user-guide/18-postgres.md).
 
-Schema source of truth in code: `crates/chatmail-db/migrations/` (SQLite + Postgres variants).
+Schema source of truth in code: `crates/chatmail-db/migrations/` (SQLite + Postgres variants), and `crates/chatmail-db/src/startup_tables.rs` for tables created at startup without a migration ([04-storage-layer.md](04-storage-layer.md#tables-created-at-startup)).
 
 Madmail GORM models: [`context/madmail/internal/db/models.go`](../../context/madmail/internal/db/models.go).
 
@@ -150,7 +150,7 @@ Network payload bytes, added every 30s from `chatmail-state::BandwidthTracker`. 
 | `category` | TEXT: `imap`, `smtp`, `federation`, `web` |
 | `bytes_in`, `bytes_out` | INTEGER |
 
-PK is every column except the byte counts. Site rows are kept 400 days, account rows for the current and previous month. Deleting an account deletes its rows.
+Created at startup, not by a migration. PK is every column except the byte counts. Site rows are kept 400 days, account rows for the current and previous month. Deleting an account deletes its rows.
 
 ## `exchangers`
 
@@ -215,6 +215,7 @@ Full module map: [`04-storage-layer.md`](04-storage-layer.md).
 | Area | Path |
 |------|------|
 | Migrations | `crates/chatmail-db/migrations/` |
+| Tables created at startup | `crates/chatmail-db/src/startup_tables.rs` |
 | Passwords dual-read | `crates/chatmail-db/src/passwords.rs` |
 | Settings keys | `crates/chatmail-db/src/settings_keys.rs` |
 | Message retention (DB) | `crates/chatmail-db/src/message_retention.rs` — `__MESSAGE_RETENTION_*__` |

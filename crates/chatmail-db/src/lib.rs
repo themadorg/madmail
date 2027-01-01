@@ -38,6 +38,7 @@ pub mod settings_keys;
 pub mod sharing;
 pub mod signup;
 pub mod sqlite_to_postgres;
+mod startup_tables;
 
 use std::path::Path;
 

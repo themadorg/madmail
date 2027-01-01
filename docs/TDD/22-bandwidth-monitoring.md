@@ -148,7 +148,8 @@ Per-user numbers therefore never add up to more than the site total.
 
 ## Data model
 
-Migration `20240901000000_bandwidth.sql`, module `crates/chatmail-db/src/bandwidth.rs`.
+Created at startup by `crates/chatmail-db/src/startup_tables.rs`, not by a migration, so an operator can
+still go back to the previous release. Queries are in `crates/chatmail-db/src/bandwidth.rs`.
 
 | Table | Key | Values | Kept |
 |-------|-----|--------|------|
@@ -359,7 +360,7 @@ Phase **1 + 3** usually explains most of an unexpected 100 GB/month bill on a ma
 | TURN server spawn | `crates/chatmail-turn/src/runner.rs` |
 | IMAP METADATA turn line | `crates/chatmail-imap/src/session.rs` |
 | SMTP DATA ingest | `crates/chatmail-smtp/src/session.rs` |
-| Migrations | `crates/chatmail-db/migrations/` |
+| Tables | `crates/chatmail-db/src/startup_tables.rs` |
 | Scheduled jobs | `crates/chatmail-tasks/` |
 | Admin Web embed | `crates/chatmail-admin-web/`, `external/madmail-admin-web` |
 
