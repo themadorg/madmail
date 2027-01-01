@@ -1,3 +1,9 @@
+# [2.49.6](https://github.com/themadorg/madmail/compare/v2.49.5-unstable...v2.49.6-unstable) (2027-01-01)
+
+### Bug Fixes
+
+* **cli:** give mail folders created as root to the service user ([487c76c](https://github.com/themadorg/madmail/commit/487c76ce417250fda75aea1699c8704491307196)), [#299](https://github.com/themadorg/madmail/issues/299)
+
 # [2.49.5](https://github.com/themadorg/madmail/compare/v2.49.4-unstable...v2.49.5-unstable) (2026-12-25)
 
 ### Bug Fixes
