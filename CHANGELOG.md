@@ -1,3 +1,14 @@
+# [2.51.0](https://github.com/themadorg/madmail/compare/v2.50.0-unstable...v2.51.0-unstable) (2027-01-01)
+
+### Features
+
+* **admin:** count network bytes for the server and per account ([53f51ba](https://github.com/themadorg/madmail/commit/53f51bae7efa3a5421f0603ff25ec30b8e7ecdf2)), [#63](https://github.com/themadorg/madmail/issues/63)
+
+### Bug Fixes
+
+* **admin:** make bandwidth flushes run one at a time ([92a137a](https://github.com/themadorg/madmail/commit/92a137a48bd0549cffebfdbf1d7345aaffe1b688))
+* **db:** create the bandwidth tables at startup ([8df1aea](https://github.com/themadorg/madmail/commit/8df1aea75f69a00f739d39e73fbfbf7fd5ab1c2e))
+
 # [2.50.0](https://github.com/themadorg/madmail/compare/v2.49.6-unstable...v2.50.0-unstable) (2027-01-01)
 
 ### Features
