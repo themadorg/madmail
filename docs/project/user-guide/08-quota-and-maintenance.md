@@ -38,7 +38,7 @@ The admin interface shows current usage for all accounts. You can quickly spot u
 
 ## Network Bandwidth
 
-Many VPS plans limit monthly traffic. The server counts the message bytes it sends and receives, for the whole server per day and for each account per month.
+Many VPS plans limit monthly traffic. The server counts the message and call bytes it sends and receives per day, and the message bytes of each account per month.
 
 The admin web interface does not show these numbers yet. Until it does, read them from the admin API:
 
@@ -52,8 +52,8 @@ Use `/admin/bandwidth` for the server total and its daily history. Months are in
 
 Good to know:
 
-- **Voice and video calls are not counted yet.** Calls relayed by the built-in TURN server can be the largest share of your traffic.
-- The numbers cover message data only, so your provider's figure will be higher.
+- **Voice and video calls** relayed by the built-in TURN server are counted for the whole server as `turn_relay`, not per account. They can be the largest share of your traffic. Calls where both devices connect directly do not use your server.
+- WebXDC realtime (Iroh) traffic and connection overhead are not counted, so your provider's figure will be higher.
 - Mail arriving from other servers counts for the server, not for the people who receive it.
 - Account totals are kept for the current and previous month. Server totals are kept for 400 days.
 

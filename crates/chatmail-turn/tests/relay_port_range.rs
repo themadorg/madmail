@@ -37,6 +37,7 @@ async fn turn_relay_ports_stay_in_configured_range() {
             test_relay_only: false,
             relay_port_min: RELAY_MIN,
             relay_port_max: RELAY_MAX,
+            meter: None,
         },
     )
     .await

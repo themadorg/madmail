@@ -41,11 +41,19 @@ pub enum BandwidthCategory {
     Federation,
     /// Messages read and sent over WebIMAP / WebSMTP.
     Web,
+    /// Calls relayed by the TURN server. Counted for the site only.
+    TurnRelay,
 }
 
 impl BandwidthCategory {
-    pub const COUNT: usize = 4;
-    pub const ALL: [Self; Self::COUNT] = [Self::Imap, Self::Smtp, Self::Federation, Self::Web];
+    pub const COUNT: usize = 5;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Imap,
+        Self::Smtp,
+        Self::Federation,
+        Self::Web,
+        Self::TurnRelay,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -53,6 +61,7 @@ impl BandwidthCategory {
             Self::Smtp => "smtp",
             Self::Federation => "federation",
             Self::Web => "web",
+            Self::TurnRelay => "turn_relay",
         }
     }
 }

@@ -30,6 +30,8 @@ use turn::server::config::{ConnConfig, ServerConfig};
 use turn::server::Server;
 use webrtc_util::vnet::net::Net;
 
+use crate::meter::{metered, LocalIps, MeteredRelays, TurnMeter};
+
 /// Options when starting embedded TURN.
 #[derive(Debug, Clone)]
 pub struct TurnSpawnOpts {
@@ -41,6 +43,8 @@ pub struct TurnSpawnOpts {
     /// Inclusive UDP port range for relay allocations (default 49152–65535).
     pub relay_port_min: u16,
     pub relay_port_max: u16,
+    /// Told about every byte sent and received, when set.
+    pub meter: Option<Arc<dyn TurnMeter>>,
 }
 
 impl Default for TurnSpawnOpts {
@@ -50,6 +54,7 @@ impl Default for TurnSpawnOpts {
             test_relay_only: turn_force_relay_test_from_env(),
             relay_port_min: DEFAULT_TURN_RELAY_PORT_MIN,
             relay_port_max: DEFAULT_TURN_RELAY_PORT_MAX,
+            meter: None,
         }
     }
 }
@@ -67,6 +72,7 @@ impl TurnSpawnOpts {
             test_relay_only: false,
             relay_port_min: DEFAULT_TURN_RELAY_PORT_MIN,
             relay_port_max: DEFAULT_TURN_RELAY_PORT_MAX,
+            meter: None,
         }
     }
 }
@@ -130,7 +136,8 @@ pub async fn spawn_turn_server_with_opts(
 
     let relay_ip = external.ip();
     let relay_range = (opts.relay_port_min, opts.relay_port_max);
-    let conn_configs = build_conn_configs(listen, relay_ip, relay_range).await?;
+    let conn_configs =
+        build_conn_configs(listen, relay_ip, relay_range, opts.meter.as_ref()).await?;
     let n_ifaces = conn_configs.len();
 
     let auth_handler = Arc::new(LongTermAuthHandler::new(secret.to_string()));
@@ -169,6 +176,7 @@ async fn build_conn_configs(
     listen: SocketAddr,
     relay_ip: IpAddr,
     relay_range: (u16, u16),
+    meter: Option<&Arc<dyn TurnMeter>>,
 ) -> Result<Vec<ConnConfig>> {
     let port = listen.port();
     let net = Arc::new(Net::new(None));
@@ -183,6 +191,10 @@ async fn build_conn_configs(
     } else {
         vec![listen.ip()]
     };
+
+    let mut local = listen_ips();
+    local.extend(&bind_ips);
+    let local: LocalIps = Arc::new(local);
 
     for bind_ip in bind_ips {
         let conn = Arc::new(
@@ -199,14 +211,19 @@ async fn build_conn_configs(
             "TURN listening"
         );
         configs.push(ConnConfig {
-            conn,
-            relay_addr_generator: Box::new(RelayAddressGeneratorRanges {
-                relay_address: relay_ip,
-                min_port: relay_range.0,
-                max_port: relay_range.1,
-                max_retries: 0,
-                address: bind_ip.to_string(),
-                net: net.clone(),
+            // Clients on this machine still count: only relay-to-relay hops are skipped.
+            conn: metered(conn, meter, LocalIps::default()),
+            relay_addr_generator: Box::new(MeteredRelays {
+                inner: RelayAddressGeneratorRanges {
+                    relay_address: relay_ip,
+                    min_port: relay_range.0,
+                    max_port: relay_range.1,
+                    max_retries: 0,
+                    address: bind_ip.to_string(),
+                    net: net.clone(),
+                },
+                meter: meter.cloned(),
+                local: Arc::clone(&local),
             }),
         });
     }
