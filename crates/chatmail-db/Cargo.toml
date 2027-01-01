@@ -8,6 +8,7 @@ license.workspace = true
 chatmail-config = { workspace = true }
 chatmail-types = { workspace = true }
 sqlx = { workspace = true }
+time = "0.3"
 tokio = { workspace = true }
 tracing = { workspace = true }
 

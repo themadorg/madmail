@@ -34,6 +34,44 @@ struct StartupTable {
 }
 
 const STARTUP_TABLES: &[StartupTable] = &[
+    // Network payload bytes. Site totals are kept per UTC day, per-account totals per UTC month
+    // only, so the database never holds a day-by-day activity record of an account (No-Log).
+    StartupTable {
+        name: "bandwidth_site_daily",
+        sqlite: &["CREATE TABLE IF NOT EXISTS bandwidth_site_daily (
+    day TEXT NOT NULL,
+    category TEXT NOT NULL,
+    bytes_in INTEGER NOT NULL DEFAULT 0,
+    bytes_out INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, category)
+)"],
+        postgres: &["CREATE TABLE IF NOT EXISTS bandwidth_site_daily (
+    day TEXT NOT NULL,
+    category TEXT NOT NULL,
+    bytes_in BIGINT NOT NULL DEFAULT 0,
+    bytes_out BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, category)
+)"],
+    },
+    StartupTable {
+        name: "bandwidth_user_monthly",
+        sqlite: &["CREATE TABLE IF NOT EXISTS bandwidth_user_monthly (
+    month TEXT NOT NULL,
+    username TEXT NOT NULL,
+    category TEXT NOT NULL,
+    bytes_in INTEGER NOT NULL DEFAULT 0,
+    bytes_out INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, username, category)
+)"],
+        postgres: &["CREATE TABLE IF NOT EXISTS bandwidth_user_monthly (
+    month TEXT NOT NULL,
+    username TEXT NOT NULL,
+    category TEXT NOT NULL,
+    bytes_in BIGINT NOT NULL DEFAULT 0,
+    bytes_out BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (month, username, category)
+)"],
+    },
     // Final outbound federation failures, counted per peer domain, reason code and hour.
     // Holds no addresses, message ids or error text (No-Log); rows older than 30 days are pruned.
     StartupTable {
@@ -109,8 +147,10 @@ mod tests {
     use crate::schema::{legacy_madmail_schema_present, table_exists};
     use crate::sqlite_to_postgres::tests::LivePg;
     use crate::{
-        db_execute, db_fetch_all, init_db, init_memory_db, list_federation_failures,
-        record_federation_failures, FederationFailureReason,
+        add_bandwidth, bandwidth_day, bandwidth_month, db_execute, db_fetch_all, init_db,
+        init_memory_db, list_federation_failures, list_site_bandwidth, list_user_bandwidth,
+        record_federation_failures, BandwidthCategory, BandwidthDelta, ByteCount,
+        FederationFailureReason,
     };
 
     /// The newest migration that released builds know. Raising it means that a server
@@ -145,6 +185,32 @@ mod tests {
             assert!(table_exists(pool, table.name).await.unwrap());
         }
         assert_eq!(applied(pool).await, history);
+
+        let now = 1_800_000_000;
+        let bytes = ByteCount {
+            bytes_in: 3,
+            bytes_out: 5,
+        };
+        let delta = BandwidthDelta {
+            site: vec![(BandwidthCategory::Imap, bytes)],
+            users: vec![("alice@test".into(), BandwidthCategory::Imap, bytes)],
+        };
+        for _ in 0..2 {
+            add_bandwidth(pool, &delta, now).await.unwrap();
+            run_migrations(pool).await.unwrap();
+        }
+        let twice = ByteCount {
+            bytes_in: 6,
+            bytes_out: 10,
+        };
+        let site = list_site_bandwidth(pool, &bandwidth_day(now))
+            .await
+            .unwrap();
+        assert_eq!((site.len(), site[0].bytes), (1, twice));
+        let users = list_user_bandwidth(pool, &bandwidth_month(now), None, 10)
+            .await
+            .unwrap();
+        assert_eq!((users.len(), users[0].total), (1, twice));
 
         let hour = 1_800_000_000;
         for _ in 0..2 {

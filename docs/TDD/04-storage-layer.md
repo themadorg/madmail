@@ -134,7 +134,8 @@ that older builds can ignore is therefore added to
 `chatmail-db::startup_tables`, not as a migration. Startup creates it when it is
 missing, on SQLite and PostgreSQL, and on new, existing, and legacy databases.
 An older build leaves the table alone, and its rows are still there after the next
-upgrade. `federation_failures` is created this way.
+upgrade. `federation_failures`, `bandwidth_site_daily`, and `bandwidth_user_monthly`
+are created this way.
 
 This covers new tables only. Changing an existing table still needs a migration.
 
@@ -155,6 +156,7 @@ All frequently accessed data is loaded into memory at startup and kept consisten
 | **Push device tokens** | `PushNotifier::token_cache` (`DashMap`) | Hydrated + write-through | On `SETMETADATA` / 410 | Eliminates per-recipient SQLite reads & writes on group fan-out |
 | **FederationTracker**  | `Arc<FederationTracker>`           | In-memory increments     | Every 30s            | High-frequency updates |
 | **Message Counters**   | Atomic counters + struct           | In-memory                | Every 30s            | `sent`, `received`, push stats, etc. |
+| **Network bytes**      | `BandwidthTracker`                 | In-memory increments     | Every 30s (`flusher`) | Adds deltas; not loaded at boot |
 | **INBOX modseq**       | `EventBus` + `mailbox_modseq` DB   | In-memory + periodic     | Every 30s (`flusher`) | Monotonic change-ids for future CONDSTORE |
 | **Settings**           | DB source of truth                 | Per-request / hydrate    | On admin change      | Hot paths use `AppState` fields, not full settings RAM |
 

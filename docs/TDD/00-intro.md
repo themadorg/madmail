@@ -73,7 +73,7 @@ This TDD is organized into numbered sections:
 - `19-certificates.md` — TLS and ACME (`chatmail-acme`, `chatmail-tls`)
 - `20-deltachat-calls.md` — ICE/TURN test matrix
 - `21-scheduled-maintenance.md` — `chatmail-tasks` scheduler
-- `22-bandwidth-monitoring.md` — Spec (not yet implemented in `chatmail-state`)
+- `22-bandwidth-monitoring.md` — Network byte counters (`chatmail-state::bandwidth`); TURN and limits planned
 
 ## Implementation references
 

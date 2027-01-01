@@ -22,7 +22,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chatmail_auth::normalize_username;
-use chatmail_db::{is_federation_sender_blocked, DbPool};
+use chatmail_db::{is_federation_sender_blocked, BandwidthCategory, DbPool};
 use chatmail_pgp::{enforce_encryption, EnforceOptions};
 use chatmail_state::AppState;
 use chatmail_storage::deliver_local_messages;
@@ -64,6 +64,10 @@ pub async fn mxdeliv_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    // Site only, like inbound SMTP: one POST serves every local recipient.
+    st.app
+        .bandwidth
+        .record_in(None, BandwidthCategory::Federation, body.len() as u64);
     match handle_mxdeliv(&st, &headers, &body).await {
         Ok(()) => (StatusCode::OK, "OK"),
         Err(e) => (mxdeliv_http_status(&e), status_body(&e)),
@@ -463,7 +467,15 @@ mod tests {
         // A dropped recipient must not affect delivery to the others.
         headers.append("x-mail-to", "ghost@example.org".parse().unwrap());
 
-        handle_mxdeliv(&st, &headers, pgp).await.unwrap();
+        let res = mxdeliv_handler(State(st), headers, Bytes::from_static(pgp)).await;
+        assert_eq!(res.into_response().status(), StatusCode::OK);
+        // One POST counts once, and none of its recipients is charged.
+        let fed = BandwidthCategory::Federation;
+        assert_eq!(app.bandwidth.pending_site(fed).bytes_in, pgp.len() as u64);
+        assert_eq!(
+            app.bandwidth.pending_user("alice@example.org", fed),
+            Default::default()
+        );
         assert_eq!(app.quota.used_bytes("alice@example.org"), pgp.len() as u64);
         assert_eq!(app.quota.used_bytes("bob@example.org"), pgp.len() as u64);
         assert_eq!(app.quota.used_bytes("ghost@example.org"), 0);

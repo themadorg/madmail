@@ -20,6 +20,7 @@
 pub struct SecureHttp;
 
 pub mod auth;
+pub mod bandwidth;
 pub mod events;
 pub mod federation_size;
 pub mod federation_transport;
@@ -41,11 +42,12 @@ use chatmail_config::AppConfig;
 use chatmail_db::DbPool;
 use chatmail_push::{push_runtime_enabled, PushNotifier};
 use chatmail_storage::{MailboxStore, StoragePolicy};
-use chatmail_types::Result;
+use chatmail_types::{ChatmailError, Result};
 use dashmap::DashMap;
 use tokio::sync::Mutex;
 
 pub use auth::AuthCache;
+pub use bandwidth::{flush_bandwidth, forget_user_bandwidth, BandwidthTracker, SentBytes};
 pub use events::{EventBus, NewMessageEvent};
 pub use federation_size::FederationSizeLimit;
 pub use federation_transport::{
@@ -73,6 +75,8 @@ pub struct AppState {
     pub federation_size: Arc<FederationSizeLimit>,
     pub quota: Arc<QuotaCache>,
     pub federation_tracker: Arc<FederationTracker>,
+    /// Network payload bytes for the site and per account.
+    pub bandwidth: Arc<BandwidthTracker>,
     pub federation_policy: Arc<FederationPolicyCache>,
     /// Outbound HTTPS / plain HTTP / SMTP allow-block. Default allows all three.
     pub federation_transport: Arc<FederationTransportPolicy>,
@@ -131,6 +135,7 @@ impl AppState {
             federation_size: Arc::new(FederationSizeLimit::new(config)),
             quota: Arc::new(QuotaCache::new(default_quota_bytes)),
             federation_tracker: Arc::new(FederationTracker::new()),
+            bandwidth: Arc::new(BandwidthTracker::new()),
             federation_policy: Arc::new(FederationPolicyCache::new()),
             federation_transport: Arc::new(FederationTransportPolicy::new()),
             federation_silent_dismiss: Arc::new(FederationSilentDismissCache::new()),
@@ -243,7 +248,22 @@ impl AppState {
             pool,
             Arc::clone(&self.federation_tracker),
             Arc::clone(&self.events),
+            Arc::clone(&self.bandwidth),
+            Arc::clone(&self.auth),
         )
+    }
+
+    /// Write counted bytes now, so an admin query sees current totals.
+    ///
+    /// Runs in its own task: a client that disconnects cancels its request, which must not
+    /// lose bytes that were already taken from the counters.
+    pub async fn flush_bandwidth(&self, pool: &DbPool, now: i64) -> Result<()> {
+        let pool = pool.clone();
+        let bandwidth = Arc::clone(&self.bandwidth);
+        let auth = Arc::clone(&self.auth);
+        tokio::spawn(async move { flush_bandwidth(&pool, &bandwidth, &auth, now).await })
+            .await
+            .map_err(|e| ChatmailError::storage(format!("bandwidth flush: {e}")))?
     }
 }
 
