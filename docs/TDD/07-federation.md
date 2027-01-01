@@ -113,6 +113,23 @@ Critical for diagnostics:
 
 Flushed to DB every 30s. Exposed via `/admin/federation/servers`
 
+## Failure reasons (`federation_failures`)
+
+When the outbound queue drops an entry, it adds one per failed recipient to an hourly counter keyed by recipient domain and reason code (`chatmail-delivery::failure_stats`). This is the point where a local sender gets a delivery report. The write goes straight to the DB; a write error is logged and does not affect delivery.
+
+| Reason | Source |
+|--------|--------|
+| `federation_policy` | Domain policy refused an entry that was already queued |
+| `transport_policy` | The outbound transport policy left no usable path. This includes a 4xx from `/mxdeliv` that is not a refusal while `smtp` is blocked, such as 404 from a peer without `/mxdeliv`: its SMTP server was not tried |
+| `remote_rejected` | The peer refused the message permanently on the last attempt: a 5xx SMTP reply, or a 4xx from `/mxdeliv` when SMTP is blocked or gives no reply. A 4xx SMTP reply is a delay, whatever `/mxdeliv` answered. The `/mxdeliv` codes 404, 405, 408, 425 and 429 are not refusals |
+| `bad_address` | Recipient address has no domain (`user@`); not retried, counted under `(none)` |
+| `gave_up` | `max_tries` reached, and the last attempt was not a refusal |
+| `expired` | `max_delivery_time` passed, and the last attempt was not a refusal |
+
+While SMTP is allowed, a refusal is still retried until `max_tries` or `max_delivery_time`. `last_refused` in the queue entry's `.meta` file records whether the last attempt was refused, so the count survives a restart.
+
+Only the domain, code, hour, and count are stored, so the table stays within No-Log ([12-security.md](12-security.md)). Rows older than 30 days are deleted hourly. A recipient refused by the domain policy at submission never enters the queue and is not counted. Exposed via `/admin/federation/failures` and `madmail federation failures`. **Difference from v1:** v1 has no equivalent.
+
 ## Implementation modules (`crates/`)
 
 | Madmail path | madmail-v2 crate | Notes |

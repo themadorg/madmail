@@ -64,6 +64,7 @@ mod unit {
             last_attempt_unix: 0,
             next_attempt_unix: now,
             last_error: None,
+            last_refused: false,
         };
         assert!(!cfg.is_expired(&fresh));
 
@@ -120,6 +121,7 @@ mod unit {
             last_attempt_unix: now.saturating_sub(120),
             next_attempt_unix: now,
             last_error: None,
+            last_refused: false,
         };
         assert!(cfg.is_expired(&legacy));
     }
@@ -138,6 +140,7 @@ mod unit {
             last_attempt_unix: 200,
             next_attempt_unix: 300,
             last_error: None,
+            last_refused: false,
         };
         assert_eq!(meta.effective_queued_at(), 100);
     }
@@ -214,6 +217,17 @@ mod wiring {
         panic!("no delivery report in {}", new_dir.display());
     }
 
+    /// The failure was counted once for `other.org` under `reason`.
+    async fn assert_counted(pool: &chatmail_db::DbPool, reason: &str) {
+        let totals = chatmail_db::list_federation_failures(pool, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(totals.len(), 1, "{totals:?}");
+        assert_eq!(totals[0].domain, "other.org");
+        assert_eq!(totals[0].reason, reason);
+        assert_eq!(totals[0].count, 1);
+    }
+
     async fn wait_for_empty_queue(queue: &OutboundQueue) {
         for _ in 0..200 {
             if queue.depth().await.unwrap() == 0 {
@@ -227,6 +241,7 @@ mod wiring {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn transport_policy_block_reports_a_permanent_failure() {
         let (ctx, state, config, _dir) = setup(ALL_BLOCKED, 3).await;
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
             .enqueue(OutboundJob::single(
@@ -243,6 +258,69 @@ mod wiring {
         assert!(report.contains(ALL_BLOCKED_REASON), "{report}");
         assert!(report.contains("recipient domain other.org"), "{report}");
         assert!(report.contains("Message-ID: <q@example.org>"), "{report}");
+        assert_counted(&pool, "transport_policy").await;
+        wait_for_empty_queue(&queue).await;
+    }
+
+    /// The peer answers `/mxdeliv` with 403, so the count names the peer and not the policy
+    /// that blocks the SMTP fallback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refusing_peer_is_counted_as_remote_rejected() {
+        let peer = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&peer)
+            .await;
+        let policy = TransportPolicy {
+            https: true,
+            http: true,
+            smtp: false,
+        };
+        let (ctx, state, config, _dir) = setup(policy, 3).await;
+        let url = format!("http://{}/mxdeliv", peer.address());
+        chatmail_db::set_endpoint_override(&ctx.pool, "other.org", &url, "test")
+            .await
+            .unwrap();
+        let pool = ctx.pool.clone();
+        let queue = OutboundQueue::start(ctx, config).await.unwrap();
+        queue
+            .enqueue(OutboundJob::single(
+                SENDER.into(),
+                "b@other.org".into(),
+                ORIGINAL.to_vec(),
+            ))
+            .await
+            .unwrap();
+        let report = wait_for_report(&state).await;
+        assert!(report.contains("403"), "{report}");
+        assert_counted(&pool, "remote_rejected").await;
+        wait_for_empty_queue(&queue).await;
+    }
+
+    /// The last answer is kept with the entry, so a refusal still counts for the peer when
+    /// the message expires, also after a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_entry_keeps_the_peers_refusal() {
+        let (ctx, state, config, _dir) = setup(TransportPolicy::default(), 3).await;
+        let store = QueueStore::new(config.location.clone());
+        store.ensure_dir().await.unwrap();
+        store
+            .write_new("old", SENDER, "b@other.org", ORIGINAL, now_unix())
+            .await
+            .unwrap();
+        let (mut meta, _) = store.load("old").await.unwrap();
+        assert!(!meta.last_refused);
+        meta.queued_at_unix = now_unix().saturating_sub(3600);
+        meta.tries_count = 1;
+        meta.last_error = Some("smtp expected 250, got: 554 5.7.1 Policy Rejection".into());
+        meta.last_refused = true;
+        store.update_meta(&meta).await.unwrap();
+
+        let pool = ctx.pool.clone();
+        let queue = OutboundQueue::start(ctx, config).await.unwrap();
+        let report = wait_for_report(&state).await;
+        assert!(report.contains("expired before"), "{report}");
+        assert_counted(&pool, "remote_rejected").await;
         wait_for_empty_queue(&queue).await;
     }
 
@@ -263,6 +341,7 @@ mod wiring {
         )
         .await
         .unwrap();
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         queue
             .enqueue(OutboundJob::single(
@@ -279,6 +358,7 @@ mod wiring {
             report.contains("smtp blocked by outbound transport policy"),
             "{report}"
         );
+        assert_counted(&pool, "gave_up").await;
         wait_for_empty_queue(&queue).await;
     }
 
@@ -297,6 +377,7 @@ mod wiring {
         meta.last_error = Some("peer unreachable: connection refused".into());
         store.update_meta(&meta).await.unwrap();
 
+        let pool = ctx.pool.clone();
         let queue = OutboundQueue::start(ctx, config).await.unwrap();
         let report = wait_for_report(&state).await;
         assert!(
@@ -309,6 +390,7 @@ mod wiring {
             "{report}"
         );
         assert!(report.contains("Message-ID: <q@example.org>"), "{report}");
+        assert_counted(&pool, "expired").await;
         wait_for_empty_queue(&queue).await;
     }
 

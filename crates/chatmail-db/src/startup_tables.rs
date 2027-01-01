@@ -72,6 +72,31 @@ const STARTUP_TABLES: &[StartupTable] = &[
     PRIMARY KEY (month, username, category)
 )"],
     },
+    // Final outbound federation failures, counted per peer domain, reason code and hour.
+    // Holds no addresses, message ids or error text (No-Log); rows older than 30 days are pruned.
+    StartupTable {
+        name: "federation_failures",
+        sqlite: &[
+            "CREATE TABLE IF NOT EXISTS federation_failures (
+    domain TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (domain, reason, hour)
+)",
+            "CREATE INDEX IF NOT EXISTS federation_failures_hour_idx ON federation_failures (hour)",
+        ],
+        postgres: &[
+            "CREATE TABLE IF NOT EXISTS federation_failures (
+    domain TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    hour BIGINT NOT NULL,
+    count BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (domain, reason, hour)
+)",
+            "CREATE INDEX IF NOT EXISTS federation_failures_hour_idx ON federation_failures (hour)",
+        ],
+    },
 ];
 
 /// Serializes processes that create a table in the same Postgres database, such as
@@ -123,8 +148,9 @@ mod tests {
     use crate::sqlite_to_postgres::tests::LivePg;
     use crate::{
         add_bandwidth, bandwidth_day, bandwidth_month, db_execute, db_fetch_all, init_db,
-        init_memory_db, list_site_bandwidth, list_user_bandwidth, BandwidthCategory,
-        BandwidthDelta, ByteCount,
+        init_memory_db, list_federation_failures, list_site_bandwidth, list_user_bandwidth,
+        record_federation_failures, BandwidthCategory, BandwidthDelta, ByteCount,
+        FederationFailureReason,
     };
 
     /// The newest migration that released builds know. Raising it means that a server
@@ -185,6 +211,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((users.len(), users[0].total), (1, twice));
+
+        let hour = 1_800_000_000;
+        for _ in 0..2 {
+            let reason = FederationFailureReason::Expired;
+            record_federation_failures(pool, "peer.example", reason, 1, hour)
+                .await
+                .unwrap();
+            run_migrations(pool).await.unwrap();
+        }
+        let rows = list_federation_failures(pool, hour, None).await.unwrap();
+        assert_eq!((rows.len(), rows[0].count), (1, 2));
         assert_eq!(applied(pool).await, history);
     }
 

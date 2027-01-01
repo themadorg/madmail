@@ -56,9 +56,15 @@ pub fn start_flusher(
 
         // Old bandwidth rows are pruned on the first tick and then once per UTC day.
         let mut pruned_day = String::new();
+        // Prune old federation failure buckets on the first tick and then hourly.
+        let mut ticks: u64 = 0;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
+                    if ticks.is_multiple_of(PRUNE_EVERY_TICKS) {
+                        prune_federation_failures(&pool).await;
+                    }
+                    ticks = ticks.wrapping_add(1);
                     if let Err(e) = flush_federation_stats(&pool, &tracker).await {
                         tracing::warn!(error = %e, "federation stats flush failed");
                     } else {
@@ -99,6 +105,15 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 120 flush ticks of 30 s: once an hour.
+const PRUNE_EVERY_TICKS: u64 = 120;
+
+async fn prune_federation_failures(pool: &DbPool) {
+    if let Err(e) = chatmail_db::prune_federation_failures(pool, now_unix()).await {
+        tracing::warn!(error = %e, "federation failure prune failed");
+    }
 }
 
 /// Persist the in-memory INBOX versions as durable modseq high-water marks.

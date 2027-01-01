@@ -964,6 +964,30 @@ fn cli_language_and_registration_parse() {
         })) if domain == "evil.test"
     ));
 
+    let cli = parse_cli(std::path::Path::new("/tmp"), &["federation", "failures"]);
+    assert!(matches!(
+        cli.command,
+        Some(Command::Federation(FederationCommand::Failures { since, domain: None }))
+            if since == "24h"
+    ));
+
+    let cli = parse_cli(
+        std::path::Path::new("/tmp"),
+        &[
+            "federation",
+            "failures",
+            "--since",
+            "7d",
+            "--domain",
+            "peer.test",
+        ],
+    );
+    assert!(matches!(
+        cli.command,
+        Some(Command::Federation(FederationCommand::Failures { since, domain: Some(domain) }))
+            if since == "7d" && domain == "peer.test"
+    ));
+
     let cli = parse_cli(
         std::path::Path::new("/tmp"),
         &["registration-tokens", "create", "--max-uses", "5"],

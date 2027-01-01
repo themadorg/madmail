@@ -49,6 +49,7 @@ pub const COPY_TABLES: &[&str] = &[
     "mailbox_modseq",
     "bandwidth_site_daily",
     "bandwidth_user_monthly",
+    "federation_failures",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -283,6 +284,7 @@ async fn copy_one(src: &DbPool, dst: &mut PgConnection, table: &str, source: &st
         "mailbox_modseq" => copy_mailbox_modseq(src, dst).await,
         "bandwidth_site_daily" => copy_bandwidth_site(src, dst).await,
         "bandwidth_user_monthly" => copy_bandwidth_users(src, dst).await,
+        "federation_failures" => copy_federation_failures(src, dst).await,
         _ => Ok(0),
     }
 }
@@ -774,6 +776,29 @@ async fn copy_bandwidth_users(src: &DbPool, dst: &mut PgConnection) -> Result<u6
     Ok(n)
 }
 
+async fn copy_federation_failures(src: &DbPool, dst: &mut PgConnection) -> Result<u64> {
+    let rows: Vec<(String, String, i64, i64)> = crate::db_fetch_all!(
+        src,
+        (String, String, i64, i64),
+        "SELECT domain, reason, hour, count FROM federation_failures"
+    )?;
+    let n = rows.len() as u64;
+    for (domain, reason, hour, count) in rows {
+        sqlx::query(
+            "INSERT INTO federation_failures (domain, reason, hour, count) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT (domain, reason, hour) DO UPDATE SET count = EXCLUDED.count",
+        )
+        .bind(domain)
+        .bind(reason)
+        .bind(hour)
+        .bind(count)
+        .execute(&mut *dst)
+        .await
+        .map_err(ChatmailError::from)?;
+    }
+    Ok(n)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1036,6 +1061,12 @@ pub(crate) mod tests {
             &pool,
             "INSERT INTO bandwidth_user_monthly (month, username, category, bytes_in, bytes_out)
              VALUES ('2027-01', 'alice@test', 'imap', 5, 7000000000)"
+        )
+        .unwrap();
+        crate::db_execute!(
+            &pool,
+            "INSERT INTO federation_failures (domain, reason, hour, count)
+             VALUES ('peer.example', 'expired', 1800000000, 7)"
         )
         .unwrap();
     }
@@ -1373,6 +1404,36 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(crate::list_site_bandwidth(&dest, "")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            i64_col(
+                &dest,
+                "SELECT count FROM federation_failures WHERE domain = ?",
+                "peer.example"
+            )
+            .await,
+            7
+        );
+        // Counting, reading and pruning use the same SQL on Postgres.
+        let hour = 1_800_000_000;
+        let reason = crate::FederationFailureReason::Expired;
+        crate::record_federation_failures(&dest, "peer.example", reason, 2, hour + 5)
+            .await
+            .unwrap();
+        for domain in [None, Some("peer.example")] {
+            let totals = crate::list_federation_failures(&dest, hour, domain)
+                .await
+                .unwrap();
+            assert_eq!(totals.len(), 1, "{totals:?}");
+            assert_eq!((totals[0].count, totals[0].last_hour), (9, hour));
+        }
+        let expired = hour + crate::FEDERATION_FAILURE_RETENTION_SECS + 3600;
+        crate::prune_federation_failures(&dest, expired)
+            .await
+            .unwrap();
+        assert!(crate::list_federation_failures(&dest, 0, None)
             .await
             .unwrap()
             .is_empty());
