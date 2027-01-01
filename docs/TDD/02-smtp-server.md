@@ -118,7 +118,7 @@ Madmail uses deep OpenPGP packet inspection. **madmail-v2** (`chatmail-pgp`) imp
 | Code | When |
 |------|------|
 | `523 Encryption Needed` | Unencrypted submission |
-| `554 From header does not match envelope sender` | Submission From ≠ MAIL FROM |
+| `554 From header does not match envelope sender` | Submission From ≠ MAIL FROM, after unfolding the header and normalizing IP-literal domains (`user@1.2.3.4` = `user@[1.2.3.4]`) |
 | `552 Quota exceeded` | Storage quota |
 | `554 5.7.1 Policy Rejection` | Federation blocked |
 | `535` / `530` | Auth failure |

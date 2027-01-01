@@ -29,16 +29,21 @@ pub fn header_value(raw: &[u8], name: &str) -> Option<String> {
         .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
         .unwrap_or(raw.len());
     let text = std::str::from_utf8(&raw[..hdr_end]).ok()?;
-    for line in text.lines() {
-        if line.is_empty() {
-            break;
-        }
+    let mut lines = text.lines().take_while(|line| !line.is_empty()).peekable();
+    while let Some(line) = lines.next() {
         if line.starts_with(char::is_whitespace) {
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim().to_string());
+                // Unfold continuation lines (RFC 5322 2.2.3): a long or non-ASCII
+                // display name puts the address on the next line.
+                let mut value = v.trim().to_string();
+                while let Some(next) = lines.next_if(|l| l.starts_with(char::is_whitespace)) {
+                    value.push(' ');
+                    value.push_str(next.trim());
+                }
+                return Some(value.trim().to_string());
             }
         }
     }
@@ -91,7 +96,15 @@ pub fn validate_submission_headers(
     let from_hdr = header_value(raw, "From")
         .ok_or_else(|| ChatmailError::protocol("Message does not contain a From header field"))?;
     let from_addr = parse_mailbox_addr(&from_hdr);
-    if !from_addr.eq_ignore_ascii_case(mail_from) {
+    // `user@1.2.3.4` and `user@[1.2.3.4]` are the same account; compare both normalized.
+    let same = match (
+        normalize_username(&from_addr),
+        normalize_username(mail_from),
+    ) {
+        (Ok(header), Ok(envelope)) => header == envelope,
+        _ => false,
+    };
+    if !same {
         return Err(ChatmailError::protocol(
             "From header does not match envelope sender",
         ));
@@ -201,6 +214,24 @@ mod tests {
             err.is_unauthorized_sender(),
             "forged From must be UnauthorizedSender, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn submission_from_accepts_bare_ip_domain() {
+        let raw = b"From: <alice@1.2.3.4>\r\nTo: x@test\r\n\r\nx";
+        validate_submission_headers(raw, "alice@[1.2.3.4]", Some("alice@[1.2.3.4]")).unwrap();
+        let other = b"From: <alice@1.2.3.5>\r\nTo: x@test\r\n\r\nx";
+        assert!(
+            validate_submission_headers(other, "alice@[1.2.3.4]", Some("alice@[1.2.3.4]")).is_err()
+        );
+    }
+
+    #[test]
+    fn submission_from_accepts_folded_header() {
+        let raw = b"From: =?utf-8?q?A_long_name?=\r\n =?utf-8?q?_goes_on?=\r\n\t<alice@test>\r\nTo: x@test\r\n\r\nx";
+        validate_submission_headers(raw, "alice@test", Some("alice@test")).unwrap();
+        let forged = b"From: =?utf-8?q?A_long_name?=\r\n <bob@test>\r\nTo: <alice@test>\r\n\r\nx";
+        assert!(validate_submission_headers(forged, "alice@test", Some("alice@test")).is_err());
     }
 
     #[test]
