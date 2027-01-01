@@ -1,3 +1,14 @@
+# [2.50.0](https://github.com/themadorg/madmail/compare/v2.49.6-unstable...v2.50.0-unstable) (2027-01-01)
+
+### Features
+
+* **federation:** count outbound failures by reason ([7c2c0de](https://github.com/themadorg/madmail/commit/7c2c0de35a0ae554813b0b8ff939422cf686a354)), [#285](https://github.com/themadorg/madmail/issues/285)
+
+### Bug Fixes
+
+* **db:** create the federation\_failures table at startup ([116cc48](https://github.com/themadorg/madmail/commit/116cc48d5e9724e32f00b6f450345767a3c2bbf1))
+* **federation:** count refusals by the peer as remote\_rejected ([17101d1](https://github.com/themadorg/madmail/commit/17101d14d956746857715586d29f5790b241582f))
+
 # [2.49.6](https://github.com/themadorg/madmail/compare/v2.49.5-unstable...v2.49.6-unstable) (2027-01-01)
 
 ### Bug Fixes
