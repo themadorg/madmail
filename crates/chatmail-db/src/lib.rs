@@ -38,6 +38,7 @@ pub mod settings_keys;
 pub mod sharing;
 pub mod signup;
 pub mod sqlite_to_postgres;
+mod startup_tables;
 
 use std::path::Path;
 
@@ -154,6 +155,7 @@ mod tests {
         "exchangers",
         "passwords",
         "push_tokens",
+        "federation_failures",
     ];
 
     /// P1-UT03: migrations are idempotent on the same pool.
