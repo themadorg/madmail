@@ -372,7 +372,7 @@ async fn create_random_account(
                 println!("{body}");
                 return Ok(());
             }
-            Err(_) => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(ChatmailError::config(
