@@ -790,6 +790,18 @@ pub enum FederationCommand {
     /// Remove all silent-dismiss domains.
     #[command(name = "dismiss-flush")]
     DismissFlush,
+    /// Show why outbound federation deliveries failed, per domain and reason.
+    ///
+    /// Counts final failures (the ones that send the sender a delivery report)
+    /// in hourly buckets kept for 30 days. No addresses or message ids are stored.
+    Failures {
+        /// Window to report, such as `1h`, `24h`, or `7d` (at most `30d`).
+        #[arg(long, value_name = "DURATION", default_value = "24h")]
+        since: String,
+        /// Only show this recipient domain.
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+    },
     /// Allow or block outbound HTTPS, plain HTTP, and SMTP.
     ///
     /// With no subcommand, shows the current mode. Unset transports stay allowed.
@@ -970,7 +982,8 @@ pub const FIREWALL_RULE_PREFIX: &str = "Madmail";
 pub enum FirewallCommand {
     /// Create named inbound allow rules for mail/HTTP ports.
     Apply {
-        /// Also open TURN: UDP/TCP 3478 (control) and UDP 49152–65535 (media relay).
+        /// Also open TURN: UDP/TCP 3478 (control) and the media relay UDP range
+        /// (`turn_relay_port_min`–`turn_relay_port_max` from the config, default 49152–65535).
         #[arg(long)]
         turn: bool,
         /// Also open Shadowsocks (TCP 8388).

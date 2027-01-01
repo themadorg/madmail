@@ -108,9 +108,11 @@ Called from SMTP AUTH, IMAP LOGIN, and `/new`.
 Single important function: `enforce_encryption(raw: &[u8], opts)`.
 
 Accepts:
-- `multipart/encrypted` with `application/pgp-encrypted`
-- Certain `multipart/mixed` Secure-Join handshakes (`vc-request`, `vg-request`)
-- Mailer-daemon `multipart/report` bounces
+- `multipart/encrypted` with exactly two parts: the `application/pgp-encrypted` control part, then the `application/octet-stream` data (RFC 3156)
+- `multipart/mixed` Secure-Join handshakes (`vc-*`, `vg-*` steps)
+- `multipart/report` bounces from the null reverse-path or `mailer-daemon@`
+
+`enforce_encryption_file` applies the same rules to large staged files with constant memory.
 
 Rejects everything else. Used on SMTP DATA, IMAP APPEND, and `/mxdeliv`.
 

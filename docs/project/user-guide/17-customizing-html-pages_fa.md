@@ -48,16 +48,14 @@ madmail html-serve embedded
 # Windows: same command with --config / --state-dir as above
 ```
 
-سپس پیکربندی را اعمال کنید:
+سپس سرویس را ری‌استارت کنید تا `www_dir` جدید را بخواند (دستور `madmail reload` فایل پیکربندی را دوباره نمی‌خواند):
 
 ```bash
 # Linux
-sudo madmail reload
-# or: sudo systemctl reload madmail / restart madmail
+sudo systemctl restart madmail
 
 # Windows
 Restart-Service Madmail
-# or: madmail … reload  (then restart service if routes did not remount)
 ```
 
 مطمئن شوید که دایرکتوری توسط حسابی که سرویس با آن اجرا می‌شود قابل خواندن است:
@@ -74,7 +72,19 @@ Restart-Service Madmail
 1. یک دایرکتوری ایجاد کنید (مثلاً `/var/lib/madmail/www`).
 2. خروجی گرفتن از فایل‌های پیش‌فرض: `sudo madmail html-export /var/lib/madmail/www`
 3. فایل‌های مورد نظر خود را ویرایش کنید.
-4. دستور `sudo madmail html-serve /var/lib/madmail/www` و سپس `sudo madmail reload` (یا ری‌استارت کردن واحد سرویس).
+4. دستور `sudo madmail html-serve /var/lib/madmail/www` و سپس `sudo systemctl restart madmail`.
+
+### Docker
+
+دستورها داخل کانتینر اجرا می‌شوند، پس از مسیرهای داخل کانتینر استفاده کنید. خروجی را در `/var/lib/madmail/www` بگیرید که روی volume وضعیت (state) قرار دارد: مسیرهای دیگر در راه‌اندازی Compose فقط‌خواندنی هستند یا با ساخت دوباره کانتینر از بین می‌روند. دستور `html-serve` نیاز دارد که `/etc/madmail` به‌صورت قابل نوشتن mount شده باشد.
+
+```bash
+docker compose exec madmail madmail html-export /var/lib/madmail/www
+docker compose exec madmail madmail html-serve /var/lib/madmail/www
+docker compose restart madmail
+```
+
+فایل‌ها را روی میزبان زیر دایرکتوری وضعیت (به‌طور پیش‌فرض `/var/lib/madmail/www`) ویرایش کنید. برای `docker run` با mount فقط‌خواندنی پیکربندی، [صفحات HTML سفارشی در Docker](../../guide/docker.md#custom-html-pages) را ببینید.
 
 ### Windows
 
@@ -138,7 +148,7 @@ https://your-server/docs/
 
 ## به‌روزرسانی پس از اعمال تغییرات
 
-پس از ویرایش‌های **محتوایی** زیر یک `www_dir` موجود، سرور مجدداً HTML را از روی دیسک می‌خواند؛ به ندرت به ری‌استارت کامل نیاز است. پس از اجرای **`html-serve`** (تغییر مسیر یا جابه‌جایی به حالت `embedded`)، دستور **`madmail reload`** را اجرا کنید و/یا سرویس را ری‌استارت کنید (`systemctl restart madmail` / `Restart-Service Madmail`).
+پس از ویرایش‌های **محتوایی** زیر یک `www_dir` موجود، سرور مجدداً HTML را از روی دیسک می‌خواند؛ به ندرت به ری‌استارت کامل نیاز است. پس از اجرای **`html-serve`** (تغییر مسیر یا جابه‌جایی به حالت `embedded`)، سرویس را ری‌استارت کنید (`systemctl restart madmail` / `Restart-Service Madmail` / `docker restart madmail`)؛ دستور `madmail reload` فایل پیکربندی را دوباره نمی‌خواند.
 
 کاربران ممکن است برای مشاهده دارایی‌های استاتیک به‌روزرسانی‌شده، نیاز به هارد رفرش در مرورگر (Ctrl+Shift+R یا Cmd+Shift+R) داشته باشند.
 

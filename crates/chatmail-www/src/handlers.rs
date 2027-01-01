@@ -239,10 +239,6 @@ pub async fn share_post(
     .await
 }
 
-pub async fn app_page(State(st): State<WwwState>, headers: HeaderMap) -> impl IntoResponse {
-    render_template(&st, "app.html", None, client_host(&headers)).await
-}
-
 pub async fn invite_page(State(st): State<WwwState>, headers: HeaderMap) -> impl IntoResponse {
     render_template(&st, "invite.html", None, client_host(&headers)).await
 }

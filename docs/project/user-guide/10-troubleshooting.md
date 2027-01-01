@@ -139,6 +139,7 @@ directory and remove what madmail created yourself.
 - The user is trying to register with a registration token that is invalid, expired, or already used up.
 - The username contains characters that are not allowed by the server’s credential policy.
 - The user is connecting to the wrong hostname or port.
+- The service cannot create mail folders. Delta Chat shows "Mail folder is not available", or "connection lost" with version 2.49.2 and earlier. See [below](#mail-folder-is-not-available).
 
 ### What to check
 
@@ -146,6 +147,26 @@ directory and remove what madmail created yourself.
 2. If you use registration tokens, create a fresh one and test with it.
 3. Ask the user to try a very simple username (only lowercase letters and numbers) during testing.
 4. Check the server logs (or ask the user to tell you the exact error message they see in Delta Chat).
+
+### Mail folder is not available
+
+The password is correct, but the service cannot write to the `mail` folder in the state directory. In version 2.49.2 and earlier, creating an account as root on a new server caused this. Accounts created that way could log in, but not receive mail.
+
+1. Check the owner. It must be the service account, not `root`:
+
+   ```bash
+   ls -ld /var/lib/madmail/mail
+   ```
+
+2. If it belongs to `root`, run this once. A restart is not needed:
+
+   ```bash
+   chown -R madmail:madmail /var/lib/madmail/mail
+   ```
+
+3. If the owner is correct, check for a full or read-only disk with `df -h` and `mount`.
+
+Newer versions give the mail folders to the service account when root creates an account.
 
 ## Users Cannot Receive Mail (“Quota Exceeded”)
 
@@ -196,7 +217,7 @@ Set reasonable default quotas and consider enabling automatic deletion of old re
 
 **cmdeploy / `554 5.7.1 No DKIM signature found`:** Madmail must sign outbound federation (fixed in #146). Run **`madmail dkim show`**, publish the printed TXT at `default._domainkey`, then **`madmail dkim check`**. Same-stack Madmail↔Madmail does not require that TXT. See [DNS and Mail Authentication](./12-dns-mail-auth.md).
 
-In most cases messages will eventually go through via the SMTP fallback if HTTPS is blocked — but fixing **443** is the right first step between chatmail relays. That fallback is the default. `madmail federation transport set smtp block` (then `madmail reload`) turns the port 25 fallback off, and `set http block` skips plain HTTP. Add `--domain example.org` to apply one of those blocks only toward that destination; other domains keep the global mode. A refused, expired, or given-up delivery writes a delivery report into the sender's inbox, and Delta Chat shows that text on the message. Those switches are outbound federation only. They leave the port 443 IMAP/SMTP listener (`madmail shared-port`) alone, and outbound delivery still does not open SMTP to port 443.
+In most cases messages will eventually go through via the SMTP fallback if HTTPS is blocked — but fixing **443** is the right first step between chatmail relays. That fallback is the default. `madmail federation transport set smtp block` (then `madmail reload`) turns the port 25 fallback off, and `set http block` skips plain HTTP. Add `--domain example.org` to apply one of those blocks only toward that destination; other domains keep the global mode. A refused, expired, or given-up delivery writes a delivery report into the sender's inbox, and Delta Chat shows that text on the message. `madmail federation failures --since 7d` shows how many deliveries failed for each destination and why. Those switches are outbound federation only. They leave the port 443 IMAP/SMTP listener (`madmail shared-port`) alone, and outbound delivery still does not open SMTP to port 443.
 
 ## Calls (Voice/Video) Don’t Work
 

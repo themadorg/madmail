@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use chatmail_db::DbPool;
 use dashmap::DashMap;
 use reqwest::Client;
-use tokio::sync::Mutex;
 
 use crate::mode::{record_delivery_failure, record_delivery_success};
 use crate::stats::record_successful_delivery;
@@ -26,6 +25,8 @@ const DROP_DEADLINE: Duration = Duration::from_secs(5 * 60 * 60);
 struct Inner {
     queue_dir: PathBuf,
     url: String,
+    /// One reservation per mailbox and opaque token, including retries in flight.
+    pending: dashmap::DashSet<(String, String)>,
     client: Client,
     pool: DbPool,
     /// In-memory cache of registered device tokens per user so large-group fan-out never
@@ -38,8 +39,8 @@ struct Inner {
 #[derive(Clone)]
 pub struct PushNotifier {
     inner: Arc<Inner>,
-    /// Serialize startup requeue so it runs once.
-    requeue_lock: Arc<Mutex<()>>,
+    /// Guard startup requeue so it runs once.
+    requeued: Arc<AtomicBool>,
 }
 
 impl PushNotifier {
@@ -52,12 +53,13 @@ impl PushNotifier {
             inner: Arc::new(Inner {
                 queue_dir,
                 url: url.unwrap_or_else(|| DEFAULT_NOTIFY_URL.to_string()),
+                pending: Default::default(),
                 client,
                 pool,
                 token_cache: DashMap::new(),
                 hydrated: AtomicBool::new(false),
             }),
-            requeue_lock: Arc::new(Mutex::new(())),
+            requeued: Default::default(),
         }
     }
 
@@ -113,45 +115,56 @@ impl PushNotifier {
 
     /// Scan `queue_dir` for pending jobs after restart.
     pub async fn requeue_persistent(&self) {
-        let _guard = self.requeue_lock.lock().await;
+        if self.requeued.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let dir = self.inner.queue_dir.clone();
-        let n = self.clone();
-        tokio::spawn(async move {
-            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-                return;
-            };
-            while let Ok(Some(ent)) = entries.next_entry().await {
-                let path = ent.path();
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name.ends_with(".tmp") {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    continue;
-                }
-                let Ok(text) = tokio::fs::read_to_string(&path).await else {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    continue;
-                };
-                let mut lines = text.lines();
-                let Some(username) = lines.next().map(|s| s.to_string()) else {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    continue;
-                };
-                let Some(_start_ts_s) = lines.next() else {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    continue;
-                };
-                let Some(token) = lines.next().map(|s| s.to_string()) else {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    continue;
-                };
-                let job = PersistentJob {
-                    path,
-                    username,
-                    token,
-                };
-                n.spawn_notify_chain(job, 0);
+        let mut jobs = Vec::new();
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            return;
+        };
+        while let Ok(Some(ent)) = entries.next_entry().await {
+            let path = ent.path();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.ends_with(".tmp") {
+                let _ = tokio::fs::remove_file(&path).await;
+                continue;
             }
-        });
+            let Ok(text) = tokio::fs::read_to_string(&path).await else {
+                let _ = tokio::fs::remove_file(&path).await;
+                continue;
+            };
+            let mut lines = text.lines();
+            let Some(username) = lines.next().map(|s| s.to_string()) else {
+                let _ = tokio::fs::remove_file(&path).await;
+                continue;
+            };
+            let Some(_start_ts_s) = lines.next() else {
+                let _ = tokio::fs::remove_file(&path).await;
+                continue;
+            };
+            let Some(token) = lines.next().map(|s| s.to_string()) else {
+                let _ = tokio::fs::remove_file(&path).await;
+                continue;
+            };
+            let job = PersistentJob {
+                path,
+                username,
+                token,
+            };
+            if self
+                .inner
+                .pending
+                .insert((job.username.clone(), job.token.clone()))
+            {
+                jobs.push(job);
+            } else {
+                let _ = tokio::fs::remove_file(job.path).await;
+            }
+        }
+        for job in jobs {
+            self.spawn_notify_chain(job, 0);
+        }
     }
 
     /// Notify all registered devices for `username` after inbound mail (not self-sent).
@@ -199,6 +212,10 @@ impl PushNotifier {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         for token in tokens {
+            let key = (username.to_owned(), token.clone());
+            if !self.inner.pending.insert(key.clone()) {
+                continue;
+            }
             let tmp = self
                 .inner
                 .queue_dir
@@ -206,9 +223,11 @@ impl PushNotifier {
             let final_path = self.inner.queue_dir.join(uuid::Uuid::new_v4().to_string());
             let body = format!("{username}\n{start_ts}\n{token}");
             if tokio::fs::write(&tmp, body.as_bytes()).await.is_err() {
+                self.inner.pending.remove(&key);
                 continue;
             }
             if tokio::fs::rename(&tmp, &final_path).await.is_err() {
+                self.inner.pending.remove(&key);
                 let _ = tokio::fs::remove_file(&tmp).await;
                 continue;
             }
@@ -223,10 +242,14 @@ impl PushNotifier {
 
     fn spawn_notify_chain(&self, job: PersistentJob, retry: u32) {
         let n = self.clone();
-        tokio::spawn(async move { n.notify_loop(job, retry).await });
+        tokio::spawn(async move {
+            let key = (job.username.clone(), job.token.clone());
+            n.notify_loop(job, retry).await;
+            n.inner.pending.remove(&key);
+        });
     }
 
-    async fn notify_loop(self, job: PersistentJob, mut retry: u32) {
+    async fn notify_loop(&self, job: PersistentJob, mut retry: u32) {
         let start = Instant::now();
         loop {
             if start.elapsed() > DROP_DEADLINE {
@@ -305,6 +328,42 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    async fn coalesces_recovered_and_live_jobs_until_completion() {
+        let _guard = crate::stats::test_lock().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(250)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            std::fs::write(dir.path().join(name), "alice\n0\ntoken").unwrap();
+        }
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        let n = PushNotifier::new(pool, dir.path().to_owned(), Some(server.uri()));
+        n.requeue_persistent().await;
+        n.requeue_persistent().await;
+        n.new_message_for_user("alice", &["token".into(), "other".into()])
+            .await;
+        n.new_message_for_user("bob", &["token".into()]).await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        for expected in [3, 4] {
+            if expected == 4 {
+                n.new_message_for_user("alice", &["token".into()]).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !n.inner.pending.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(server.received_requests().await.unwrap().len(), expected);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn successful_delivery_increments_push_stats() {
         let _guard = crate::stats::test_lock().await;
         crate::stats::reset_for_test();
@@ -368,7 +427,9 @@ mod tests {
         // 410 Gone evicts alice's stale token from both SQLite and in-memory cache.
         notifier.notify_inbound("alice@test");
         for _ in 0..40 {
-            if !notifier.inner.token_cache.contains_key("alice@test") {
+            if notifier.inner.pending.is_empty()
+                && !notifier.inner.token_cache.contains_key("alice@test")
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

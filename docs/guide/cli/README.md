@@ -195,6 +195,7 @@ Outbound federation DKIM (selector `default`): print `d=`, key paths, and the TX
 - [`dismiss`](federation-dismiss.md)
 - [`dismiss-flush`](federation-dismiss-flush.md)
 - [`dismiss-list`](federation-dismiss-list.md)
+- [`failures`](federation-failures.md)
 - [`flush`](federation-flush.md)
 - [`list`](federation-list.md)
 - [`policy`](federation-policy.md)
@@ -281,11 +282,19 @@ IMAP / submission on the HTTPS port (443). Alias: `madmail alpn`.
 
 `enable`, `disable`, `status` — raw IMAP/SMTP over WSS; disabled by default.
 
+### [`webmail-cors`](webmail-cors.md)
+
+Browser CORS origins for WebIMAP, WebSMTP, and `POST /new` (alias `webmail-dev`).
+
 ### [`websmtp`](websmtp.md)
 
 - [`disable`](websmtp-disable.md)
 - [`enable`](websmtp-enable.md)
 - [`status`](websmtp-status.md)
+
+### [`firewall`](firewall.md)
+
+Windows only: `apply`, `remove` — inbound Windows Firewall rules for the listeners.
 
 ### [`push`](push.md)
 

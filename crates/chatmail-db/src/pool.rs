@@ -125,6 +125,19 @@ impl DbPool {
             "?"
         }
     }
+
+    /// Placeholder for Unix seconds (`i64`) used with a `TIMESTAMP` column.
+    ///
+    /// Postgres does not compare or assign a number to a timestamp, so it needs
+    /// a conversion (to UTC, whatever the session time zone is). SQLite stores
+    /// the number as-is.
+    pub fn unix_timestamp_param(&self) -> &'static str {
+        if self.is_postgres() {
+            "(to_timestamp(?) AT TIME ZONE 'UTC')"
+        } else {
+            "?"
+        }
+    }
 }
 
 /// Fetch zero or one row (`?` placeholders; adapted for PostgreSQL).
@@ -373,7 +386,7 @@ pub(crate) async fn run_migrations(pool: &DbPool) -> Result<()> {
             .execute(p)
             .await?;
         }
-        return Ok(());
+        return crate::startup_tables::ensure(pool).await;
     }
 
     match pool.connection() {
@@ -385,7 +398,7 @@ pub(crate) async fn run_migrations(pool: &DbPool) -> Result<()> {
             .await
             .map_err(map_migration_error)?,
     }
-    Ok(())
+    crate::startup_tables::ensure(pool).await
 }
 
 /// Ensure application tables when skipping full sqlx migrations.
@@ -530,21 +543,6 @@ const SQLITE_ENSURE_TABLE_STATEMENTS: &[&str] = &[
     modseq INTEGER NOT NULL DEFAULT 0
 )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS mailbox_modseq_username_key ON mailbox_modseq (username)"#,
-    r#"CREATE TABLE IF NOT EXISTS bandwidth_site_daily (
-    day TEXT NOT NULL,
-    category TEXT NOT NULL,
-    bytes_in INTEGER NOT NULL DEFAULT 0,
-    bytes_out INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, category)
-)"#,
-    r#"CREATE TABLE IF NOT EXISTS bandwidth_user_monthly (
-    month TEXT NOT NULL,
-    username TEXT NOT NULL,
-    category TEXT NOT NULL,
-    bytes_in INTEGER NOT NULL DEFAULT 0,
-    bytes_out INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (month, username, category)
-)"#,
 ];
 
 /// Single-statement DDL/DML for the PostgreSQL legacy-schema ensure path.
@@ -649,21 +647,6 @@ ON CONFLICT (name) DO NOTHING"#,
     modseq BIGINT NOT NULL DEFAULT 0
 )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS mailbox_modseq_username_key ON mailbox_modseq (username)"#,
-    r#"CREATE TABLE IF NOT EXISTS bandwidth_site_daily (
-    day TEXT NOT NULL,
-    category TEXT NOT NULL,
-    bytes_in BIGINT NOT NULL DEFAULT 0,
-    bytes_out BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, category)
-)"#,
-    r#"CREATE TABLE IF NOT EXISTS bandwidth_user_monthly (
-    month TEXT NOT NULL,
-    username TEXT NOT NULL,
-    category TEXT NOT NULL,
-    bytes_in BIGINT NOT NULL DEFAULT 0,
-    bytes_out BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (month, username, category)
-)"#,
 ];
 
 /// Rewrite SQLite `?` placeholders to PostgreSQL `$1`, `$2`, …
@@ -737,8 +720,6 @@ mod tests {
                 "federation_server_stats",
                 "federation_silent_dismiss",
                 "mailbox_modseq",
-                "bandwidth_site_daily",
-                "bandwidth_user_monthly",
                 "settings",
                 "passwords",
                 "registration_tokens",

@@ -1,3 +1,38 @@
+# [2.50.0](https://github.com/themadorg/madmail/compare/v2.49.6-unstable...v2.50.0-unstable) (2027-01-01)
+
+### Features
+
+* **federation:** count outbound failures by reason ([7c2c0de](https://github.com/themadorg/madmail/commit/7c2c0de35a0ae554813b0b8ff939422cf686a354)), [#285](https://github.com/themadorg/madmail/issues/285)
+
+### Bug Fixes
+
+* **db:** create the federation\_failures table at startup ([116cc48](https://github.com/themadorg/madmail/commit/116cc48d5e9724e32f00b6f450345767a3c2bbf1))
+* **federation:** count refusals by the peer as remote\_rejected ([17101d1](https://github.com/themadorg/madmail/commit/17101d14d956746857715586d29f5790b241582f))
+
+# [2.49.6](https://github.com/themadorg/madmail/compare/v2.49.5-unstable...v2.49.6-unstable) (2027-01-01)
+
+### Bug Fixes
+
+* **cli:** give mail folders created as root to the service user ([487c76c](https://github.com/themadorg/madmail/commit/487c76ce417250fda75aea1699c8704491307196)), [#299](https://github.com/themadorg/madmail/issues/299)
+
+# [2.49.5](https://github.com/themadorg/madmail/compare/v2.49.4-unstable...v2.49.5-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* **cli:** explain read-only errors from html-export and html-serve in Docker ([7840080](https://github.com/themadorg/madmail/commit/78400801df7db564e2dfe0318a37e605d7ff033f))
+
+# [2.49.4](https://github.com/themadorg/madmail/compare/v2.49.3-unstable...v2.49.4-unstable) (2026-12-25)
+
+### Bug Fixes
+
+* keep one pending push notification per address and token ([36fd9fa](https://github.com/themadorg/madmail/commit/36fd9fa97df364d1c7977d291d2673017c812ef4)), [#288](https://github.com/themadorg/madmail/issues/288)
+
+# [2.49.3](https://github.com/themadorg/madmail/compare/v2.49.2-unstable...v2.49.3-unstable) (2026-12-22)
+
+### Bug Fixes
+
+* **db:** start with PostgreSQL again ([621127e](https://github.com/themadorg/madmail/commit/621127ef07d76bc40cc6d65f4fca2bd1b75f02a3)), [#293](https://github.com/themadorg/madmail/issues/293)
+
 # [2.49.2](https://github.com/themadorg/madmail/compare/v2.49.1-unstable...v2.49.2-unstable) (2026-12-20)
 
 ### Bug Fixes

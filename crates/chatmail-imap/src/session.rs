@@ -411,7 +411,9 @@ impl ImapSession {
                     Ok(u) => u,
                     Err(e) => return Ok(Some(format_imap_login_failure(t, &e))),
                 };
-                self.ctx.mailbox_store.init_user_dir(&user).await?;
+                if let Err(e) = self.ctx.mailbox_store.init_user_dir(&user).await {
+                    return Ok(Some(format_imap_login_failure(t, &e)));
+                }
                 let _ = self
                     .ctx
                     .mailbox_store
@@ -2228,6 +2230,10 @@ fn format_imap_login_failure(tag: &str, err: &ChatmailError) -> String {
             unreachable!();
         };
         format!("{tag} BAD {msg}\r\n")
+    } else if matches!(err, ChatmailError::Io(_)) {
+        // The password is fine, but the mail folder cannot be created (#299).
+        tracing::warn!(error = %err, "IMAP login failed: cannot create the mail folder");
+        format!("{tag} NO [UNAVAILABLE] Mail folder is not available\r\n")
     } else {
         format!("{tag} NO [AUTHENTICATIONFAILED] LOGIN failed\r\n")
     }
@@ -3323,6 +3329,59 @@ mod integration_tests {
                 "{cmd}: expected NO [AUTHENTICATIONFAILED], got: {text}"
             );
         }
+    }
+
+    /// A mail folder that cannot be created gets a reply that says so, on the
+    /// first login (which creates the account) and on later ones (#299).
+    #[tokio::test]
+    async fn imap_login_reports_an_unavailable_mail_folder() {
+        use chatmail_db::{set_setting, settings_keys};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mail"), b"not a directory").unwrap();
+        let pool = chatmail_db::init_memory_db().await.unwrap();
+        for key in [
+            settings_keys::JIT_REGISTRATION_ENABLED,
+            settings_keys::REGISTRATION_OPEN,
+        ] {
+            set_setting(&pool, key, "true").await.unwrap();
+        }
+        let ctx = Arc::new(AppState::new(dir.path(), pool.clone()));
+        ctx.auth.hydrate(&pool).await.unwrap();
+        let mut session = ImapSession::new(
+            ctx,
+            pool,
+            ImapSessionConfig {
+                hostname: "imap.test".into(),
+                primary_domain: "example.org".into(),
+                jit_domain: Some("example.org".into()),
+                credential_policy: CredentialPolicy::default(),
+                turn: None,
+                iroh: None,
+                push_enabled: false,
+                starttls_config: None,
+            },
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { session.serve_loop(server, true, false).await });
+        client
+            .write_all(
+                b"a1 LOGIN newuser11@example.org longpassword\r\n\
+                  a2 LOGIN newuser11@example.org longpassword\r\n\
+                  a3 LOGIN newuser11@example.org wrongpassword\r\n\
+                  a4 LOGOUT\r\n",
+            )
+            .await
+            .unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).await.unwrap();
+        task.await.unwrap().unwrap();
+        for tag in ["a1", "a2"] {
+            let want = format!("{tag} NO [UNAVAILABLE] Mail folder is not available\r\n");
+            assert!(text.contains(&want), "{text}");
+        }
+        assert!(text.contains("a3 NO [AUTHENTICATIONFAILED]"), "{text}");
+        assert!(text.contains("a4 OK LOGOUT"), "{text}");
     }
 
     /// P5-UT03 over TCP: APPEND plaintext → NO [ENCRYPTED] (TDD `03-imap-server.md`).
